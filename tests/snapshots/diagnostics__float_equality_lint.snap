@@ -1,0 +1,14 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(f64(.Milliseconds) == 1.5).select(.Name)!;\")"
+---
+warning[float_equality]: comparing `f64` values with `==`
+ --> app.yql:2:19
+  |
+2 | Music.Track.where(f64(.Milliseconds) == 1.5).select(.Name)!;
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^ floating point values are rarely exactly equal
+  |
+  = help: compare with a tolerance, e.g. `abs(a - b) < 0.000001`, or use `Decimal`
+
+error: could not compile `app.yql` (1 warning)
+note: warnings are errors by default; pass --allow-warnings to build anyway, or silence a lint with #allow(lint, "reason")

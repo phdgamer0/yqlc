@@ -1,0 +1,25 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"#allow(unused_alias)\\nalias unused = .TrackId > 5;\\nMusic.Genre.all_rows().all_cols()!;\")"
+---
+error[E0701]: `#allow(unused_alias)` needs a reason
+ --> app.yql:2:1
+  |
+2 | #allow(unused_alias)
+  | ^^^^^^^^^^^^^^^^^^^^ silencing a lint must be justified
+  |
+  = note: reasons are copied into the build manifest so reviewers can audit them
+  = help: add a reason
+  |
+2 | #allow(unused_alias, "<why this is fine>")
+  |                    ++++++++++++++++++++++
+
+warning[unused_alias]: alias `unused` is never used
+ --> app.yql:3:7
+  |
+3 | alias unused = .TrackId > 5;
+  |       ^^^^^^ defined here
+  |
+  = help: remove it, or use it in a fired statement
+
+error: could not compile `app.yql` (1 error, 1 warning)

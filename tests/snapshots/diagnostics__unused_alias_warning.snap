@@ -1,0 +1,14 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"alias unused = .TrackId > 5;\\nMusic.Genre.all_rows().all_cols()!;\")"
+---
+warning[unused_alias]: alias `unused` is never used
+ --> app.yql:2:7
+  |
+2 | alias unused = .TrackId > 5;
+  |       ^^^^^^ defined here
+  |
+  = help: remove it, or use it in a fired statement
+
+error: could not compile `app.yql` (1 warning)
+note: warnings are errors by default; pass --allow-warnings to build anyway, or silence a lint with #allow(lint, "reason")

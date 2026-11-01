@@ -1,4 +1,4 @@
-#DB = sqlite("./test_db/Chinook_Sqlite.sqlite");
+#DB = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- this is a comment
 

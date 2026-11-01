@@ -1,0 +1,16 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.TrackId == 1).select(.Milliseconds // 1000)!;\")"
+---
+error[E0315]: computed columns need a name
+ --> app.yql:2:41
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Milliseconds // 1000)!;
+  |                                         ^^^^^^^^^^^^^^^^^^^^^ this column has no name
+  |
+  = help: name it with `as`
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Milliseconds // 1000 as <name>)!;
+  |                                                              ++++++++++
+
+error: could not compile `app.yql` (1 error)

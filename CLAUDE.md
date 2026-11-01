@@ -8,16 +8,17 @@ tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this fil
 
 ## Commands
 - `cargo build`, `cargo test` (tokenizer unit tests live in `src/tokenizer.rs`)
-- `cargo run -- -c docs/where.yql -o out/`
+- `cargo run -- -c docs/where.yql` (prints SQL; `-o out/` writes one file per DB)
 - Sample DB: `test_db/Chinook_Sqlite.sqlite` (`sqlite3 test_db/Chinook_Sqlite.sqlite '.schema Track'`)
 
 ## Layout
-- `src/main.rs`: entry point
-- `src/cli.rs`: CLI argument parsing
-- `src/tokenizer.rs`: lexer
-- `src/error.rs`: `Err` enum with line:col
-- `src/transpiler.rs`, `src/optimizer.rs`: empty
-- `docs/*.yql`: example programs, kept in sync with the spec
+Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check` (types, safety rules; IR in `ir`) → `optimizer` → `transpiler` (SQLite SQL). `lib.rs` drives it (`compile()`), and `main.rs` is the CLI.
+- `src/diag.rs`: diagnostics, the rustc-style renderer, did-you-mean, and the lint registry
+- `src/schema.rs`: read-only SQLite introspection; `src/types.rs`: YQL types and the DB type mapping
+- `src/explain.rs`: `yqlc explain` texts. Every error code needs one (a test enforces this)
+- `src/cli.rs`: argument parsing
+- `tests/exec.rs` runs generated SQL on real databases and checks the results. `tests/diagnostics.rs` holds the insta snapshots of error output (review them with `cargo insta review`, or `INSTA_UPDATE=always cargo test` and read the diff) and a no-panic fuzz test.
+- `docs/*.yql`: example programs, kept in sync with the spec (DB paths are relative to the .yql file)
 
 ## Core rules (do not deviate without the user's agreement)
 1. DB handles: `#Music = sqlite("path");` / `postgres(..)` / `mysql(..)` / `tsql(..)`. The name is free, and multiple DBs are allowed. Cross-DB queries are an error.

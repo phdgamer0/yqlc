@@ -1,0 +1,22 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Musik.Track.where(.TrackId == 1).select(.Name)!;\")"
+---
+warning[unused_db]: database `Music` is declared but never used
+ --> app.yql:1:2
+  |
+1 | #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+  |  ^^^^^ declared here
+
+error[E0203]: cannot find `Musik`
+ --> app.yql:2:1
+  |
+2 | Musik.Track.where(.TrackId == 1).select(.Name)!;
+  | ^^^^^ not found in this scope
+  |
+  = help: did you mean `Music`?
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Name)!;
+  | ~~~~~
+
+error: could not compile `app.yql` (1 error, 1 warning)

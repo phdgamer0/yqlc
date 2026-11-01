@@ -1,0 +1,28 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.all_rows().limit(5).where(.TrackId > 1).select(.Name)!;\")"
+---
+error[E0306]: redundant `.all_rows()`
+ --> app.yql:2:12
+  |
+2 | Music.Track.all_rows().limit(5).where(.TrackId > 1).select(.Name)!;
+  |            ^^^^^^^^^^^ `.all_rows()` is not needed
+  |                                -------------------- the query is filtered here
+  |
+  = note: safety markers are only allowed where they acknowledge something; a redundant one is an error
+  = help: remove `.all_rows()`
+  |
+2 | Music.Track.limit(5).where(.TrackId > 1).select(.Name)!;
+  |            -----------
+
+error[E0310]: `.where()` must come before `.limit()`
+ --> app.yql:2:32
+  |
+2 | Music.Track.all_rows().limit(5).where(.TrackId > 1).select(.Name)!;
+  |                                ^^^^^^^^^^^^^^^^^^^^ `.where()` here
+  |                       --------- `.limit()` was applied first
+  |
+  = note: filters run before projection, ordering and limits; YQL requires them first so the code reads in execution order
+  = help: move `.where(...)` before `.limit(...)`
+
+error: could not compile `app.yql` (2 errors)

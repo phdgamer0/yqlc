@@ -1,0 +1,57 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.Nme == 1).select(.Name)!;\\nMusic.Genre.where(.GenreId == \\\"1\\\").select(.Name)!;\\nMusic.Album!;\")"
+---
+error[E0202]: unknown column `Nme` on `Track`
+ --> app.yql:2:20
+  |
+2 | Music.Track.where(.Nme == 1).select(.Name)!;
+  |                    ^^^ no such column
+  |
+  = help: did you mean `Name`?
+  |
+2 | Music.Track.where(.Name == 1).select(.Name)!;
+  |                    ~~~~
+
+error[E0301]: mismatched types: `i64` == `String<1>`
+ --> app.yql:3:31
+  |
+3 | Music.Genre.where(.GenreId == "1").select(.Name)!;
+  |                               ^^^ this is `String<1>`
+  |                   -------- this is `i64`
+  |
+  = note: YQL never converts types implicitly
+
+error[E0304]: a query without a filter needs `.all_rows()`
+ --> app.yql:4:1
+  |
+4 | Music.Album!;
+  | ^^^^^^^^^^^ this reads every row of `Album`
+  |
+  = note: reading, updating or deleting a whole table must be explicit
+  = help: if you really mean every row, say so
+  |
+4 | Music.Album.all_rows()!;
+  |            +++++++++++
+  = help: or add a filter
+  |
+4 | Music.Album.where(<condition>)!;
+  |            +++++++++++++++++++
+
+error[E0305]: a query without `.select(...)` needs `.all_cols()`
+ --> app.yql:4:1
+  |
+4 | Music.Album!;
+  | ^^^^^^^^^^^ this returns every column of `Album`
+  |
+  = note: selecting all columns must be explicit
+  = help: if you really want every column, say so
+  |
+4 | Music.Album.all_cols()!;
+  |            +++++++++++
+  = help: or pick the columns you need
+  |
+4 | Music.Album.select(.AlbumId, .Title)!;
+  |            +++++++++++++++++++++++++
+
+error: could not compile `app.yql` (4 errors)

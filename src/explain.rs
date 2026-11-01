@@ -1,0 +1,73 @@
+//! Long-form explanations for `yqlc explain CODE`. Every error code emitted anywhere in the
+//! compiler must have an entry (enforced by a test below).
+
+pub fn explain(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "E0001" => "An invalid character was found in the source.\n\nYQL uses `&&`/`and` and `||`/`or` for logic. Parameters are not written with `$`; declare them as fn parameters.",
+        "E0002" => "A string literal was not closed.\n\nWrong:  .where(.Name == \"AC/DC)\nRight:  .where(.Name == \"AC/DC\")",
+        "E0003" => "A number literal has an invalid suffix.\n\nValid suffixes: `i32`, `i64`, `f64`, `d` (Decimal).\nExponents (`1e10`) and digit separators (`1_000`) are not supported.\n\nRight:  18i32   0.99d   2f64",
+        "E0004" => "Unknown escape sequence in a string.\n\nSupported: \\n \\r \\t \\0 \\\\ \\\" \\'",
+        "E0005" => "A block comment was not closed. Block comments nest, so every `/*` needs its own `*/`.",
+        "E0006" => "A literal has invalid contents.\n\ndate\"2009-01-31\"   time\"13:05:00\"   datetime\"2009-01-31T13:05:00\"\nuuid\"0f8fad5b-d9cb-469f-a165-70867728950e\"\n\nDates must exist in the calendar (no 2023-02-29).\nLike patterns may only escape `%`, `_` and `\\` with a backslash.",
+        "E0101" => "Syntax error: the parser expected something else here.\n\nEvery statement ends with `;`. Fired queries end with `!;`.",
+        "E0102" => "`!` (fire) is in the wrong place.\n\nA query is fired once, at the very end of a statement:\n\n    Music.Track.where(.TrackId == 1).all_cols()!;\n\nAliases cannot be fired, and queries passed as arguments are not fired.",
+        "E0104" => "Comparisons cannot be chained.\n\nWrong:  .where(1 < .TrackId < 10)\nRight:  .where(1 < .TrackId && .TrackId < 10)\n   or:  .where(.TrackId.between(2, 9))",
+        "E0105" => "A statement has no effect.\n\nA query is a value; it does nothing until it is fired with `!`:\n\n    Music.Track.where(.TrackId == 1).all_cols()!;",
+        "E0106" => "`as` names output columns and is only valid inside `.select(...)`.",
+        "E0110" => "This feature is part of the YQL spec (docs/SPEC.md) but is not implemented yet.",
+        "E0201" => "The database has no table with this name. Names are case-sensitive.",
+        "E0202" => "The table has no column with this name. Names are case-sensitive, exactly as in the database.",
+        "E0203" => "A name could not be found, or is used before it is defined.\n\nDatabases, aliases and other items must be defined above the line that uses them.",
+        "E0205" => "A name is defined twice. Bindings are immutable; choose another name.",
+        "E0206" => "This value or query has no such method or field.\n\nThere is no `.unwrap()`: handle NULL with `x ?? default` or `.is_some()`.",
+        "E0207" => "Unknown dialect. Use sqlite(\"...\"), postgres(\"...\"), mysql(\"...\") or tsql(\"...\").",
+        "E0301" => "Mismatched types. YQL never converts implicitly, not even i64 to f64.\n\nWrong:  .where(.UnitPrice > 0.99)      -- Decimal vs f64\nRight:  .where(.UnitPrice > 0.99d)\n\nConvert explicitly with constructor functions: f64(x), i64(x), Decimal(x), String(x).",
+        "E0302" => "A nullable value (`T?`) is used where a non-null `T` is required.\n\nIn SQL, NULL compared to anything is unknown, which silently drops rows. YQL makes you decide:\n\n    .where((.Composer ?? \"\") == \"AC/DC\")\n    .where(.Composer.is_some())\n\nComparing with `null` is never true; use `.is_null()` / `.is_some()`.",
+        "E0304" => "A query has no `.where(...)`, so it touches every row. Say so explicitly:\n\n    Music.Track.all_rows().select(.Name)!;\n\nThis prevents accidents like deleting a whole table.",
+        "E0305" => "A query has no `.select(...)`, so it returns every column. Say so explicitly:\n\n    Music.Track.where(.TrackId == 1).all_cols()!;\n\nor list the columns you need with `.select(.A, .B)`.",
+        "E0306" => "A safety marker is redundant: `.all_rows()` with a `.where(...)`, or `.all_cols()` with a `.select(...)`. Remove it.",
+        "E0308" => "A method or function was called with the wrong number of arguments.",
+        "E0309" => "`.all_rows()` must be called directly on the table:\n\n    Music.Track.all_rows().order_by(.Name).select(.Name)!;",
+        "E0310" => "Query methods are in the wrong order.\n\nYQL requires methods in execution order: filters (`where`) first, then ordering, then row limits (`limit`, `offset`, `first`). Projection (`select`/`all_cols`) may come anywhere after the filters.",
+        "E0311" => "A query method is applied twice. Combine the calls, e.g. `.order_by(.A, .B)`.",
+        "E0312" => "A value of the wrong kind is used here, e.g. firing something that is not a query, or using a query where a value is expected.",
+        "E0313" => "A literal or constant expression is out of range or invalid (integer overflow, NUL in a string, negative row count).",
+        "E0314" => "A column (`.Col`) is used outside a query method. Columns only exist inside `.where(...)`, `.select(...)`, `.order_by(...)` and similar.",
+        "E0315" => "Output columns need unique names. Computed columns are named with `as`:\n\n    .select(.Name, .Milliseconds // 1000 as secs)",
+        "E0316" => "An operation is not defined for this type, e.g. `<` on bool, `//` on f64, or `++` on numbers.",
+        "E0317" => "Division by a literal zero.",
+        "E0318" => "`.in([])` with an empty list is always false.",
+        "E0319" => "A conversion to the type the value already has. Remove it.",
+        "E0320" => "A filter or ordering key does not depend on the row, so it is the same for every row.\n\nWrong:  .order_by(1)        -- in SQL this would mean \"the first column\"\nWrong:  .where(true)\nRight:  .order_by(.Name)    .where(.TrackId > 18)",
+        "E0321" => "A `.where(...)` condition is always true, so it filters nothing. That would bypass the `.all_rows()` rule.\n\nWrong:  Music.Track.where(.TrackId == .TrackId).select(.Name)!;\nRight:  Music.Track.all_rows().select(.Name)!;",
+        "E0322" => "Aliases that use aliases are nested too deeply. Flatten the chain.",
+        "E0501" => "The schema of a database could not be read at compile time. For sqlite, the path is resolved relative to the .yql file and the file must exist; it is opened read-only.",
+        "E0502" => "A column's declared type has no YQL equivalent (see docs/SPEC.md §7). Select other columns explicitly.",
+        "E0701" => "`#allow(lint, \"reason\")` requires a reason. Reasons are recorded so reviewers can audit silenced lints.",
+        "E0702" => "Unknown lint name in an attribute. The lints are listed in docs/SPEC.md §13.3.",
+        "E0703" => "A lint attribute without `;` applies to the next item, but no item follows. End it with `;` to apply it to the whole file.",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_emitted_code_is_explained() {
+        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check.rs"), include_str!("lib.rs")];
+        let mut missing = Vec::new();
+        for src in sources {
+            let mut rest = src;
+            while let Some(i) = rest.find("\"E0") {
+                let code = &rest[i + 1..(i + 6).min(rest.len())];
+                if code.len() == 5 && code[1..].bytes().all(|b| b.is_ascii_digit()) && explain(code).is_none() {
+                    missing.push(code.to_string());
+                }
+                rest = &rest[i + 3..];
+            }
+        }
+        assert!(missing.is_empty(), "codes without explanation: {missing:?}");
+    }
+}

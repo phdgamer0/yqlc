@@ -1,0 +1,16 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.TrackId == 1).all_cols()!\\nMusic.Genre.all_rows().all_cols()!;\")"
+---
+error[E0101]: expected `;`, found `Music`
+ --> app.yql:2:45
+  |
+2 | Music.Track.where(.TrackId == 1).all_cols()!
+  |                                             ^ expected `;` here
+  |
+  = help: add a semicolon
+  |
+2 | Music.Track.where(.TrackId == 1).all_cols()!;
+  |                                             +
+
+error: could not compile `app.yql` (1 error)

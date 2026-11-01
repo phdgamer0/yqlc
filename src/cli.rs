@@ -1,111 +1,186 @@
-use crate::error;
-use std::env::ArgsOs;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
-#[repr(u8)]
-pub enum TargetLang {
-    PostgreSQL,
-    SQLite,
-    MySQL,
-    Tsql,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Human,
+    Json,
 }
 
-pub struct Res {
-    pub in_path: Option<Box<Path>>,
-    pub out_path: Option<Box<Path>>,
-    pub target_lang: Option<TargetLang>,
+#[derive(Debug, PartialEq)]
+pub struct CompileArgs {
+    pub in_path: PathBuf,
+    pub out_path: Option<PathBuf>,
+    pub target: Option<String>,
+    pub allow_warnings: bool,
+    pub pedantic: bool,
+    pub opt_level: u8,
+    pub format: Format,
 }
 
-impl Res {
-    pub fn new(in_path: Option<Box<Path>>, out_path: Option<Box<Path>>, target_lang: Option<TargetLang>) -> Self {
-        Self { in_path, out_path, target_lang }
-    }
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Compile(CompileArgs),
+    Explain(String),
+    Help,
+    Version,
 }
 
-#[inline(always)]
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub fn show_usage() -> &'static str {
-    "YQLC - A safe SQL Ahead of time compiler
-Usage: yqlc <FLAGS>
-    -c    --compile  FILE  # The target file to be compiled
-    -o    --output   FILE  # The output file
-    -t    --target   LANG  # The target language to be compiled into, currently supported languages are: PostgreSQL, SQLite, MySQL, TSQL
-    -v    --version        # Prints the current version
-    -h    --help           # Prints this message to standard output"
+    "YQLC - a type-safe, ahead-of-time compiler from YQL to SQL
+Usage: yqlc -c FILE [FLAGS]
+       yqlc explain CODE
+    -c    --compile  FILE      The .yql file to compile
+    -o    --output   PATH      Output file, or a directory (ending in `/`) for one file per database.
+                               Without -o the SQL is printed to standard output
+    -t    --target   DIALECT   Override the dialect of every database (sqlite)
+          --allow-warnings     Warnings no longer fail the build (by default they do)
+          --pedantic           Enable the pedantic lint group
+    -O0 | -O1 | -O2            Optimizer level (default -O1)
+          --format   human|json  Diagnostic format (default human)
+    -v    --version            Print the version
+    -h    --help               Print this message"
 }
 
-#[inline(always)]
-pub fn get_target(s: &str) -> Option<TargetLang> {
-    match s.to_lowercase().as_str() {
-        "postgresql" => Some(TargetLang::PostgreSQL),
-        "mysql" => Some(TargetLang::MySQL),
-        "sqlite" => Some(TargetLang::SQLite),
-        "tsql" => Some(TargetLang::Tsql),
-        _ => None,
+fn value(it: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<String, String> {
+    match it.next() {
+        Some(v) => v.into_string().map_err(|_| format!("the value of `{flag}` is not valid UTF-8")),
+        None => Err(format!("`{flag}` needs a value")),
     }
 }
-#[inline(always)]
-pub fn parse_os_args(args: ArgsOs) -> Result<Option<Res>, Box<dyn std::error::Error>> {
-    let mut counter: usize = 1;
-    let mut iter = args.into_iter();
-    iter.next();
-    let mut res: Res = Res::new(None, None, None);
-    while let Some(s) = iter.next() {
-        counter += 1;
-        let c = s.into_string().unwrap();
-        if c.starts_with("--") {
-            if c.eq_ignore_ascii_case("--help") {
-                println!("{}", show_usage());
-                return Ok(None);
+
+/// Parses the arguments after the program name.
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut it = args.into_iter();
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut allow_warnings = false;
+    let mut pedantic = false;
+    let mut opt_level: Option<u8> = None;
+    let mut format: Option<Format> = None;
+    let mut first = true;
+    while let Some(raw) = it.next() {
+        let arg = raw.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())?;
+        let first_arg = first;
+        if first && arg == "explain" {
+            let code = value(&mut it, "explain")?;
+            if let Some(extra) = it.next() {
+                return Err(format!("unexpected argument `{}`", extra.to_string_lossy()));
             }
-            else if c.eq_ignore_ascii_case("--version") {
-                println!("YQLC - version 0.1.0");
-                return Ok(None);
+            return Ok(Command::Explain(code));
+        }
+        first = false;
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-v" | "--version" => return Ok(Command::Version),
+            "-c" | "--compile" => {
+                if in_path.is_some() {
+                    return Err("`--compile` is given more than once".to_string());
+                }
+                in_path = Some(PathBuf::from(value(&mut it, &arg)?));
             }
-            else if c.eq_ignore_ascii_case("--output") {
-                if res.out_path.is_none() {
-                    res.out_path = Some(Box::from(Path::new(&(iter.next().unwrap().into_string().unwrap()))));
-                    counter += 1;
+            "-o" | "--output" => {
+                if out_path.is_some() {
+                    return Err("`--output` is given more than once".to_string());
+                }
+                out_path = Some(PathBuf::from(value(&mut it, &arg)?));
+            }
+            "-t" | "--target" => {
+                if target.is_some() {
+                    return Err("`--target` is given more than once".to_string());
+                }
+                let t = value(&mut it, &arg)?.to_lowercase();
+                match t.as_str() {
+                    "sqlite" => target = Some(t),
+                    "postgres" | "postgresql" | "mysql" | "tsql" => return Err(format!("target `{t}` is not supported yet; only `sqlite` is implemented")),
+                    _ => return Err(format!("unknown target `{t}`; expected sqlite, postgres, mysql or tsql")),
+                }
+            }
+            "--allow-warnings" => allow_warnings = true,
+            "--pedantic" => pedantic = true,
+            "-O0" | "-O1" | "-O2" => {
+                if opt_level.is_some() {
+                    return Err("the optimizer level is given more than once".to_string());
+                }
+                opt_level = Some(arg.as_bytes()[2] - b'0');
+            }
+            "--format" => {
+                if format.is_some() {
+                    return Err("`--format` is given more than once".to_string());
+                }
+                format = Some(match value(&mut it, &arg)?.as_str() {
+                    "human" => Format::Human,
+                    "json" => Format::Json,
+                    other => return Err(format!("unknown format `{other}`; expected `human` or `json`")),
+                });
+            }
+            other => {
+                return Err(if other.starts_with('-') {
+                    format!("unknown flag `{other}`")
+                }
+                else if first_arg && other == "fix" {
+                    "the `fix` subcommand is not implemented yet".to_string()
                 }
                 else {
-                    return Err(Box::new(error::Err::Flag(String::from("Duplicated output flag detected"), show_usage())));
-                }
-            }
-            else if c.eq_ignore_ascii_case("--compile") {
-                if res.in_path.is_none() {
-                    res.in_path = Some(Box::from(Path::new(&(iter.next().unwrap().into_string().unwrap()))));
-                    counter += 1;
-                }
-                else {
-                    return Err(Box::new(error::Err::Flag(String::from("Duplicated compile flag detected"), show_usage())));
-                }
-            }
-            else if c.eq_ignore_ascii_case("--target") {
-                if res.target_lang.is_none() {
-                    res.target_lang = get_target(iter.next().unwrap().into_string().unwrap().as_str());
-                    if res.target_lang.is_none() {
-                        return Err(Box::new(error::Err::Flag(String::from("Invalid target."), show_usage())));
-                    }
-                    counter += 1;
-                }
-                else {
-                    return Err(Box::new(error::Err::Flag(String::from("Duplicated target flag detected"), show_usage())));
-                }
+                    format!("unexpected argument `{other}`; did you mean `-c {other}`?")
+                });
             }
         }
     }
-    if counter == 1 {
-        return Err(Box::new(error::Err::Flag(String::from("No argument passed"), show_usage())));
+    let Some(in_path) = in_path else {
+        return Err("no input file; pass one with `-c FILE`".to_string());
+    };
+    Ok(Command::Compile(CompileArgs {
+        in_path,
+        out_path,
+        target,
+        allow_warnings,
+        pedantic,
+        opt_level: opt_level.unwrap_or(1),
+        format: format.unwrap_or(Format::Human),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Command, String> {
+        parse_args(args.iter().map(OsString::from))
     }
-    if res.in_path.is_none() {
-        return Err(Box::new(error::Err::Flag(String::from("No file given to compile"), show_usage())));
+
+    #[test]
+    fn compile_flags() {
+        let Ok(Command::Compile(c)) = p(&["-c", "a.yql", "-o", "out/", "-O2", "--allow-warnings", "--format", "json"]) else { panic!() };
+        assert_eq!(c.in_path, PathBuf::from("a.yql"));
+        assert_eq!(c.out_path, Some(PathBuf::from("out/")));
+        assert_eq!(c.opt_level, 2);
+        assert!(c.allow_warnings);
+        assert_eq!(c.format, Format::Json);
+        let Ok(Command::Compile(c)) = p(&["--compile", "a.yql"]) else { panic!() };
+        assert_eq!(c.opt_level, 1);
+        assert_eq!(c.format, Format::Human);
     }
-    if res.out_path.is_none() {
-        println!("Warning: no output file passed, using the default \"out.query\"...");
-        res.out_path = Some(Box::from(Path::new("./out.query")));
+
+    #[test]
+    fn errors_instead_of_panics() {
+        assert!(p(&[]).is_err());
+        assert!(p(&["-c"]).is_err());
+        assert!(p(&["-c", "a", "-c", "b"]).is_err());
+        assert!(p(&["-c", "a", "--bogus"]).is_err());
+        assert!(p(&["a.yql"]).unwrap_err().contains("-c a.yql"));
+        assert!(p(&["-c", "a", "-t", "oracle"]).is_err());
+        assert!(p(&["-c", "a", "-O1", "-O2"]).is_err());
+        assert!(p(&["explain"]).is_err());
     }
-    if res.target_lang.is_none() {
-        println!("Warning: no target language passed, using PostgreSQL as default...");
-        res.target_lang = Some(TargetLang::PostgreSQL);
+
+    #[test]
+    fn other_commands() {
+        assert_eq!(p(&["explain", "E0304"]), Ok(Command::Explain("E0304".into())));
+        assert_eq!(p(&["-h"]), Ok(Command::Help));
+        assert_eq!(p(&["--version"]), Ok(Command::Version));
     }
-    Ok(Some(res))
 }

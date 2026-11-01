@@ -1,0 +1,21 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.select(.Name)!;\")"
+---
+error[E0304]: a query without a filter needs `.all_rows()`
+ --> app.yql:2:1
+  |
+2 | Music.Track.select(.Name)!;
+  | ^^^^^^^^^^^ this reads every row of `Track`
+  |
+  = note: reading, updating or deleting a whole table must be explicit
+  = help: if you really mean every row, say so
+  |
+2 | Music.Track.all_rows().select(.Name)!;
+  |            +++++++++++
+  = help: or add a filter
+  |
+2 | Music.Track.where(<condition>).select(.Name)!;
+  |            +++++++++++++++++++
+
+error: could not compile `app.yql` (1 error)

@@ -1,0 +1,245 @@
+//! One test per bug found in review, so none of them can come back.
+use rusqlite::Connection;
+use rusqlite::types::Value;
+use std::path::PathBuf;
+use yqlc::{Compiled, FsLoader, Options, compile};
+
+fn chinook() -> String {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test_db/Chinook_Sqlite.sqlite").to_string()
+}
+
+fn comp(body: &str) -> (Compiled, String) {
+    let src = format!("#M = sqlite(\"{}\");\n{body}\n", chinook());
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    (c, src)
+}
+
+fn codes(body: &str) -> Vec<String> {
+    comp(body).0.diags.iter().map(|d| d.code_str()).collect()
+}
+
+fn sql(body: &str) -> String {
+    let (c, src) = comp(body);
+    assert!(c.diags.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
+    c.outputs[0].sql.lines().filter(|l| !l.starts_with("--") && !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn rows(body: &str) -> Vec<Vec<Value>> {
+    let q = sql(body);
+    let conn = Connection::open(chinook()).unwrap();
+    let mut st = conn.prepare(&q).unwrap();
+    let n = st.column_count();
+    st.query_map([], |r| (0..n).map(|i| r.get::<_, Value>(i)).collect()).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// The replacement text of the first suggestion with the given message prefix.
+fn fix(body: &str, msg: &str) -> String {
+    let (c, _) = comp(body);
+    c.diags.iter().flat_map(|d| d.helps.iter()).find(|h| h.msg.starts_with(msg)).and_then(|h| h.suggestion.clone()).map(|s| s.replacement).unwrap_or_else(|| panic!("no fix `{msg}`"))
+}
+
+#[test]
+fn constant_order_keys_are_rejected() {
+    // `ORDER BY 1` would silently mean "the first output column"
+    assert_eq!(codes("M.Track.where(.TrackId < 5).order_by(1).select(.Name)!;"), ["E0320"]);
+    assert_eq!(codes("M.Track.where(.TrackId < 5).order_by(1 + 1).select(.Name)!;"), ["E0320"]);
+    assert_eq!(codes("M.Track.where(.TrackId < 5).order_by(-1).select(.Name)!;"), ["E0320"]);
+}
+
+#[test]
+fn always_true_filters_cannot_bypass_all_rows() {
+    assert_eq!(codes("M.Track.where(true).all_cols()!;"), ["E0320"]);
+    assert_eq!(codes("alias yes = true;\nM.Track.where(yes).all_cols()!;"), ["E0320"]);
+    for cond in [".TrackId > 0 || true", ".TrackId == .TrackId", ".Name.ends_with(\"\")", ".Name.contains(\"\")", ".Name.like(\"%\")", ".TrackId > 5 || !(.TrackId > 5)", ".TrackId.is_some()"] {
+        let c = codes(&format!("M.Track.where({cond}).select(.Name)!;"));
+        assert!(c.contains(&"E0321".to_string()), "{cond}: {c:?}");
+    }
+    // a contradiction is suspicious but not unsafe
+    assert_eq!(codes("M.Track.where(.TrackId != .TrackId).select(.Name)!;"), ["contradiction"]);
+}
+
+#[test]
+fn long_chains_are_limited_instead_of_crashing() {
+    let long = vec![".TrackId"; 2000].join(" + ");
+    assert!(codes(&format!("M.Track.where({long} > 0).select(.Name)!;")).contains(&"E0101".to_string()));
+    let methods = ".lower()".repeat(5000);
+    assert!(codes(&format!("M.Track.where(.Name{methods} == \"x\").select(.Name)!;")).contains(&"E0101".to_string()));
+    let limits = ".limit(1)".repeat(100_000);
+    assert!(codes(&format!("M.Track.all_rows(){limits}.select(.Name)!;")).contains(&"E0101".to_string()));
+}
+
+#[test]
+fn deepest_allowed_expression_compiles_on_a_normal_stack() {
+    // the CLI runs on a 256 MB stack; make sure the limit also fits an 8 MB main-thread stack
+    let h = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let n = yqlc::parser::MAX_DEPTH - 10;
+            let long = vec![".TrackId"; n].join(" + ");
+            sql(&format!("M.Track.where({long} > 0).select(.Name)!;"))
+        })
+        .unwrap();
+    assert!(h.join().unwrap().contains("WHERE"));
+}
+
+#[test]
+fn nested_floor_division_stays_small_and_correct() {
+    let q = format!("M.Track.where(.TrackId == 1).select((0 - .Milliseconds){} as x)!;", " // 2".repeat(16));
+    let s = sql(&q);
+    assert!(s.len() < 5000, "SQL grew to {} bytes", s.len());
+    let got = rows(&q);
+    let ms: i64 = 343719;
+    let mut want = -ms;
+    for _ in 0..16 {
+        want = want.div_euclid(2);
+    }
+    assert_eq!(got[0][0], Value::Integer(want));
+}
+
+#[test]
+fn nested_constant_overflow_is_caught() {
+    for e in ["9223372036854775807 - 1 + 2", "- -9223372036854775808", "-(-9223372036854775807 - 1)", "(2147483647i32 - 1i32) + 2i32", "abs(-9223372036854775808)"] {
+        assert_eq!(codes(&format!("M.Track.where(.TrackId == 1).select({e} as x)!;")), ["E0313"], "{e}");
+    }
+    // i64::MIN % -1 is 0, not an overflow
+    assert_eq!(rows("M.Track.where(.TrackId == 1).select(-9223372036854775808 % -1 as x)!;")[0][0], Value::Integer(0));
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(.Milliseconds / (1 - 1) as x)!;"), ["E0317"]);
+}
+
+#[test]
+fn suggestions_keep_precedence() {
+    assert_eq!(fix("M.Track.where(!(.TrackId > 5) == null).select(.Name)!;", "to check"), "(!(.TrackId > 5)).is_null()");
+    assert_eq!(fix("M.Track.where(i64(.TrackId + 1) * 2 > 5).select(.Name)!;", "remove the conversion"), "(.TrackId + 1)");
+    assert_eq!(fix("M.Track.where(.UnitPrice > - 5).select(.Name)!;", "write the literal"), "-5d");
+    assert_eq!(fix("M.Track.where(.UnitPrice > 0.99).select(.Name)!;", "write the literal"), "0.99d");
+}
+
+#[test]
+fn alias_of_a_table_gets_the_fix_at_the_use_site() {
+    let (c, src) = comp("alias t = M.Track;\nt.where(.TrackId == 1).all_cols()!;\nt.select(.Name)!;");
+    let d = c.diags.iter().find(|d| d.code_str() == "E0304").unwrap();
+    let span = d.primary_span().unwrap();
+    assert_eq!(&src[span], "t");
+    // an alias that already applies methods gets no machine-applicable fix
+    let (c, _) = comp("alias t = M.Track.order_by(.Name);\nt.select(.Name)!;");
+    let d = c.diags.iter().find(|d| d.code_str() == "E0304").unwrap();
+    assert!(d.helps.iter().all(|h| h.suggestion.as_ref().is_none_or(|s| s.applicability != yqlc::diag::Applicability::MachineApplicable)));
+}
+
+#[test]
+fn lint_attributes_scope_correctly() {
+    // a lint inside an alias body follows the alias' attributes
+    assert!(codes("#allow(useless_null_check, \"known\")\nalias a = .TrackId.is_some() && .TrackId > 1;\nM.Track.where(a).select(.Name)!;").is_empty());
+    // an item attribute directly before a file-wide one has nothing to apply to
+    assert_eq!(codes("#allow(useless_null_check, \"r\")\n#warn(float_equality);\nM.Track.where(.TrackId == 1).select(.Name)!;"), ["E0703"]);
+    // a broken attribute does not swallow the next statement
+    let c = codes("#allow(float_equality, \"a\", \"b\")\nM.Track.select(.Name)!;");
+    assert!(c.contains(&"E0101".to_string()) && c.contains(&"E0304".to_string()), "{c:?}");
+}
+
+#[test]
+fn division_before_a_comment_is_not_floor_division() {
+    assert!(sql("M.Track.where(.TrackId == 1).select(.Milliseconds / /* to seconds */ 1000 as s)!;").contains("/ 1000"));
+}
+
+#[test]
+fn datetime_literals_are_canonical() {
+    let a = rows("M.Invoice.where(.InvoiceDate == datetime\"2021-01-01T00:00:00.000\").select(.InvoiceId)!;");
+    let b = rows("M.Invoice.where(.InvoiceDate == datetime\"2021-01-01T00:00:00\").select(.InvoiceId)!;");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn no_follow_on_errors() {
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(String(1e20) as s)!;"), ["E0003"]);
+    assert_eq!(codes("let x = M.Track;\nx.select(.Name)!;"), ["E0110"]);
+    assert_eq!(codes("alias a = b;\nalias b = .TrackId > 1;\nM.Track.where(a).select(.Name)!;"), ["E0203"]);
+}
+
+#[test]
+fn unsupported_syntax_says_so() {
+    for body in [
+        "M.Track.where(.TrackId == 1).select(raw<i64>(\"1\") as x)!;",
+        "M.tx { M.Track.all_rows().all_cols()!; }",
+        "M.create table X { id: i64 }!;",
+        "M.Track.all_rows().select(row_number(order_by: .Name) as n)!;",
+        "M.Track.where(t => t.TrackId == 1).select(.Name)!;",
+    ] {
+        assert_eq!(codes(body), ["E0110"], "{body}");
+    }
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(.Name.truncate(.TrackId) as n)!;"), ["E0110"]);
+}
+
+#[test]
+fn did_you_mean_is_not_reckless() {
+    let (c, _) = comp("M.Genre.where(.GenreId == 1).select(.é)!;");
+    assert!(c.diags[0].helps.iter().all(|h| h.suggestion.is_none()), "{:?}", c.diags[0]);
+    let (c, _) = comp("M.Genre.where(.GenreId == 1).select(.Nmae)!;");
+    let s = c.diags[0].helps[0].suggestion.as_ref().unwrap();
+    assert_eq!(s.applicability, yqlc::diag::Applicability::MaybeIncorrect);
+}
+
+#[test]
+fn trim_strips_all_ascii_whitespace() {
+    let got = rows("M.Genre.where(.GenreId == 1).select(\"\\t\\n x \\r\".trim() as t)!;");
+    assert_eq!(got[0][0], Value::Text("x".into()));
+}
+
+#[test]
+fn file_names_cannot_inject_sql() {
+    let src = format!("#M = sqlite(\"{}\");\nM.Genre.where(.GenreId == 1).select(.Name)!;\n", chinook());
+    let c = compile(&src, "inj\nDROP TABLE T;\n.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    assert!(c.outputs[0].sql.lines().all(|l| l.starts_with("--") || l.is_empty() || l.starts_with("SELECT")), "{}", c.outputs[0].sql);
+}
+
+#[test]
+fn output_cannot_overwrite_inputs() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("overwrite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("t.db");
+    Connection::open(&db).unwrap().execute_batch("CREATE TABLE IF NOT EXISTS T (id INTEGER PRIMARY KEY);").unwrap();
+    let input = dir.join("x.yql");
+    std::fs::write(&input, "#D = sqlite(\"t.db\");\nD.T.where(.id == 1).all_cols()!;\n").unwrap();
+    let src = std::fs::read_to_string(&input).unwrap();
+    let c = compile(&src, "x.yql", &FsLoader { base_dir: dir.clone() }, &Options::default());
+    assert!(c.diags.is_empty());
+    for target in [&db, &input] {
+        let t = yqlc::output_paths(Some(target), &c.outputs).unwrap();
+        assert!(yqlc::check_output_targets(&t, &input, &dir, &c.outputs).is_err(), "{}", target.display());
+    }
+    let ok = yqlc::output_paths(Some(&dir.join("out.sql")), &c.outputs).unwrap();
+    assert!(yqlc::check_output_targets(&ok, &input, &dir, &c.outputs).is_ok());
+}
+
+#[test]
+fn generated_columns_are_usable() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let db = dir.join("gen.sqlite");
+    let _ = std::fs::remove_file(&db);
+    Connection::open(&db).unwrap().execute_batch("CREATE TABLE G (a INTEGER NOT NULL, b INTEGER GENERATED ALWAYS AS (a * 2)); INSERT INTO G (a) VALUES (3);").unwrap();
+    let src = format!("#D = sqlite(\"{}\");\nD.G.where((.b ?? 0) == 6).select(.a)!;\n", db.display());
+    let c = compile(&src, "g.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    assert!(c.diags.is_empty(), "{:?}", c.diags);
+}
+
+#[test]
+fn constant_decimals_are_exact() {
+    // SQLite would say 0.1 + 0.2 != 0.3; yqlc computes constants exactly at every -O level
+    assert_eq!(rows("M.Genre.where(.GenreId == 1).select(0.1d + 0.2d == 0.3d as eq, 0.99d * 3d as p)!;")[0], vec![Value::Integer(1), Value::Real(2.97)]);
+    assert!(sql("M.Genre.where(.GenreId == 1).select(-(0.1d + 0.2d) as x)!;").contains("-0.3"));
+}
+
+#[test]
+fn decimal_arithmetic_on_columns_warns_once() {
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(.UnitPrice * 3d + .UnitPrice as p)!;"), ["inexact_decimal"]);
+    assert!(codes("#allow(inexact_decimal, \"rounded for display\")\nM.Track.where(.TrackId == 1).select(.UnitPrice * 3d as p)!;").is_empty());
+    // comparing a column with a literal involves no arithmetic
+    assert!(codes("M.Track.where(.UnitPrice == 0.99d).select(.Name)!;").is_empty());
+}
+
+#[test]
+fn case_mapping_on_sqlite_warns_unless_ascii_literal() {
+    assert_eq!(codes("M.Track.where(.Name.lower() == \"x\").select(.Name)!;"), ["ascii_case_mapping"]);
+    assert_eq!(codes("M.Track.where(.Name == \"É\".upper()).select(.Name)!;"), ["ascii_case_mapping"]);
+    assert!(codes("M.Track.where(.Name == \"abc\".upper()).select(.Name)!;").is_empty());
+}

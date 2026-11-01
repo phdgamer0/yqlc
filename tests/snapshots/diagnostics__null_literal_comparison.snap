@@ -1,0 +1,16 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.Composer == null).select(.Name)!;\")"
+---
+error[E0302]: comparing with `null` using `==`
+ --> app.yql:2:19
+  |
+2 | Music.Track.where(.Composer == null).select(.Name)!;
+  |                   ^^^^^^^^^^^^^^^^^ in SQL this is never true
+  |
+  = help: to check whether the value is NULL, use `.is_null()`
+  |
+2 | Music.Track.where(.Composer.is_null()).select(.Name)!;
+  |                   ~~~~~~~~~~~~~~~~~~~
+
+error: could not compile `app.yql` (1 error)
