@@ -13,7 +13,7 @@ tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this fil
 
 ## Layout
 - `src/main.rs`: entry point
-- `src/parser.rs`: CLI argument parsing (despite its name, it is not the language parser yet)
+- `src/cli.rs`: CLI argument parsing
 - `src/tokenizer.rs`: lexer
 - `src/error.rs`: `Err` enum with line:col
 - `src/transpiler.rs`, `src/optimizer.rs`: empty

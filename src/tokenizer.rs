@@ -1,5 +1,5 @@
 use crate::error::Err;
-use std::{error, fs, path::Path};
+use std::{error, fs, ops::Range, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -42,13 +42,14 @@ pub struct Token {
     pub value: String,
     pub line: usize,
     pub char: usize,
+    pub span: Range<usize>,
     pub token_type: TokenType,
 }
 
 #[allow(dead_code)]
 impl Token {
-    pub fn new(value: String, line: usize, char: usize, token_type: TokenType) -> Self {
-        Self { value, line, char, token_type }
+    pub fn new(value: String, line: usize, char: usize, span: Range<usize>, token_type: TokenType) -> Self {
+        Self { value, line, char, span, token_type }
     }
 }
 
@@ -110,8 +111,16 @@ pub fn tokenize(file_path: &Path) -> Result<Vec<Token>, Box<dyn error::Error>> {
 #[inline(always)]
 fn tokenize_str(src: &str) -> Result<Vec<Token>, Box<dyn error::Error>> {
     let mut s: Vec<char> = src.chars().collect();
+    let mut base: usize = 0;
     if s.first() == Some(&'\u{feff}') {
         s.remove(0);
+        base = '\u{feff}'.len_utf8();
+    }
+    // byte offset of every char index (plus one past the end) for token spans
+    let mut offs: Vec<usize> = Vec::with_capacity(s.len() + 1);
+    offs.push(base);
+    for ch in &s {
+        offs.push(offs[offs.len() - 1] + ch.len_utf8());
     }
     let mut res: Vec<Token> = Vec::new();
     let (mut l, mut c): (usize, usize) = (1, 1);
@@ -138,7 +147,7 @@ fn tokenize_str(src: &str) -> Result<Vec<Token>, Box<dyn error::Error>> {
         }
         else if ch == '"' || ch == '\'' {
             let quote = ch;
-            let (start, start_line) = (c, l);
+            let (start, start_line, start_i) = (c, l, i);
             i += 1;
             c += 1;
             let mut word = String::new();
@@ -187,11 +196,11 @@ fn tokenize_str(src: &str) -> Result<Vec<Token>, Box<dyn error::Error>> {
             if !closed {
                 return Err(Box::new(Err::InvalidToken(start_line, start, String::from("unterminated string literal"))));
             }
-            res.push(Token::new(word, start_line, start, TokenType::String));
+            res.push(Token::new(word, start_line, start, offs[start_i]..offs[i], TokenType::String));
             continue;
         }
         else if ch.is_alphabetic() || ch == '_' {
-            let (start, start_line) = (c, l);
+            let (start, start_line, start_i) = (c, l, i);
             let mut word = String::new();
             word.push(ch);
             c += 1;
@@ -202,11 +211,11 @@ fn tokenize_str(src: &str) -> Result<Vec<Token>, Box<dyn error::Error>> {
                 c += 1;
             }
             let tt = is_kw(word.as_str());
-            res.push(Token::new(word, start_line, start, tt));
+            res.push(Token::new(word, start_line, start, offs[start_i]..offs[i], tt));
             continue;
         }
         else if ch.is_ascii_digit() {
-            let (start, start_line) = (c, l);
+            let (start, start_line, start_i) = (c, l, i);
             let mut word = String::new();
             word.push(ch);
             c += 1;
@@ -229,13 +238,13 @@ fn tokenize_str(src: &str) -> Result<Vec<Token>, Box<dyn error::Error>> {
             if i < s.len() && (s[i].is_alphanumeric() || s[i] == '_') {
                 return Err(Box::new(Err::InvalidToken(l, c, format!("invalid character '{}' after number literal", s[i]))));
             }
-            res.push(Token::new(word, start_line, start, TokenType::Number));
+            res.push(Token::new(word, start_line, start, offs[start_i]..offs[i], TokenType::Number));
             continue;
         }
         else if let Some((j, value, tt)) = pair_token(&s, i, ch) {
-            let (start, start_line) = (c, l);
+            let (start, start_line, start_i) = (c, l, i);
             consume_through(&s, &mut i, &mut l, &mut c, j);
-            res.push(Token::new(String::from(value), start_line, start, tt));
+            res.push(Token::new(String::from(value), start_line, start, offs[start_i]..offs[i], tt));
             continue;
         }
         else {
@@ -259,7 +268,7 @@ fn tokenize_str(src: &str) -> Result<Vec<Token>, Box<dyn error::Error>> {
                     return Err(Box::new(Err::InvalidToken(l, c, format!("invalid token '{other}'"))));
                 }
             };
-            res.push(Token::new(ch.to_string(), l, c, tt));
+            res.push(Token::new(ch.to_string(), l, c, offs[i]..offs[i + 1], tt));
             i += 1;
             c += 1;
             continue;
@@ -355,6 +364,20 @@ mod tests {
     fn invalid_char_errors() {
         assert!(tokenize_str("@").is_err());
         assert!(tokenize_str("&").is_err());
+    }
+    #[test]
+    fn spans_are_byte_offsets() {
+        let src = "café = \"ü\"\n> =";
+        let t = toks(src);
+        assert_eq!(&src[t[0].span.clone()], "café");
+        assert_eq!(&src[t[1].span.clone()], "=");
+        assert_eq!(&src[t[2].span.clone()], "\"ü\"");
+        assert_eq!(&src[t[3].span.clone()], "> =");
+    }
+    #[test]
+    fn spans_account_for_bom() {
+        let src = "\u{feff}x";
+        assert_eq!(&src[toks(src)[0].span.clone()], "x");
     }
     #[test]
     fn keywords_and_identifiers() {

@@ -1,8 +1,8 @@
 use std::env::args_os;
+mod cli;
 mod error;
-mod parser;
 mod tokenizer;
-use parser::parse_os_args;
+use cli::parse_os_args;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let val = parse_os_args(args_os())
