@@ -1,0 +1,37 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track!;\")"
+---
+error[E0304]: a query without a filter needs `.all_rows()`
+ --> app.yql:2:1
+  |
+2 | Music.Track!;
+  | ^^^^^^^^^^^ this reads every row of `Track`
+  |
+  = note: reading, updating or deleting a whole table must be explicit
+  = help: if you really mean every row, say so
+  |
+2 | Music.Track.all_rows()!;
+  |            +++++++++++
+  = help: or add a filter
+  |
+2 | Music.Track.where(<condition>)!;
+  |            +++++++++++++++++++
+
+error[E0305]: a query without `.select(...)` needs `.all_cols()`
+ --> app.yql:2:1
+  |
+2 | Music.Track!;
+  | ^^^^^^^^^^^ this returns every column of `Track`
+  |
+  = note: selecting all columns must be explicit
+  = help: if you really want every column, say so
+  |
+2 | Music.Track.all_cols()!;
+  |            +++++++++++
+  = help: or pick the columns you need
+  |
+2 | Music.Track.select(.TrackId, .Name)!;
+  |            ++++++++++++++++++++++++
+
+error: could not compile `app.yql` (2 errors)

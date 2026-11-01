@@ -1,0 +1,16 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.TrackId == 1).select(.Name + \\\"x\\\" as n)!;\")"
+---
+error[E0316]: `String<200>` cannot be used with `+`
+ --> app.yql:2:41
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Name + "x" as n)!;
+  |                                         ^^^^^ not a number
+  |
+  = help: strings are concatenated with `++`
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Name ++ "x" as n)!;
+  |                                               ~~
+
+error: could not compile `app.yql` (1 error)

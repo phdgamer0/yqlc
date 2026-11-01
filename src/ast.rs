@@ -1,0 +1,143 @@
+use crate::diag::Span;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+/// `#allow(lint, "reason")`, `#warn(lint)`, `#deny(lint)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LintAttr {
+    pub level: Ident,
+    pub lint: Ident,
+    pub reason: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// Item-scoped lint attributes written directly before the item.
+    pub attrs: Vec<LintAttr>,
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemKind {
+    /// `#Name = dialect("conn");`
+    Db { name: Ident, dialect: Ident, conn: String, conn_span: Span },
+    /// `#allow(..);` with a `;` applies to the whole file.
+    FileLint(LintAttr),
+    /// `alias name = expr;`
+    Alias { name: Ident, value: Expr },
+    /// `expr!;`
+    Fire { expr: Expr, bang: Span },
+    /// `expr;` without `!` (always an error, reported by the checker with a fix).
+    Bare { expr: Expr },
+    /// An item that is not implemented yet (already reported). Its name, if any, is remembered
+    /// so later uses do not produce follow-on errors.
+    Unsupported { name: Option<Ident> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Mod,
+    Concat,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    And,
+    Or,
+    Coalesce,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::FloorDiv => "//",
+            BinOp::Mod => "%",
+            BinOp::Concat => "++",
+            BinOp::Eq => "==",
+            BinOp::Neq => "!=",
+            BinOp::Lt => "<",
+            BinOp::Lte => "<=",
+            BinOp::Gt => ">",
+            BinOp::Gte => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+            BinOp::Coalesce => "??",
+        }
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte)
+    }
+}
+
+/// A call argument, optionally aliased with `as` (only meaningful in `select`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arg {
+    pub expr: Expr,
+    pub alias: Option<Ident>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    /// Number literal text including any suffix, e.g. `18`, `18i32`, `0.99d`.
+    Number(String),
+    Str(String),
+    Date(String),
+    Time(String),
+    DateTime(String),
+    Uuid(String),
+    Bytes(String),
+    Bool(bool),
+    Null,
+    /// `.Col`
+    Column(Ident),
+    /// A bare name: alias, DB handle, …
+    Name(Ident),
+    /// `recv.name` (no call), e.g. `Music.Track`.
+    Member { recv: Box<Expr>, name: Ident },
+    /// `recv.name(args)`; `call_span` covers `.name(args)` so fixes can insert/remove it.
+    Method { recv: Box<Expr>, name: Ident, args: Vec<Arg>, call_span: Span },
+    /// `name(args)`, e.g. `f64(x)`.
+    Call { name: Ident, args: Vec<Arg> },
+    Unary { op: UnOp, expr: Box<Expr> },
+    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    /// `[a, b, c]`
+    List(Vec<Expr>),
+    Paren(Box<Expr>),
+    /// Placeholder after a syntax error.
+    Error,
+}

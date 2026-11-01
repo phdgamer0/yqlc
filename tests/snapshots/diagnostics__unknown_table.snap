@@ -1,0 +1,16 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Trak.where(.TrackId == 1).select(.Name)!;\")"
+---
+error[E0201]: unknown table `Trak` in `Music`
+ --> app.yql:2:7
+  |
+2 | Music.Trak.where(.TrackId == 1).select(.Name)!;
+  |       ^^^^ no such table
+  |
+  = help: did you mean `Track`?
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Name)!;
+  |       ~~~~~
+
+error: could not compile `app.yql` (1 error)

@@ -1,0 +1,18 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"alias bad = .Nmae == \\\"x\\\";\\nMusic.Track.where(bad).select(.Name)!;\")"
+---
+error[E0202]: unknown column `Nmae` on `Track`
+ --> app.yql:2:14
+  |
+2 | alias bad = .Nmae == "x";
+  |              ^^^^ no such column
+3 | Music.Track.where(bad).select(.Name)!;
+  |                   --- in this use of alias `bad`
+  |
+  = help: did you mean `Name`?
+  |
+2 | alias bad = .Name == "x";
+  |              ~~~~
+
+error: could not compile `app.yql` (1 error)

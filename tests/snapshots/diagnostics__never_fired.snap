@@ -1,0 +1,16 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.TrackId == 1).all_cols();\")"
+---
+error[E0105]: this query is never run
+ --> app.yql:2:1
+  |
+2 | Music.Track.where(.TrackId == 1).all_cols();
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a query does nothing until it is fired
+  |
+  = help: fire it with `!`
+  |
+2 | Music.Track.where(.TrackId == 1).all_cols()!;
+  |                                            +
+
+error: could not compile `app.yql` (1 error)

@@ -1,17 +1,110 @@
-use std::env::args_os;
-mod cli;
-mod error;
-mod tokenizer;
-use cli::parse_os_args;
+use std::io::IsTerminal;
+use std::process::ExitCode;
+use yqlc::cli::{self, Command, Format};
+use yqlc::{FsLoader, Options};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let val = parse_os_args(args_os())
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        })
-        .unwrap();
-    let mut _t = tokenizer::tokenize(&val.in_path.unwrap())?;
+fn main() -> ExitCode {
+    // The checker, optimizer and emitter are recursive. Expression depth is bounded by the parser,
+    // and a generous stack keeps every legal program well within it.
+    match std::thread::Builder::new().stack_size(256 * 1024 * 1024).spawn(run) {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::from(101)),
+        Err(e) => {
+            eprintln!("error: cannot start the compiler thread: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    Ok(())
+fn run() -> ExitCode {
+    let cmd = match cli::parse_args(std::env::args_os().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{}", cli::show_usage());
+            return ExitCode::from(2);
+        }
+    };
+    let args = match cmd {
+        Command::Help => {
+            println!("{}", cli::show_usage());
+            return ExitCode::SUCCESS;
+        }
+        Command::Version => {
+            println!("yqlc {}", cli::VERSION);
+            return ExitCode::SUCCESS;
+        }
+        Command::Explain(code) => {
+            let code = code.to_ascii_uppercase();
+            return match yqlc::explain::explain(&code) {
+                Some(text) => {
+                    println!("{code}\n\n{text}");
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("error: `{code}` is not a yqlc error code");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Command::Compile(a) => a,
+    };
+
+    let file_name = args.in_path.display().to_string();
+    let src = match std::fs::read(&args.in_path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("error: `{file_name}` is not valid UTF-8");
+                return ExitCode::from(2);
+            }
+        },
+        Err(e) => {
+            eprintln!("error: cannot read `{file_name}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let base_dir = args.in_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let loader = FsLoader { base_dir: base_dir.clone() };
+    let opts = Options { pedantic: args.pedantic, opt_level: args.opt_level };
+    let compiled = yqlc::compile(&src, &file_name, &loader, &opts);
+
+    match args.format {
+        Format::Human => {
+            let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+            eprint!("{}", yqlc::render_human(&compiled, &file_name, &src, color, args.allow_warnings));
+        }
+        Format::Json => eprint!("{}", yqlc::render_json(&compiled, &file_name, &src)),
+    }
+    if !compiled.success(args.allow_warnings) {
+        return ExitCode::FAILURE;
+    }
+
+    let targets = match yqlc::output_paths(args.out_path.as_deref(), &compiled.outputs) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = yqlc::check_output_targets(&targets, &args.in_path, &base_dir, &compiled.outputs) {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+    }
+    if args.out_path.is_none() {
+        for o in &compiled.outputs {
+            print!("{}", o.sql);
+        }
+        return ExitCode::SUCCESS;
+    }
+    for (path, i) in targets {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+            && let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!("error: cannot create `{}`: {e}", dir.display());
+                return ExitCode::FAILURE;
+            }
+        if let Err(e) = std::fs::write(&path, &compiled.outputs[i].sql) {
+            eprintln!("error: cannot write `{}`: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
 }

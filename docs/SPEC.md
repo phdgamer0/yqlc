@@ -605,6 +605,9 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` |
 | `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
+| `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
+| `inexact_decimal` | warn | `Decimal` arithmetic involving a column on SQLite, which computes it in floating point |
+| `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite (only ASCII letters change), unless applied to an ASCII-only literal |
 
 **Data safety**
 | Lint | Default | Fires on |
@@ -619,7 +622,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 **Style / hygiene**
 | Lint | Default | Fires on |
 |---|---|---|
-| `unused_alias` / `unused_let` / `unused_param` / `unused_type` | warn | unused bindings |
+| `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` | warn | unused bindings and databases |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `magic_number` | pedantic | numeric literals other than 0/1 in `where`; suggests an `alias` |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
@@ -719,14 +722,14 @@ Rules:
 ### 14.4 Error code ranges
 | Range | Area | Examples |
 |---|---|---|
-| E00xx | lexer | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix |
-| E01xx | parser / syntax | E0101 expected `;`, E0102 `!` not at statement end, E0103 unbalanced braces |
-| E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown DB handle, E0204 cross-DB query |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by` |
+| E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
+| E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
+| E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply |
 | E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
-| E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name |
+| E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name, E0703 item attribute with nothing after it |
 
 ## 15. Optimizer
 
@@ -768,16 +771,78 @@ Invariants:
 - `EXISTS` vs `IN` chosen per dialect when they are equivalent.
 - `COALESCE` with constant arguments is folded.
 
-## 16. Open questions
+## 16. Semantics decided during implementation (milestone 1)
+
+These rules were not spelled out above and were fixed while implementing the SQLite slice.
+
+- **Paths**: `sqlite("path")` is resolved relative to the directory of the `.yql` file. The file
+  is opened read-only and is never created.
+- **Clause order** (E0310): `.where` must come before projection, ordering and row limits.
+  `.order_by` and `.distinct` must come before `.limit` / `.offset` / `.first`. After `.first()`, only
+  `.select(...)` / `.all_cols()` may follow. Each clause may be applied once (E0311). Use one
+  `.order_by(a, b)` with several keys. Several `.where(...)` calls are ANDed.
+- **`.all_cols()`** emits an explicit column list (in schema order), never `SELECT *`, so the
+  result always matches the types checked at compile time.
+- **Output columns**: a bare column keeps its name. Any computed column needs `as name` (E0315).
+  Duplicate output names are an error.
+- **NULL ordering**: NULLs sort **last** in both directions on every dialect (`NULLS LAST` is
+  emitted for nullable keys).
+- **Division**: `/` on integers truncates toward zero, and `//` floors (they differ for negative
+  operands). Division or `%` by a non-literal divisor gives a **nullable** result, because SQL
+  returns NULL on division by zero. Division by a literal zero is an error (E0317). On SQLite, Decimal
+  division is done in floating point.
+- **Constant overflow**: integer constant expressions that overflow their type are errors (E0313).
+- **Nullable receivers**: string methods, `.in`, `.between`, arithmetic, comparisons and `++`
+  require non-null operands. Only `.is_null()` / `.is_some()` and `??` accept `T?`.
+- **String matching is case-sensitive on every dialect**. On SQLite, `.contains`, `.starts_with` and `.ends_with`
+  compile to `instr`/`substr` (the argument is never a pattern). `.like(pattern)` compiles to a
+  case-sensitive `GLOB`. `.like` patterns use `%`, `_` and `\` as the escape for `%`, `_` and `\`. On SQLite,
+  `.lower()` / `.upper()` only change ASCII letters.
+- **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes`, `Json` and `bool` can become
+  `String`. String → number is rejected (SQLite silently turns bad text into 0). Narrowing to `i32` is not
+  supported yet (no overflow detection on SQLite).
+- **`.in([])`** is an error (E0318).
+- **Unmappable column types** are only an error when such a column is used (directly or through `.all_cols()`).
+- **Datetime literals** are normalized to `YYYY-MM-DD HH:MM:SS[.fff]` (the SQLite text format).
+- **Statements without `!`** are errors (E0105) with a fix that adds the `!`.
+- **Row-independent filters and keys**: `.where(...)` and `.order_by(...)` arguments must reference a
+  column (E0320); in SQL, `ORDER BY 1` would mean "the first column". A `.where` that is provably always
+  true (`true`, `x == x`, `.ends_with("")`, `a || !a`, …) is an error (E0321), because it would bypass
+  `.all_rows()`. A provably never-true condition raises the `contradiction` lint.
+- **Limits**: expressions may be at most 256 levels deep (nesting plus operator/method chain
+  length), and aliases may nest 32 deep.
+- **Constants**: integer constant expressions are checked for overflow as a whole (E0313), and
+  division by a constant zero is an error even when it is computed (`x / (1 - 1)`).
+- **`%`** follows SQL: the result has the sign of the dividend (`-7 % 2 == -1`), while `//` floors.
+- **`.trim()`** strips ASCII whitespace (space, tab, newlines, vertical tab, form feed).
+- **Lints inside aliases** follow the attributes written on the alias, not on the statement that uses it.
+- **`-o`** refuses to overwrite the input file or any database file read at compile time, and
+  refuses database names that collide on case-insensitive file systems. Text from file names is
+  sanitized before it goes into SQL comments.
+- **Known SQLite limitations** (not fixable in plain SQLite; may need a design decision):
+  - `Decimal` arithmetic on columns is floating point. yqlc computes **constant** Decimal `+ - *` exactly
+    at compile time, at every optimizer level (`0.1d + 0.2d` becomes the literal `0.3`). Arithmetic that
+    involves a column raises the `inexact_decimal` lint (warn, so an error by default), with hints:
+    store whole cents as `i64`, compare with a tolerance, or `#allow` it with a reason.
+  - `.lower()` / `.upper()` only change ASCII letters. This raises `ascii_case_mapping` (warn) unless the
+    receiver is an ASCII-only literal, so it is forbidden by default unless it is `#allow`ed with a reason.
+  - Integer arithmetic on columns that overflows at runtime silently becomes floating point.
+  - Text comparison of date/time columns depends on the stored format matching the canonical literal format.
+- **Default output**: without `-o`, SQL goes to stdout. Each fired statement is preceded by `-- statement N`.
+- **Extra lints**: `useless_null_check` (warn) for `.is_null()` / `.is_some()` on a non-null value, and
+  `unused_db` (warn) for a declared database that is never used. "Unused" lints are suppressed when the file has
+  syntax errors, because skipped statements could be the ones that use the binding.
+
+## 17. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 17. Implementation notes (tokenizer gaps vs. current `src/tokenizer.rs`)
+## 18. Implementation notes
 
-New tokens needed: postfix `!` (fire) vs prefix `!` (NOT; disambiguated in the parser), `@`, `?`,
-`??`, `++`, `=>`, `->`, `:`, `{ } [ ]`, `/* */`, `---` doc comments, `#allow/#warn/#deny(...)` attributes, `[T; N]` array types, numeric suffixes (`18i32`,
-`0.99d`; currently rejected by the "invalid character after number literal" check), `<N>` type arguments (`String<200>`, `Query<T>`), prefixed
-strings (`date"…"`, `time"…"`, `datetime"…"`, `uuid"…"`, `b"…"`).
-
-New keywords: `fn let rec alias use type if else match tx create table as true false null`
-(remove `query`, `select`, `where`, `all` as keywords: they are now ordinary method names).
+- The tokenizer handles the full token set of this spec. Two-character operators may be separated by
+  spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split
+  `>=` when it closes a generic argument list (needed once DDL defaults are implemented).
+- Milestone 1 (done): SQLite only. Directives, `alias`, fired SELECT queries with
+  `where/select/all_rows/all_cols/order_by/limit/offset/distinct/first`, the scalar operators and methods listed in §8,
+  casts, `abs`, all literals, lint attributes, rustc-style and JSON diagnostics, `yqlc explain`, -O0/-O1.
+- Everything else in this spec currently reports E0110 "not supported yet".

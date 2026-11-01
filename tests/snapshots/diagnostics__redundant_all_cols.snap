@@ -1,0 +1,18 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.TrackId == 1).select(.Name).all_cols()!;\")"
+---
+error[E0306]: redundant `.all_cols()`
+ --> app.yql:2:47
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Name).all_cols()!;
+  |                                               ^^^^^^^^^^^ `.all_cols()` is not needed
+  |                                 -------------- columns are already selected here
+  |
+  = note: safety markers are only allowed where they acknowledge something; a redundant one is an error
+  = help: remove `.all_cols()`
+  |
+2 | Music.Track.where(.TrackId == 1).select(.Name)!;
+  |                                               -----------
+
+error: could not compile `app.yql` (1 error)

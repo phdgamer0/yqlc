@@ -1,0 +1,18 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.all_rows().where(.TrackId > 1).select(.Name)!;\")"
+---
+error[E0306]: redundant `.all_rows()`
+ --> app.yql:2:12
+  |
+2 | Music.Track.all_rows().where(.TrackId > 1).select(.Name)!;
+  |            ^^^^^^^^^^^ `.all_rows()` is not needed
+  |                       -------------------- the query is filtered here
+  |
+  = note: safety markers are only allowed where they acknowledge something; a redundant one is an error
+  = help: remove `.all_rows()`
+  |
+2 | Music.Track.where(.TrackId > 1).select(.Name)!;
+  |            -----------
+
+error: could not compile `app.yql` (1 error)

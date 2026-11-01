@@ -1,0 +1,13 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.Composer.unwrap() == \\\"x\\\").select(.Name)!;\")"
+---
+error[E0206]: there is no `.unwrap()` in YQL
+ --> app.yql:2:29
+  |
+2 | Music.Track.where(.Composer.unwrap() == "x").select(.Name)!;
+  |                             ^^^^^^ nullable values cannot be unwrapped
+  |
+  = help: use `x ?? default`, or filter with `.is_some()` first
+
+error: could not compile `app.yql` (1 error)

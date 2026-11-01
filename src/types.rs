@@ -1,0 +1,153 @@
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base {
+    I32,
+    I64,
+    F64,
+    Decimal,
+    Bool,
+    /// `String<N>` when `Some(N)`, unbounded `String` otherwise.
+    Str(Option<u64>),
+    Date,
+    Time,
+    DateTime,
+    Bytes,
+    Uuid,
+    Json,
+    /// A DB column whose declared type has no YQL equivalent; using it is an error (E0502).
+    Unmappable(String),
+    /// Poisoned type after an earlier error; suppresses follow-on diagnostics.
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ty {
+    pub base: Base,
+    pub nullable: bool,
+}
+
+impl Ty {
+    pub fn new(base: Base) -> Self {
+        Self { base, nullable: false }
+    }
+    pub fn nullable(base: Base) -> Self {
+        Self { base, nullable: true }
+    }
+    pub fn error() -> Self {
+        Self::new(Base::Error)
+    }
+    pub fn bool() -> Self {
+        Self::new(Base::Bool)
+    }
+    pub fn is_error(&self) -> bool {
+        self.base == Base::Error
+    }
+    pub fn with_nullable(&self, nullable: bool) -> Self {
+        Self { base: self.base.clone(), nullable }
+    }
+}
+
+impl Base {
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Base::I32 | Base::I64 | Base::F64 | Base::Decimal)
+    }
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Base::I32 | Base::I64)
+    }
+    pub fn is_orderable(&self) -> bool {
+        matches!(self, Base::I32 | Base::I64 | Base::F64 | Base::Decimal | Base::Str(_) | Base::Date | Base::Time | Base::DateTime)
+    }
+    pub fn is_str(&self) -> bool {
+        matches!(self, Base::Str(_))
+    }
+
+    /// Same type for operators: everything must match exactly, except that string lengths are
+    /// irrelevant (`String<10> == String<200>` is fine).
+    pub fn same_kind(&self, other: &Base) -> bool {
+        match (self, other) {
+            (Base::Str(_), Base::Str(_)) => true,
+            (a, b) => a == b,
+        }
+    }
+}
+
+impl fmt::Display for Base {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Base::I32 => write!(f, "i32"),
+            Base::I64 => write!(f, "i64"),
+            Base::F64 => write!(f, "f64"),
+            Base::Decimal => write!(f, "Decimal"),
+            Base::Bool => write!(f, "bool"),
+            Base::Str(Some(n)) => write!(f, "String<{n}>"),
+            Base::Str(None) => write!(f, "String"),
+            Base::Date => write!(f, "Date"),
+            Base::Time => write!(f, "Time"),
+            Base::DateTime => write!(f, "DateTime"),
+            Base::Bytes => write!(f, "Bytes"),
+            Base::Uuid => write!(f, "Uuid"),
+            Base::Json => write!(f, "Json"),
+            Base::Unmappable(d) => write!(f, "<unmappable `{d}`>"),
+            Base::Error => write!(f, "{{error}}"),
+        }
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.base, if self.nullable { "?" } else { "" })
+    }
+}
+
+/// Maps a declared SQL column type to a YQL type (docs/SPEC.md §7 "Introspected type mapping").
+/// SQLite stores every integer as 64-bit, so all integer types map to `i64` there.
+pub fn map_sqlite_type(decl: &str) -> Base {
+    let up = decl.trim().to_ascii_uppercase();
+    let (head, arg) = match up.find('(') {
+        Some(i) => (up[..i].trim().to_string(), up[i + 1..].trim_end_matches(')').trim().to_string()),
+        None => (up.clone(), String::new()),
+    };
+    let len = arg.split(',').next().and_then(|a| a.trim().parse::<u64>().ok());
+    match head.as_str() {
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2" | "INT4" | "INT8" | "UNSIGNED BIG INT" => Base::I64,
+        "REAL" | "DOUBLE" | "DOUBLE PRECISION" | "FLOAT" => Base::F64,
+        "NUMERIC" | "DECIMAL" => Base::Decimal,
+        "VARCHAR" | "NVARCHAR" | "CHAR" | "NCHAR" | "CHARACTER" | "VARYING CHARACTER" | "NATIVE CHARACTER" => match len {
+            Some(n) => Base::Str(Some(n)),
+            None => Base::Str(None),
+        },
+        "TEXT" | "CLOB" => Base::Str(None),
+        "DATE" => Base::Date,
+        "TIME" => Base::Time,
+        "DATETIME" | "TIMESTAMP" => Base::DateTime,
+        "BLOB" => Base::Bytes,
+        "BOOLEAN" | "BOOL" => Base::Bool,
+        "UUID" => Base::Uuid,
+        "JSON" => Base::Json,
+        _ => Base::Unmappable(decl.trim().to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_mapping() {
+        assert_eq!(map_sqlite_type("INTEGER"), Base::I64);
+        assert_eq!(map_sqlite_type("NVARCHAR(200)"), Base::Str(Some(200)));
+        assert_eq!(map_sqlite_type("varchar ( 20 )"), Base::Str(Some(20)));
+        assert_eq!(map_sqlite_type("NUMERIC(10,2)"), Base::Decimal);
+        assert_eq!(map_sqlite_type("DATETIME"), Base::DateTime);
+        assert_eq!(map_sqlite_type("TEXT"), Base::Str(None));
+        assert_eq!(map_sqlite_type(""), Base::Unmappable(String::new()));
+        assert_eq!(map_sqlite_type("GEOMETRY"), Base::Unmappable("GEOMETRY".into()));
+    }
+
+    #[test]
+    fn display() {
+        assert_eq!(Ty::nullable(Base::Str(Some(5))).to_string(), "String<5>?");
+        assert_eq!(Ty::new(Base::I64).to_string(), "i64");
+    }
+}

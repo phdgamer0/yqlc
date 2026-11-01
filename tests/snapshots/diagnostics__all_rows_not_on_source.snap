@@ -1,0 +1,14 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.order_by(.Name).all_rows().select(.Name)!;\")"
+---
+error[E0309]: `.all_rows()` must be called directly on the table
+ --> app.yql:2:28
+  |
+2 | Music.Track.order_by(.Name).all_rows().select(.Name)!;
+  |                            ^^^^^^^^^^^ called after other methods
+  | ----------- the table
+  |
+  = help: write `Music.Track.all_rows()` and chain the other methods after it
+
+error: could not compile `app.yql` (1 error)

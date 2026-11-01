@@ -1,0 +1,18 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.Composer == \\\"AC/DC\\\").select(.Name)!;\")"
+---
+error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison
+ --> app.yql:2:19
+  |
+2 | Music.Track.where(.Composer == "AC/DC").select(.Name)!;
+  |                   ^^^^^^^^^ this is `String<220>?`
+  |
+  = note: NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL
+  = help: provide a default for NULL
+  |
+2 | Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
+  |                   ~~~~~~~~~~~~~~~~~
+  = help: or filter NULLs out first with `.is_some()`
+
+error: could not compile `app.yql` (1 error)

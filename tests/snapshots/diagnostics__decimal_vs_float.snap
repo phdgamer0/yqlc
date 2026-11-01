@@ -1,0 +1,18 @@
+---
+source: tests/diagnostics.rs
+expression: "diags(\"Music.Track.where(.UnitPrice > 0.99).select(.Name)!;\")"
+---
+error[E0301]: mismatched types: `Decimal` > `f64`
+ --> app.yql:2:32
+  |
+2 | Music.Track.where(.UnitPrice > 0.99).select(.Name)!;
+  |                                ^^^^ this is `f64`
+  |                   ---------- this is `Decimal`
+  |
+  = note: YQL never converts types implicitly
+  = help: write the literal as `0.99d`
+  |
+2 | Music.Track.where(.UnitPrice > 0.99d).select(.Name)!;
+  |                                ~~~~~
+
+error: could not compile `app.yql` (1 error)
