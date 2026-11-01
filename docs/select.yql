@@ -1,0 +1,13 @@
+#DB = sqlite("./test_db/Chinook_Sqlite.sqlite");
+
+-- this is a comment
+
+-- SELECT * FROM "Track";
+alias All = DB.Track.all_rows().all_cols();
+
+All!;
+-- or
+DB.Track.all_rows().all_cols()!;
+
+-- SELECT "Name", "Milliseconds" / 1000 AS "secs" FROM "Track";
+DB.Track.all_rows().select(.Name, .Milliseconds // 1000 as secs)!;

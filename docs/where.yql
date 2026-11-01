@@ -1,0 +1,11 @@
+#DB = sqlite("./test_db/Chinook_Sqlite.sqlite");
+
+alias cond = .TrackId > 18;
+
+-- SELECT * FROM "Track" WHERE "TrackId" > 18;
+DB.Track.where(.TrackId > 18).all_cols()!;
+
+DB.Track.where(cond).all_cols()!;
+
+-- nullable column: Composer is String?
+DB.Track.where((.Composer ?? "") == "AC/DC" && cond).select(.Name)!;
