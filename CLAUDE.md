@@ -1,0 +1,59 @@
+# yqlc
+
+Ahead-of-time compiler, written in Rust (edition 2024, no deps yet), from **YQL** (`.yql`) to SQL.
+YQL is a typesafe, programming-language-style query language. Targets: PostgreSQL, SQLite, MySQL, T-SQL.
+
+**Full syntax: `docs/SPEC.md` is the source of truth.** Read it before touching the
+tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this file's rules) first.
+
+## Commands
+- `cargo build`, `cargo test` (tokenizer unit tests live in `src/tokenizer.rs`)
+- `cargo run -- -c docs/where.yql -o out/`
+- Sample DB: `test_db/Chinook_Sqlite.sqlite` (`sqlite3 test_db/Chinook_Sqlite.sqlite '.schema Track'`)
+
+## Layout
+- `src/main.rs`: entry point
+- `src/parser.rs`: CLI argument parsing (despite its name, it is not the language parser yet)
+- `src/tokenizer.rs`: lexer
+- `src/error.rs`: `Err` enum with line:col
+- `src/transpiler.rs`, `src/optimizer.rs`: empty
+- `docs/*.yql`: example programs, kept in sync with the spec
+
+## Core rules (do not deviate without the user's agreement)
+1. DB handles: `#Music = sqlite("path");` / `postgres(..)` / `mysql(..)` / `tsql(..)`. The name is free, and multiple DBs are allowed. Cross-DB queries are an error.
+2. The schema is **introspected** from the DB at compile time. In-file DDL updates the schema model in order.
+3. Statements end with `;`, blocks use `{}`. Comments: `--`, `/* */`, `---` (doc).
+4. A postfix **`!` fires** a statement. It is allowed only at statement end, at the end of an fn body, and inside `tx {}`. `let x = q!;` is an error.
+5. Safety markers: **`.all_rows()`** is required when there is no `where` (SELECT, UPDATE, DELETE, drop, truncate; `limit` does not count as a filter). **`.all_cols()`** is required for SELECT * (no `.select`). A missing marker is an error, and so is a redundant one.
+6. `alias` is inline substitution with no SQL. `let` becomes a CTE, and `let rec` a recursive CTE.
+7. `fn f(x: i64) = expr;` or `fn f(x: i64) -> T { …; q! }`. A fired fn is an exported prepared statement. An unfired fn returns a `Query<T>` and is inlined.
+8. Types: `i32 i64 f64 bool String<N> String Decimal Date Time DateTime Bytes Uuid Json`, `T?`, `Query<T>`, table row types (`Track`), and structural records `type X = { a: T, … };`.
+   `String<N>` is length-checked: a too-long literal is a compile error, lengths add under `++`, narrowing requires `.truncate(n)`, and `String<N>` fn params get a manifest entry plus a SQL guard where the dialect allows it.
+9. **Always strict**: no implicit conversions at all, not even i64 to f64. Casts use constructors (`f64(x)`). `as` is used only for aliases.
+10. Nulls: `T?`, handled only with `??`, `.is_null()`, and `.is_some()`. There is **no unwrap**. The only exception: `==` between bare columns inside a join's ON condition allows `T?`.
+11. Literals: `18` i64, `18i32`, `1.5` f64, `0.99d` Decimal, `date"…"`, `datetime"…"`, `uuid"…"`, `b"…"`.
+12. Columns: `.Col` for a single source. With joins, use lambdas `(t, a) => …` or `.Table.Col`.
+13. Logic: `&& || !` and `and or not` both work. `/` needs both operands of the same type, `//` is integer division, `++` concatenates strings, and `??` compiles to COALESCE.
+14. Identifiers match case-exactly, and output identifiers are always quoted per dialect.
+15. Output is one `.sql` file per DB, with sqlc-style `-- name: f :one|:many|:exec|:execrows` headers and a JSON manifest.
+16. Safety checks: a row-impact COUNT (default for sqlite, opt-in with `--impact` / `#impact on;` for servers), `#warn` / `#deny` thresholds, and static lints.
+17. Migrations are out of scope for v1.
+18. Injection safety (always on, never configurable): fn params are always bound placeholders. Identifiers are static (dynamic sorting goes through `match` → CASE). `raw<T>("literal", slots…)` requires a string literal, and values enter only via bound `{}` slots. LIKE params are auto-escaped. Literals are escaped per dialect.
+19. Lints use Rust-style attributes: `#deny(lint);` (with `;`, file-wide) or `#allow(lint, "reason")` (no `;`, next item). Every `#allow` **must** have a reason, which is copied into the manifest. The catalogue and default levels are in SPEC §13.3. The default-deny lints are `not_in_nullable`, `plaintext_secret`, and `cross_join`.
+20. Diagnostics are rustc-style: an `Ennnn` code or lint name, a source snippet with `^^^` labels, `note:` (facts) and `help:` (suggested rewrite, with applicability). Every error code has an explanation for `yqlc explain`. The compiler recovers and reports all errors in one run, gives did-you-mean suggestions everywhere, supports `--format json`, and `yqlc fix` applies machine-applicable fixes. Code ranges are in SPEC §14.4.
+21. Strictness: **warnings are errors by default** (`--allow-warnings` relaxes this). There is an opt-in `#pedantic;` / `--pedantic` group. No output is written when there is any error.
+22. Optimizer (SPEC §15): semantics-preserving only, runs after all diagnostics, keeps exported signatures, and is deterministic. Levels are `-O0`, `-O1` (default), and `-O2`. `--explain-opt` shows rewrites.
+
+## Quick example
+```
+#Music = sqlite("./test_db/Chinook_Sqlite.sqlite");
+
+alias long = .Milliseconds > 300000;
+
+--- One track by id.
+fn track_by_id(id: i64) = Music.Track.where(.TrackId == id).all_cols().first()!;
+
+Music.Track.where(long).select(.Name, .Milliseconds // 1000 as secs)!;
+Music.Track.join(Music.Album).select(.Track.Name, .Album.Title as album).all_rows()!; -- ERROR: .all_rows() must be on the source
+Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.Title as album)!;
+```

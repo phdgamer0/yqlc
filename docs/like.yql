@@ -1,0 +1,15 @@
+#DB = sqlite("./test_db/Chinook_Sqlite.sqlite");
+
+-- SELECT "Name" FROM "Track" WHERE "Name" LIKE 'Love%';
+DB.Track.where(.Name.like("Love%")).select(.Name)!;
+
+-- helpers compile to LIKE with escaped input
+DB.Track.where(.Name.starts_with("Love")).select(.Name)!;
+DB.Track.where(.Name.ends_with("Blues")).select(.Name)!;
+DB.Track.where(.Name.contains("Night")).select(.Name)!;
+
+-- case-insensitive match
+DB.Track.where(.Name.lower().contains("rock")).select(.Name)!;
+
+-- nullable column needs a default before matching
+DB.Track.where((.Composer ?? "").contains("Mercury")).select(.Name, .Composer)!;
