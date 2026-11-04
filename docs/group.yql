@@ -1,0 +1,17 @@
+#DB = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- Albums with more than 20 tracks. A `.where` after `.group_by` filters groups (HAVING)
+-- and may use the names of the selected columns.
+DB.Track.all_rows()
+  .group_by(.AlbumId)
+  .select(.AlbumId, count() as n, sum(.Milliseconds) as total)
+  .where(.n > 20)
+  .order_by(count().desc())!;
+
+-- Aggregates without `.group_by` return one row for the whole table.
+DB.Track.all_rows().select(count() as tracks, max(.Milliseconds) as longest)!;
+
+-- Grouping across a join.
+DB.Track.join(DB.Genre).where(.Track.Milliseconds > 0)
+  .group_by(.Genre.Name)
+  .select(.Genre.Name, avg(.Track.Milliseconds) as avg_ms)!;

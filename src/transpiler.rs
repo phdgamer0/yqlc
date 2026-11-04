@@ -42,7 +42,7 @@ fn is_atom(e: &TExpr) -> bool {
     !needs_parens(e)
         && matches!(
             e.kind,
-            TKind::Int(_) | TKind::Float(_) | TKind::Decimal(_) | TKind::Str(_) | TKind::Date(_) | TKind::Time(_) | TKind::DateTime(_) | TKind::Uuid(_) | TKind::Bytes(_) | TKind::Bool(_) | TKind::Column { .. }
+            TKind::Int(_) | TKind::Float(_) | TKind::Decimal(_) | TKind::Str(_) | TKind::Date(_) | TKind::Time(_) | TKind::DateTime(_) | TKind::Uuid(_) | TKind::Bytes(_) | TKind::Bool(_) | TKind::Null | TKind::Column { .. } | TKind::Param { .. }
         )
 }
 
@@ -74,6 +74,7 @@ pub fn expr(e: &TExpr) -> String {
             h
         }
         TKind::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        TKind::Null => "NULL".to_string(),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
         TKind::Unary { op: UnOp::Neg, expr: x } => format!("-({})", expr(x)),
         TKind::Unary { op: UnOp::Not, expr: x } => format!("NOT {}", operand(x)),
@@ -105,6 +106,21 @@ pub fn expr(e: &TExpr) -> String {
         TKind::InList { expr: x, items } => format!("{} IN ({})", operand(x), items.iter().map(operand).collect::<Vec<_>>().join(", ")),
         TKind::Between { expr: x, lo, hi } => format!("{} BETWEEN {} AND {}", operand(x), operand(lo), operand(hi)),
         TKind::Truncate { expr: x, len } => format!("substr({}, 1, {len})", expr(x)),
+        TKind::Agg { func, arg } => {
+            let name = match func {
+                AggFunc::Count => "COUNT",
+                AggFunc::Sum => "SUM",
+                AggFunc::Avg => "AVG",
+                AggFunc::Min => "MIN",
+                AggFunc::Max => "MAX",
+            };
+            match arg {
+                Some(a) => format!("{name}({})", expr(a)),
+                None => format!("{name}(*)"),
+            }
+        }
+        // numbered placeholders, so a parameter used twice is bound once
+        TKind::Param { index, .. } => format!("?{}", index + 1),
     }
 }
 
@@ -181,6 +197,23 @@ fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
     }
 }
 
+fn source(f: &From) -> String {
+    if f.alias == f.table { quote_ident(&f.table) } else { format!("{} AS {}", quote_ident(&f.table), quote_ident(&f.alias)) }
+}
+
+fn conjunction(preds: &[TExpr]) -> String {
+    if preds.len() == 1 { expr(&preds[0]) } else { preds.iter().map(operand).collect::<Vec<_>>().join(" AND ") }
+}
+
+/// A row count: a literal, or a parameter clamped at 0 (a negative LIMIT means "no limit" in
+/// SQLite, which must never happen by accident).
+fn count(e: &TExpr) -> String {
+    match &e.kind {
+        TKind::Int(n) => n.to_string(),
+        _ => format!("max({}, 0)", expr(e)),
+    }
+}
+
 pub fn select(s: &Select) -> String {
     let mut out = String::from("SELECT ");
     if s.distinct {
@@ -195,10 +228,28 @@ pub fn select(s: &Select) -> String {
         })
         .collect();
     out.push_str(&cols.join(", "));
-    let _ = write!(out, " FROM {}", quote_ident(&s.table));
+    let _ = write!(out, " FROM {}", source(&s.from));
+    for j in &s.joins {
+        let kw = match j.kind {
+            JoinKind::Inner => "JOIN",
+            JoinKind::Left => "LEFT JOIN",
+            JoinKind::Right => "RIGHT JOIN",
+            JoinKind::Full => "FULL JOIN",
+            JoinKind::Cross => "CROSS JOIN",
+        };
+        let _ = write!(out, " {kw} {}", source(&j.source));
+        if let Some(on) = &j.on {
+            let _ = write!(out, " ON {}", expr(on));
+        }
+    }
     if !s.wheres.is_empty() {
-        let preds: Vec<String> = if s.wheres.len() == 1 { vec![expr(&s.wheres[0])] } else { s.wheres.iter().map(operand).collect() };
-        let _ = write!(out, " WHERE {}", preds.join(" AND "));
+        let _ = write!(out, " WHERE {}", conjunction(&s.wheres));
+    }
+    if !s.group_by.is_empty() {
+        let _ = write!(out, " GROUP BY {}", s.group_by.iter().map(expr).collect::<Vec<_>>().join(", "));
+    }
+    if !s.having.is_empty() {
+        let _ = write!(out, " HAVING {}", conjunction(&s.having));
     }
     if !s.order.is_empty() {
         let keys: Vec<String> = s
@@ -218,15 +269,15 @@ pub fn select(s: &Select) -> String {
             .collect();
         let _ = write!(out, " ORDER BY {}", keys.join(", "));
     }
-    match (s.limit, s.offset) {
+    match (&s.limit, &s.offset) {
         (Some(l), Some(o)) => {
-            let _ = write!(out, " LIMIT {l} OFFSET {o}");
+            let _ = write!(out, " LIMIT {} OFFSET {}", count(l), count(o));
         }
         (Some(l), None) => {
-            let _ = write!(out, " LIMIT {l}");
+            let _ = write!(out, " LIMIT {}", count(l));
         }
         (None, Some(o)) => {
-            let _ = write!(out, " LIMIT -1 OFFSET {o}");
+            let _ = write!(out, " LIMIT -1 OFFSET {}", count(o));
         }
         (None, None) => {}
     }

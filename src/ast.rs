@@ -43,6 +43,43 @@ pub enum ItemKind {
     /// An item that is not implemented yet (already reported). Its name, if any, is remembered
     /// so later uses do not produce follow-on errors.
     Unsupported { name: Option<Ident> },
+    /// `fn name(params) -> ret = body;` or `fn name(params) -> ret { alias …; body }`
+    Fn(FnDef),
+}
+
+/// A type written in source: `i64`, `String<200>`, `Track?`, `Query<Music.Track>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub path: Vec<Ident>,
+    pub args: Vec<TypeArg>,
+    pub nullable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeArg {
+    Num(u64, Span),
+    Ty(TypeExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: Ident,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDef {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    /// `alias` statements inside a block body, in order.
+    pub locals: Vec<(Ident, Expr)>,
+    pub body: Expr,
+    /// The `!` that fires the body: a fired fn is an exported statement.
+    pub bang: Option<Span>,
+    /// Text of the `---` doc comments directly above the fn.
+    pub doc: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +174,10 @@ pub enum ExprKind {
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
     /// `[a, b, c]`
     List(Vec<Expr>),
+    /// `(t, a) => body` or `t => body`
+    Lambda { params: Vec<Ident>, body: Box<Expr> },
+    /// `(a, b as x)` as a lambda body: several output columns or ordering keys.
+    Tuple(Vec<Arg>),
     Paren(Box<Expr>),
     /// Placeholder after a syntax error.
     Error,

@@ -1,0 +1,18 @@
+#DB = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- The join condition comes from the foreign key Track.AlbumId -> Album.AlbumId.
+-- With several tables, columns are qualified as `.Table.Col`.
+DB.Track.join(DB.Album).where(.Track.TrackId < 10).select(.Track.Name, .Album.Title as album)!;
+
+-- Lambdas name the tables in order, which reads well with several joins.
+DB.Track.join(DB.Album).join(DB.Artist)
+  .where((t, al, ar) => (ar.Name ?? "") == "AC/DC")
+  .select((t, al, ar) => (t.Name, al.Title as album))!;
+
+-- A left join makes the joined side nullable: Genre.Name is `String?` here.
+DB.Track.all_rows().left_join(DB.Genre).select(.Track.Name, (.Genre.Name ?? "unknown") as genre)!;
+
+-- Joining a table to itself needs an explicit condition.
+DB.Employee.all_rows()
+  .left_join(DB.Employee, (e, m) => e.ReportsTo == m.EmployeeId)
+  .select((e, m) => (e.LastName, m.LastName as boss))!;

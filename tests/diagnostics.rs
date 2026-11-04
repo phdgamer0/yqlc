@@ -94,10 +94,13 @@ fn random_input_never_panics() {
         ".TrackId", ".Composer", "==", "!=", "<", "&&", "||", "??", "++", "//", "/", "-", "1", "0", "-9223372036854775808", "99999999999999999999", "1.5",
         "0.99d", "18i32", "\"s\"", "'", "\"", "null", "true", "alias a =", "a", "#", "#allow(", "unused_alias", ",", " as x", "[", "]", "{", "}", "=>",
         "date\"2020-02-30\"", "uuid\"x\"", "/*", "*/", "--", "\n", " ", "é", "\\", "@", "?", ".in([", ".between(", ".like(\"\\", ".contains(", "f64(", "i32(",
-        "String(", ".is_null()", ".desc()", "fn", "let", ".offset(", ".distinct()", ".truncate(", ".len()",
+        "String(", ".is_null()", ".desc()", "fn", "let", ".offset(", ".distinct()", ".truncate(", ".len()", "fn f(x: i64) = ", "fn g(q: Query<Track>) = q",
+        "--- doc\n", "-> Track?", "x", "q", "(t, a) => ", "t => ", "t.", "a.", ".join(Music.Album", ".left_join(Music.Genre", ".right_join(", ".cross_join(",
+        ".join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId)", ".group_by(", "count()", "sum(", "avg(", "max(", "min(", ".Album.Title", ".Track.Name",
+        "f(", "g(Music.Track)", "{", "}", "alias b = ", "String<5>", "i64?", "Query<", ">", "?", ":", "#allow(cross_join, \"r\")\n",
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for _ in 0..3000 {
+    for _ in 0..6000 {
         let n = (rng.next() % 30) as usize;
         let mut body = String::new();
         for _ in 0..n {
@@ -105,6 +108,8 @@ fn random_input_never_panics() {
         }
         let src = format!("{HEADER}{body}");
         let c = compile(&src, "fuzz.yql", &loader(), &Options::default());
+        // a statement must never be dropped without an explanation
+        assert!(c.diags.iter().all(|d| d.code_str() != "E0999"), "internal error for:\n{src}\n{}", render_human(&c, "fuzz.yql", &src, false, false));
         // rendering must not panic either, including spans at the very end of the input
         let _ = render_human(&c, "fuzz.yql", &src, true, false);
         let _ = yqlc::render_json(&c, "fuzz.yql", &src);

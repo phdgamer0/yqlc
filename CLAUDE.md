@@ -1,9 +1,9 @@
 # yqlc
 
-Ahead-of-time compiler, written in Rust (edition 2024, no deps yet), from **YQL** (`.yql`) to SQL.
+Ahead-of-time compiler, written in Rust (edition 2024; deps: rusqlite, unicode-width, insta for tests), from **YQL** (`.yql`) to SQL.
 YQL is a typesafe, programming-language-style query language. Targets: PostgreSQL, SQLite, MySQL, T-SQL.
 
-**Full syntax: `docs/SPEC.md` is the source of truth.** Read it before touching the
+**Full syntax: `docs/SPEC.md` is the source of truth.** `docs/BOOK.md` is the user-facing guide (Rust-book style). Its ```` ```yql ```` examples are compiled by `tests/book.rs`, so update the book whenever behavior changes. Read it before touching the
 tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this file's rules) first.
 
 ## Commands
@@ -12,12 +12,14 @@ tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this fil
 - Sample DB: `test_db/Chinook_Sqlite.sqlite` (`sqlite3 test_db/Chinook_Sqlite.sqlite '.schema Track'`)
 
 ## Layout
-Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check` (types, safety rules; IR in `ir`) → `optimizer` → `transpiler` (SQLite SQL). `lib.rs` drives it (`compile()`), and `main.rs` is the CLI.
+Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check/` (types, safety rules; IR in `ir`) → `optimizer` → `transpiler` (SQLite SQL). `lib.rs` drives it (`compile()`, output headers, JSON manifest), and `main.rs` is the CLI.
+- `src/check/mod.rs`: items, scopes, names, fns; `check/query.rs`: query methods, joins, grouping, firing; `check/scalar.rs`: literals, operators, functions, methods
+- `src/decimal.rs`: exact constant Decimal arithmetic
 - `src/diag.rs`: diagnostics, the rustc-style renderer, did-you-mean, and the lint registry
 - `src/schema.rs`: read-only SQLite introspection; `src/types.rs`: YQL types and the DB type mapping
 - `src/explain.rs`: `yqlc explain` texts. Every error code needs one (a test enforces this)
 - `src/cli.rs`: argument parsing
-- `tests/exec.rs` runs generated SQL on real databases and checks the results. `tests/diagnostics.rs` holds the insta snapshots of error output (review them with `cargo insta review`, or `INSTA_UPDATE=always cargo test` and read the diff) and a no-panic fuzz test.
+- `tests/exec.rs` and `tests/m2.rs` run generated SQL on real databases (with bound parameters) and check the results. `tests/regressions.rs` has one test per bug found in review. `tests/diagnostics.rs` holds the insta snapshots of error output (review them with `cargo insta review`, or `INSTA_UPDATE=always cargo test` and read the diff) and a no-panic fuzz test.
 - `docs/*.yql`: example programs, kept in sync with the spec (DB paths are relative to the .yql file)
 
 ## Core rules (do not deviate without the user's agreement)
