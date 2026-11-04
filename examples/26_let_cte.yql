@@ -1,0 +1,23 @@
+-- 26: Named queries with `let` (CTEs).
+-- `let` names a query; it becomes a `WITH ... AS` common table expression in every statement that
+-- uses it. A `let` behaves like a read-only table whose columns are the query's output columns.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+let long_tracks = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .AlbumId, .Name, .Milliseconds);
+
+let album_sizes = Music.Track.all_rows()
+  .group_by(.AlbumId)
+  .select(.AlbumId, count() as tracks, sum(.Milliseconds) as total_ms);
+
+-- use a `let` like a table
+long_tracks.all_rows().order_by(.Milliseconds.desc()).limit(5).select(.Name, .Milliseconds)!;
+
+-- `let`s build on each other
+let big_albums = album_sizes.where(.tracks >= 20).select(.AlbumId, .tracks);
+big_albums.all_rows().order_by(.tracks.desc()).all_cols()!;
+
+-- a `let` joined to a table needs an explicit condition
+Music.Album
+  .join(album_sizes, (a, s) => a.AlbumId == s.AlbumId)
+  .where((a, s) => s.total_ms > 7200000)
+  .select((a, s) => (a.Title, s.tracks, s.total_ms))!;

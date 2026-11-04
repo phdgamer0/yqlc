@@ -1,0 +1,27 @@
+-- 04: Literals and their types.
+-- Integers are i64 unless suffixed (`i32`), fractions are f64, `d` makes a Decimal. Dates,
+-- datetimes, times, UUIDs and byte strings have prefixed literals that are validated at compile time.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+Music.Track.where(.TrackId == 1).select(
+  42 as an_i64,
+  42i32 as an_i32,
+  2.5 as an_f64,
+  3f64 as whole_f64,
+  0.99d as a_decimal,
+  -7 as negative,
+  'single' as s1,
+  "it's \"quoted\"" as s2,
+  true as yes,
+  date"2009-01-31" as a_date,
+  time"13:05:00.250" as a_time,
+  datetime"2009-01-31T13:05:00" as a_datetime,
+  uuid"0f8fad5b-d9cb-469f-a165-70867728950e" as an_id,
+  b"raw\n" as a_blob
+)!;
+
+-- constants are folded exactly by the compiler, decimals included
+Music.Track.where(.TrackId == 1).select(1000 * 60 as ms_per_minute, 0.1d + 0.2d as exact)!;
+
+-- a DateTime literal compared with a DATETIME column
+Music.Invoice.where(.InvoiceDate >= datetime"2025-12-01 00:00:00").select(.InvoiceId, .InvoiceDate, .Total)!;

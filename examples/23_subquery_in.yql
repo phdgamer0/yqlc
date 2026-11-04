@@ -1,0 +1,23 @@
+-- 23: Subqueries with `.in(query)`.
+-- `x.in(q)` is true when x is one of the values of q's single column. NULLs in that column are
+-- ignored, so `!x.in(q)` reliably means "none of them" (no SQL `NOT IN` + NULL trap).
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- tracks of the Jazz genre, looked up by name
+Music.Track
+  .where((.GenreId ?? 0).in(Music.Genre.where((.Name ?? "") == "Jazz").select(.GenreId)))
+  .order_by(.Name)
+  .limit(10)
+  .select(.Name)!;
+
+-- genres that no track uses
+Music.Genre.where(!.GenreId.in(Music.Track.all_rows().select(.GenreId))).select(.GenreId, .Name)!;
+
+-- customers who bought something in 2024
+Music.Customer
+  .where(.CustomerId.in(Music.Invoice.where(.InvoiceDate >= datetime"2024-01-01 00:00:00" && .InvoiceDate < datetime"2025-01-01 00:00:00").select(.CustomerId)))
+  .order_by(.LastName)
+  .select(.FirstName, .LastName)!;
+
+-- tracks that never appear on any playlist
+Music.Track.where(!.TrackId.in(Music.PlaylistTrack.all_rows().select(.TrackId))).select(.TrackId, .Name)!;

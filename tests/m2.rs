@@ -11,7 +11,7 @@ fn chinook() -> String {
 
 fn comp(body: &str, opt: u8) -> (Compiled, String) {
     let src = format!("#M = sqlite(\"{}\");\n{body}\n", chinook());
-    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { pedantic: false, opt_level: opt });
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, ..Options::default() });
     (c, src)
 }
 
@@ -271,7 +271,7 @@ fn missing_doc_is_pedantic() {
     let src = format!("#M = sqlite(\"{}\");\nfn f(id: i64) = M.Track.where(.TrackId == id).select(.Name)!;\n", chinook());
     let quiet = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     assert!(quiet.diags.is_empty());
-    let loud = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { pedantic: true, opt_level: 1 });
+    let loud = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { pedantic: true, ..Options::default() });
     assert_eq!(loud.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>(), ["missing_doc"]);
 }
 

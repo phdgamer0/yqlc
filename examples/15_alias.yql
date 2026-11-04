@@ -1,0 +1,21 @@
+-- 15: Aliases.
+-- `alias` names an expression or a query. It is inlined where it is used (no SQL of its own) and
+-- type-checked against the row of the query that uses it.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+alias minute = 60000;
+alias long = .Milliseconds > 5 * minute;
+alias rock = Music.Track.where((.GenreId ?? 0) == 1);
+alias tracks = Music.Track;
+
+-- an expression alias as a filter
+Music.Track.where(long).select(.Name, .Milliseconds // minute as minutes)!;
+
+-- a query alias keeps its `.where`, so it needs no `.all_rows()`
+rock.order_by(.Name).limit(5).select(.Name)!;
+
+-- aliases combine
+rock.where(long).select(.Name)!;
+
+-- an alias of a bare table is used like the table itself
+tracks.all_rows().order_by(.TrackId.desc()).limit(3).select(.TrackId, .Name)!;

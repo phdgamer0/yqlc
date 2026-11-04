@@ -1,0 +1,496 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "YQL",
+  "scopeName": "source.yql",
+  "fileTypes": ["yql"],
+  "patterns": [{ "include": "#statement" }],
+  "repository": {
+    "statement": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#directives" },
+        { "include": "#column-attributes" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#fn-definition" },
+        { "include": "#type-definition" },
+        { "include": "#binding-definition" },
+        { "include": "#return-type" },
+        { "include": "#generic-types" },
+        { "include": "#raw" },
+        { "include": "#keywords" },
+        { "include": "#constants" },
+        { "include": "#lambda-parameters" },
+        { "include": "#methods" },
+        { "include": "#member-access" },
+        { "include": "#database-path" },
+        { "include": "#builtin-types" },
+        { "include": "#function-calls" },
+        { "include": "#fields" },
+        { "include": "#fire" },
+        { "include": "#operators" },
+        { "include": "#punctuation" }
+      ]
+    },
+
+    "comments": {
+      "patterns": [
+        {
+          "comment": "`---` doc comment (exactly three dashes; `----` is an ordinary comment)",
+          "name": "comment.line.documentation.yql",
+          "begin": "---(?!-)",
+          "beginCaptures": { "0": { "name": "punctuation.definition.comment.documentation.yql" } },
+          "end": "$",
+          "patterns": [{ "include": "#doc-code" }]
+        },
+        {
+          "name": "comment.line.double-dash.yql",
+          "begin": "--",
+          "beginCaptures": { "0": { "name": "punctuation.definition.comment.yql" } },
+          "end": "$"
+        },
+        { "include": "#block-comment" }
+      ]
+    },
+    "doc-code": {
+      "name": "markup.inline.raw.yql",
+      "match": "`[^`]*`"
+    },
+    "block-comment": {
+      "comment": "Block comments nest, so the rule includes itself.",
+      "name": "comment.block.yql",
+      "begin": "/\\*",
+      "beginCaptures": { "0": { "name": "punctuation.definition.comment.begin.yql" } },
+      "end": "\\*/",
+      "endCaptures": { "0": { "name": "punctuation.definition.comment.end.yql" } },
+      "patterns": [{ "include": "#block-comment" }]
+    },
+
+    "directives": {
+      "patterns": [
+        {
+          "comment": "#allow(lint, \"reason\") / #warn(lint) / #deny(lint)",
+          "name": "meta.attribute.lint.yql",
+          "begin": "(#)\\s*(allow|warn|deny)\\s*(\\()",
+          "beginCaptures": {
+            "1": { "name": "punctuation.definition.attribute.yql" },
+            "2": { "name": "keyword.other.attribute.yql" },
+            "3": { "name": "punctuation.section.parens.begin.yql" }
+          },
+          "end": "\\)",
+          "endCaptures": { "0": { "name": "punctuation.section.parens.end.yql" } },
+          "patterns": [
+            { "include": "#comments" },
+            { "include": "#strings" },
+            { "name": "support.constant.lint.yql", "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b" },
+            { "name": "punctuation.separator.comma.yql", "match": "," }
+          ]
+        },
+        {
+          "comment": "#warn rows > 1000; / #deny ratio > 0.5;",
+          "name": "meta.directive.threshold.yql",
+          "match": "(#)\\s*(warn|deny)\\s+(rows|ratio)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.yql" },
+            "2": { "name": "keyword.other.directive.yql" },
+            "3": { "name": "variable.language.threshold.yql" }
+          }
+        },
+        {
+          "comment": "#impact on; / #impact off;",
+          "name": "meta.directive.impact.yql",
+          "match": "(#)\\s*(impact)\\s+(on|off)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.yql" },
+            "2": { "name": "keyword.other.directive.yql" },
+            "3": { "name": "constant.language.switch.yql" }
+          }
+        },
+        {
+          "comment": "#Music = sqlite(\"...\");",
+          "name": "meta.directive.database.yql",
+          "match": "(#)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(=)(?!=)\\s*(?:(sqlite|postgres|mysql|tsql)\\b)?",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.yql" },
+            "2": { "name": "entity.name.namespace.database.yql" },
+            "3": { "name": "keyword.operator.assignment.yql" },
+            "4": { "name": "support.function.dialect.yql" }
+          }
+        },
+        {
+          "comment": "#pedantic; and any other directive",
+          "name": "meta.directive.yql",
+          "match": "(#)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.directive.yql" },
+            "2": { "name": "keyword.other.directive.yql" }
+          }
+        }
+      ]
+    },
+
+    "column-attributes": {
+      "comment": "DDL column / table attributes: @pk @auto @unique @ref(...) @on_delete(...) @index(...)",
+      "match": "(@)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "0": { "name": "meta.attribute.column.yql" },
+        "1": { "name": "punctuation.definition.attribute.yql" },
+        "2": { "name": "entity.other.attribute-name.yql" }
+      }
+    },
+
+    "strings": {
+      "patterns": [
+        {
+          "comment": "date\"…\" time\"…\" datetime\"…\" uuid\"…\" b\"…\" (double quotes)",
+          "name": "string.quoted.double.prefixed.yql",
+          "begin": "\\b(datetime|date|time|uuid|b)(\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.prefix.yql" },
+            "2": { "name": "punctuation.definition.string.begin.yql" }
+          },
+          "end": "\"",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.yql" } },
+          "patterns": [{ "include": "#escapes" }]
+        },
+        {
+          "comment": "prefixed literals with single quotes",
+          "name": "string.quoted.single.prefixed.yql",
+          "begin": "\\b(datetime|date|time|uuid|b)(')",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.prefix.yql" },
+            "2": { "name": "punctuation.definition.string.begin.yql" }
+          },
+          "end": "'",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.yql" } },
+          "patterns": [{ "include": "#escapes" }]
+        },
+        {
+          "name": "string.quoted.double.yql",
+          "begin": "\"",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.yql" } },
+          "end": "\"",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.yql" } },
+          "patterns": [{ "include": "#escapes" }]
+        },
+        {
+          "name": "string.quoted.single.yql",
+          "begin": "'",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.yql" } },
+          "end": "'",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.yql" } },
+          "patterns": [{ "include": "#escapes" }]
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        { "name": "constant.character.escape.yql", "match": "\\\\[nrt0\\\\\"']" },
+        { "name": "invalid.illegal.unknown-escape.yql", "match": "\\\\." }
+      ]
+    },
+
+    "numbers": {
+      "patterns": [
+        {
+          "comment": "18  18i32  1.5  3f64  0.99d",
+          "match": "\\b(\\d+(?:\\.\\d+)?)(i32|i64|f64|d)?\\b",
+          "captures": {
+            "1": { "name": "constant.numeric.yql" },
+            "2": { "name": "constant.numeric.yql keyword.other.unit.suffix.yql" }
+          }
+        },
+        {
+          "comment": "any other suffix is a compile error (E0003)",
+          "name": "invalid.illegal.numeric.suffix.yql",
+          "match": "\\b\\d+(?:\\.\\d+)?[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+
+    "fn-definition": {
+      "comment": "fn name(param: Type, …)",
+      "name": "meta.function.yql",
+      "begin": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+      "beginCaptures": {
+        "1": { "name": "storage.type.function.yql" },
+        "2": { "name": "entity.name.function.yql" },
+        "3": { "name": "punctuation.section.parameters.begin.yql" }
+      },
+      "end": "\\)",
+      "endCaptures": { "0": { "name": "punctuation.section.parameters.end.yql" } },
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": { "name": "variable.parameter.yql" },
+            "2": { "name": "punctuation.separator.type.yql" }
+          }
+        },
+        { "include": "#type-expression" },
+        { "name": "punctuation.separator.comma.yql", "match": "," }
+      ]
+    },
+    "return-type": {
+      "comment": "-> T, -> T?, -> Query<T>",
+      "name": "meta.return-type.yql",
+      "begin": "->",
+      "beginCaptures": { "0": { "name": "keyword.operator.arrow.yql" } },
+      "end": "(?=[={;])",
+      "patterns": [{ "include": "#comments" }, { "include": "#type-expression" }]
+    },
+    "type-definition": {
+      "comment": "type X = { a: T, … };",
+      "name": "meta.type.definition.yql",
+      "begin": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(=)",
+      "beginCaptures": {
+        "1": { "name": "storage.type.type.yql" },
+        "2": { "name": "entity.name.type.yql" },
+        "3": { "name": "keyword.operator.assignment.yql" }
+      },
+      "end": ";",
+      "endCaptures": { "0": { "name": "punctuation.terminator.statement.yql" } },
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": { "name": "variable.other.property.yql" },
+            "2": { "name": "punctuation.separator.type.yql" }
+          }
+        },
+        { "include": "#type-expression" },
+        { "include": "#punctuation" }
+      ]
+    },
+    "type-expression": {
+      "patterns": [
+        { "include": "#generic-types" },
+        { "include": "#builtin-types" },
+        { "name": "keyword.operator.optional.yql", "match": "\\?" },
+        { "name": "entity.name.type.yql", "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "builtin-types": {
+      "name": "support.type.primitive.yql",
+      "match": "\\b(i32|i64|f64|bool|String|Decimal|DateTime|Date|Time|Bytes|Uuid|Json|Query)\\b"
+    },
+    "generic-types": {
+      "patterns": [
+        {
+          "comment": "String<N>",
+          "match": "\\b(String)\\s*(<)\\s*(\\d+)\\s*(>)",
+          "captures": {
+            "1": { "name": "support.type.primitive.yql" },
+            "2": { "name": "punctuation.definition.generic.begin.yql" },
+            "3": { "name": "constant.numeric.yql" },
+            "4": { "name": "punctuation.definition.generic.end.yql" }
+          }
+        },
+        {
+          "comment": "Query<T>",
+          "begin": "\\b(Query)\\s*(<)",
+          "beginCaptures": {
+            "1": { "name": "support.type.primitive.yql" },
+            "2": { "name": "punctuation.definition.generic.begin.yql" }
+          },
+          "end": ">",
+          "endCaptures": { "0": { "name": "punctuation.definition.generic.end.yql" } },
+          "patterns": [{ "include": "#type-expression" }]
+        }
+      ]
+    },
+    "raw": {
+      "comment": "raw<T>(\"sql with {} slots\", args…)",
+      "begin": "\\b(raw)\\s*(<)",
+      "beginCaptures": {
+        "1": { "name": "support.function.raw.yql" },
+        "2": { "name": "punctuation.definition.generic.begin.yql" }
+      },
+      "end": ">",
+      "endCaptures": { "0": { "name": "punctuation.definition.generic.end.yql" } },
+      "patterns": [{ "include": "#type-expression" }]
+    },
+
+    "binding-definition": {
+      "patterns": [
+        {
+          "comment": "let name = … / let rec name = …",
+          "match": "\\b(let)\\s+(?:(rec)\\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.let.yql" },
+            "2": { "name": "storage.modifier.rec.yql" },
+            "3": { "name": "entity.name.variable.cte.yql" }
+          }
+        },
+        {
+          "comment": "alias name = …",
+          "match": "\\b(alias)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.alias.yql" },
+            "2": { "name": "entity.name.variable.alias.yql" }
+          }
+        }
+      ]
+    },
+
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.conditional.yql", "match": "\\b(if|else|match)\\b" },
+        { "name": "storage.type.yql", "match": "\\b(fn|let|alias|type)\\b" },
+        { "name": "storage.modifier.rec.yql", "match": "\\brec\\b" },
+        { "name": "keyword.control.transaction.yql", "match": "\\btx\\b" },
+        { "name": "keyword.other.yql", "match": "\\b(use|create|table|as)\\b" },
+        { "name": "keyword.operator.logical.word.yql", "match": "\\b(and|or|not)\\b" }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        { "name": "constant.language.boolean.yql", "match": "\\b(true|false)\\b" },
+        { "name": "constant.language.null.yql", "match": "\\bnull\\b" },
+        { "name": "variable.language.wildcard.yql", "match": "\\b_\\b" }
+      ]
+    },
+    "lambda-parameters": {
+      "patterns": [
+        {
+          "comment": "(t, a) =>",
+          "match": "(\\()\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\))\\s*(?==>)",
+          "captures": {
+            "1": { "name": "punctuation.definition.parameters.begin.yql" },
+            "2": {
+              "patterns": [
+                { "name": "variable.parameter.lambda.yql", "match": "[A-Za-z_][A-Za-z0-9_]*" },
+                { "name": "punctuation.separator.comma.yql", "match": "," }
+              ]
+            },
+            "3": { "name": "punctuation.definition.parameters.end.yql" }
+          }
+        },
+        {
+          "comment": "a =>",
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?==>)",
+          "captures": { "1": { "name": "variable.parameter.lambda.yql" } }
+        }
+      ]
+    },
+
+    "methods": {
+      "patterns": [
+        {
+          "comment": "Safety markers: emphasized on purpose.",
+          "match": "(\\.)\\s*(all_rows|all_cols)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.yql" },
+            "2": { "name": "keyword.control.marker.yql" }
+          }
+        },
+        {
+          "comment": "`DB.tx { }` and `DB.create table`",
+          "match": "(\\.)\\s*(tx|create)\\b(?!\\s*\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.yql" },
+            "2": { "name": "keyword.other.yql" }
+          }
+        },
+        {
+          "comment": "Query, DML and DDL methods.",
+          "match": "(\\.)\\s*(where|select|join|left_join|right_join|full_join|cross_join|group_by|order_by|limit|offset|distinct|first|union_all|union|intersect|except|insert|update|delete|returning|on_conflict|ignore|truncate|drop|add_column|rename_column|drop_column|add_index|exists|over)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.yql" },
+            "2": { "name": "support.function.query.yql" }
+          }
+        },
+        {
+          "comment": "Scalar methods.",
+          "match": "(\\.)\\s*(contains|starts_with|ends_with|like|lower|upper|len|trim|substr|repeat|in|between|is_null|is_some|asc|desc|year|month|day|hour|minute|second|date|diff_days)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.yql" },
+            "2": { "name": "support.function.method.yql" }
+          }
+        },
+        {
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.yql" },
+            "2": { "name": "entity.name.function.method.yql" }
+          }
+        }
+      ]
+    },
+    "member-access": {
+      "comment": ".Column, .Table.Column, t.Column",
+      "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "punctuation.accessor.yql" },
+        "2": { "name": "variable.other.member.yql" }
+      }
+    },
+    "database-path": {
+      "comment": "Music.Track: a capitalized name followed by `.` is a database handle.",
+      "match": "\\b([A-Z][A-Za-z0-9_]*)\\s*(\\.)\\s*(?!(?:tx|create)\\b)([A-Za-z_][A-Za-z0-9_]*)\\b(?!\\s*\\()",
+      "captures": {
+        "1": { "name": "entity.name.namespace.database.yql" },
+        "2": { "name": "punctuation.accessor.yql" },
+        "3": { "name": "entity.name.type.table.yql" }
+      }
+    },
+    "function-calls": {
+      "patterns": [
+        {
+          "match": "\\b(sqlite|postgres|mysql|tsql)\\s*(?=\\()",
+          "captures": { "1": { "name": "support.function.dialect.yql" } }
+        },
+        {
+          "match": "\\b(count|sum|avg|min|max|abs|ceil|floor|round|greatest|least|now|today|days|hours|minutes|seconds|months|years|row_number)\\s*(?=\\()",
+          "captures": { "1": { "name": "support.function.builtin.yql" } }
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": { "1": { "name": "entity.name.function.call.yql" } }
+        }
+      ]
+    },
+    "fields": {
+      "comment": "record fields `{ Name: … }` and named arguments `partition_by: …`",
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+      "captures": {
+        "1": { "name": "variable.other.property.yql" },
+        "2": { "name": "punctuation.separator.key-value.yql" }
+      }
+    },
+
+    "fire": {
+      "comment": "Postfix fire `!`: only at statement end (before `;`), at the end of a fn body (before `}`), or at the end of a line. Logical `!` is prefix and is followed by an operand.",
+      "name": "keyword.control.fire.yql",
+      "match": "!(?!\\s*=)(?=\\s*(?:;|\\}|--|/\\*|$))"
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.coalesce.yql", "match": "\\?\\?" },
+        { "name": "keyword.operator.concat.yql", "match": "\\+\\+" },
+        { "name": "keyword.operator.arithmetic.integer-division.yql", "match": "//(?!\\*)" },
+        { "name": "keyword.operator.arrow.fat.yql", "match": "=>" },
+        { "name": "keyword.operator.arrow.yql", "match": "->" },
+        { "name": "keyword.operator.comparison.yql", "match": "==|!=|<=|>=" },
+        { "name": "keyword.operator.logical.yql", "match": "&&|\\|\\||!" },
+        { "name": "keyword.operator.arithmetic.yql", "match": "[-+*/%]" },
+        { "name": "keyword.operator.comparison.yql", "match": "<|>" },
+        { "name": "keyword.operator.assignment.yql", "match": "=" },
+        { "name": "keyword.operator.optional.yql", "match": "\\?" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.terminator.statement.yql", "match": ";" },
+        { "name": "punctuation.separator.comma.yql", "match": "," },
+        { "name": "punctuation.separator.colon.yql", "match": ":" },
+        { "name": "punctuation.section.braces.yql", "match": "[{}]" },
+        { "name": "punctuation.section.brackets.yql", "match": "[\\[\\]]" },
+        { "name": "punctuation.section.parens.yql", "match": "[()]" },
+        { "name": "punctuation.accessor.yql", "match": "\\." }
+      ]
+    }
+  }
+}

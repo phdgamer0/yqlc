@@ -34,6 +34,8 @@ pub struct Table {
     pub unique_keys: Vec<Vec<String>>,
     /// A view: it can be read but not written.
     pub is_view: bool,
+    /// A `let` (CTE) of the program, not a table of the database.
+    pub is_cte: bool,
 }
 
 impl Table {
@@ -219,7 +221,7 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 }
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false });
     }
     Ok(Schema { tables })
 }

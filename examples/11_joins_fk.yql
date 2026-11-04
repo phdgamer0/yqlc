@@ -1,0 +1,21 @@
+-- 11: Joins inferred from foreign keys.
+-- `.join(T)` finds the condition from the single foreign key between the tables. Each new table
+-- is matched against every table already in the query. Columns are qualified with `.Table.Col`,
+-- or named through a lambda with one parameter per table.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- tracks with their album title
+Music.Track.join(Music.Album).where(.Album.AlbumId == 1).select(.Track.Name, .Album.Title as album)!;
+
+-- a three-table chain, qualified columns
+Music.InvoiceLine.join(Music.Track).join(Music.Invoice)
+  .where(.Invoice.InvoiceId == 1)
+  .select(.Track.Name, .InvoiceLine.UnitPrice, .Invoice.InvoiceDate)!;
+
+-- the same chain style with a lambda naming each table
+Music.Track.join(Music.Album).join(Music.Artist)
+  .where((t, al, ar) => (ar.Name ?? "") == "AC/DC")
+  .select((t, al, ar) => (t.Name, al.Title as album))!;
+
+-- every album with its artist; joining keeps the `.all_rows()` marker on the source
+Music.Album.all_rows().join(Music.Artist).order_by(.Album.Title).limit(10).select(.Album.Title, .Artist.Name as artist)!;

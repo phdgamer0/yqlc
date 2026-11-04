@@ -100,6 +100,8 @@ fn random_input_never_panics() {
         "f(", "g(Music.Track)", "{", "}", "alias b = ", "String<5>", "i64?", "Query<", ">", "?", ":", "#allow(cross_join, \"r\")\n",
         ".insert({", ".insert([{", "GenreId: 1", "Name: \"x\"", "}", "])", ".update({", ".delete()", ".returning(", ".on_conflict(.GenreId)", ".ignore()",
         "Music.tx {", "Music.Genre", "#warn rows > 10;\n", "#deny ratio > 0.5;\n", "#impact off;\n", "null", "Music.Genre.insert(Music.MediaType", "{ a: 1 }", "{}", " == { x: ", "#allow(impact, \"r\")\n",
+        "if ", " else ", " else if ", "match ", " => ", "_ => ", "let x = ", "let rec c = ", "x", "c", ".exists()", ".in(Music.Album.where(", ".union(", ".union_all(",
+        ".intersect(", ".except(", "Music.Genre.where(.GenreId < 3).select(.Name)", "a => Music.Track.where(t => t.AlbumId == a.AlbumId)", "true =>", "false =>",
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for _ in 0..6000 {

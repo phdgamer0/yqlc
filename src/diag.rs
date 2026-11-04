@@ -179,6 +179,77 @@ impl Lint {
         }
     }
 
+    /// What the lint fires on (docs/SPEC.md §13.3), for `yqlc explain <lint>`.
+    pub fn description(self) -> &'static str {
+        match self {
+            Lint::NonSargable => "a function or expression on an indexed column in `where` (`.Name.lower() == x`), which prevents the index from being used",
+            Lint::LeadingWildcard => "LIKE patterns starting with `%`, including `.contains()` / `.ends_with()`, which cannot use an index",
+            Lint::UnindexedFilter => "`where` on a column with no index",
+            Lint::UnindexedJoin => "a join key with no index on either side",
+            Lint::LargeOffset => "`.offset(n)` with a literal n > 1000; keyset pagination (`.where(.Id > last)`) is faster",
+            Lint::SelectWithoutLimit => "an `.all_rows()` select without `.limit` on a large table",
+            Lint::NotInNullable => "`!x.in(subquery)` where the subquery column is nullable: if any NULL is present, nothing matches",
+            Lint::FloatEquality => "`==` / `!=` on `f64` values, which are rarely exactly equal; compare with a tolerance or use `Decimal`",
+            Lint::FloatMoney => "`f64` columns or casts named like `price`, `amount`, `total`, `cost` or `balance`; use `Decimal`",
+            Lint::DistinctAfterJoin => "`.distinct()` on a joined query, which often hides a wrong join",
+            Lint::OrderByInSubquery => "`order_by` without `limit` in a subquery or `let`, where the ordering is ignored",
+            Lint::CountNullable => "`count(.x)` on a nullable column, which silently skips NULLs; use `count()` to count rows",
+            Lint::Tautology => "a condition that is always true, like `.TrackId == .TrackId`",
+            Lint::Contradiction => "a condition that is always false, so the statement matches no rows",
+            Lint::LikeParam => "`.like(param)`, where the caller controls the wildcards",
+            Lint::UselessDefault => "`x ?? d` where `x` is never NULL",
+            Lint::UselessNullCheck => "`.is_null()` / `.is_some()` on a value that is never NULL",
+            Lint::InexactDecimal => "`Decimal` arithmetic involving a column on SQLite, which computes it in floating point (0.1 + 0.2 = 0.30000000000000004); constant arithmetic is computed exactly by yqlc",
+            Lint::AsciiCaseMapping => "`.lower()` / `.upper()` on SQLite, which only change ASCII letters (`\"É\".lower()` stays `É`)",
+            Lint::PlaintextSecret => "writing a literal or parameter into a column named like `password`, `secret`, `token` or `api_key`; store a hash instead",
+            Lint::UpdatePk => "an `update` that sets a primary key column",
+            Lint::CrossJoin => "any `cross_join`, which multiplies the row counts of both sides; allow it with a reason",
+            Lint::DropInScript => "`drop` / `drop_column` / `truncate` outside a `tx {}` block",
+            Lint::DeleteWithoutReturningInTx => "a `delete` inside `tx {}` without `.returning`, so nothing records what was removed",
+            Lint::RawSql => "any `raw<T>(...)`, which the compiler cannot check",
+            Lint::UnusedAlias => "an alias that is never used",
+            Lint::UnusedLet => "a `let` that is never used",
+            Lint::UnusedParam => "a fn parameter that is never used",
+            Lint::UnusedType => "a `type` declaration that is never used",
+            Lint::UnusedDb => "a database directive that no statement uses",
+            Lint::UnusedFn => "a template fn (one that is not fired) that is never called",
+            Lint::UnguardedLength => "a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL; the limit is only in the manifest",
+            Lint::Impact => "a statement whose row-impact count is above a `#warn` / `#deny` threshold",
+            Lint::ShadowedBinding => "an alias, let or parameter that shadows another name in scope",
+            Lint::MagicNumber => "numeric literals other than 0 and 1 in `where`; name them with an `alias`",
+            Lint::MissingDoc => "an exported fn without a `---` doc comment",
+            Lint::LongChain => "a method chain longer than 8 calls; split it with `let` or `alias`",
+            Lint::MixedLogic => "`&&` and `||` mixed without parentheses",
+            Lint::ImplicitOrder => "`.limit` / `.first` without `.order_by`, so the result is nondeterministic",
+        }
+    }
+
+    /// Lints of the catalogue that are accepted in attributes but do not fire yet.
+    pub fn planned(self) -> bool {
+        matches!(
+            self,
+            Lint::NonSargable
+                | Lint::LeadingWildcard
+                | Lint::UnindexedFilter
+                | Lint::UnindexedJoin
+                | Lint::LargeOffset
+                | Lint::SelectWithoutLimit
+                | Lint::NotInNullable
+                | Lint::FloatMoney
+                | Lint::DistinctAfterJoin
+                | Lint::OrderByInSubquery
+                | Lint::Tautology
+                | Lint::LikeParam
+                | Lint::DropInScript
+                | Lint::RawSql
+                | Lint::UnusedType
+                | Lint::MagicNumber
+                | Lint::LongChain
+                | Lint::MixedLogic
+                | Lint::ImplicitOrder
+        )
+    }
+
     pub fn from_name(s: &str) -> Option<Lint> {
         ALL_LINTS.iter().copied().find(|l| l.name() == s)
     }

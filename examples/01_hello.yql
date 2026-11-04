@@ -1,0 +1,7 @@
+-- 01: The smallest useful program.
+-- Declares the Chinook database, then reads a whole (small) table. Because there is no
+-- `.where(...)` and no `.select(...)`, both safety markers are required: `.all_rows()` says
+-- "every row" and `.all_cols()` says "every column". The `!` fires the query.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+Music.Genre.all_rows().all_cols()!;

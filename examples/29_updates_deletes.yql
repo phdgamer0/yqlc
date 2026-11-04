@@ -1,0 +1,21 @@
+-- 29: Updating and deleting rows.
+-- Updates and deletes need `.where(...)` or an explicit `.all_rows()`, like reads. Update values
+-- may use the current row. A string written to a bounded column must provably fit, so a longer
+-- value needs `.truncate(n)`. `.returning(...)` gives back the rows that were changed.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- change two columns of one track
+Music.Track.where(.TrackId == 5).update({ Name: "Princess of the Dawn (Remastered)", Milliseconds: .Milliseconds + 1000 })!;
+
+-- the new name could exceed 200 characters, so it is cut explicitly
+Music.Track.where(.TrackId == 6).update({ Name: (.Name ++ " (live)").truncate(200) })!;
+
+-- clear a nullable column, and see what changed
+Music.Track.where((.AlbumId ?? 0) == 3).update({ Composer: null }).returning(.TrackId, .Name)!;
+
+-- a small table where touching every row is intended
+Music.MediaType.all_rows().update({ Name: (.Name ?? "unnamed").trim() })!;
+
+-- deletes
+Music.InvoiceLine.where(.InvoiceLineId == 1).delete()!;
+Music.PlaylistTrack.where(.PlaylistId == 18).delete().returning(.PlaylistId, .TrackId)!;

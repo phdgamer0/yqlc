@@ -191,7 +191,7 @@ impl<'a> Parser<'a> {
 
     fn unsupported(&mut self, span: Span, what: &str) {
         self.err(
-            Diagnostic::error("E0110", format!("{what} is not supported yet"))
+            Diagnostic::error("E0110", format!("not supported yet: {what}"))
                 .primary(span, "not implemented in this version of yqlc")
                 .note("this feature is part of the language spec (docs/SPEC.md) and is planned for a later milestone"),
         );
@@ -253,7 +253,25 @@ impl<'a> Parser<'a> {
                 Ok(Some(ItemKind::Alias { name, value }))
             }
             T::Fn => self.fn_item().map(Some),
-            T::Let | T::Use | T::Type | T::Tx | T::Create | T::Rec => {
+            T::Let => {
+                self.bump();
+                let rec = self.eat(T::Rec);
+                let name = self.ident("a name for the `let`")?;
+                self.expect(T::Assign, "`=`")?;
+                let value = self.expr(0)?;
+                if self.at(T::Bang) {
+                    let b = self.peek().span.clone();
+                    self.err(
+                        Diagnostic::error("E0102", "a `let` cannot be fired")
+                            .primary(b.clone(), "`let` names a query; fire the statement that uses it")
+                            .suggest("remove the `!`", b, "", Applicability::MachineApplicable),
+                    );
+                    return Err(Reported);
+                }
+                self.expect_semi()?;
+                Ok(Some(ItemKind::Let { name, value, rec }))
+            }
+            T::Use | T::Type | T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
                 self.unsupported(span, &format!("`{}`", t.value));
                 self.bump();
@@ -389,6 +407,10 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_semi()?;
                 Ok(Some(ItemKind::Impact { on }))
+            }
+            "pedantic" if self.at(T::Semicolon) => {
+                self.bump();
+                Ok(Some(ItemKind::Pedantic))
             }
             "allow" | "warn" | "deny" if self.at(T::Lpar) => {
                 self.bump();
@@ -649,11 +671,8 @@ impl<'a> Parser<'a> {
                 self.expect(T::RBracket, "`,` or `]`")?;
                 Ok(Expr { kind: ExprKind::List(items), span: start..self.prev_end() })
             }
-            T::If | T::Match => {
-                let s = t.span.clone();
-                self.unsupported(s, &format!("`{v}` expressions"));
-                Err(Reported)
-            }
+            T::If => self.if_expr(),
+            T::Match => self.match_expr(),
             T::LBrace => {
                 let start = self.bump().span.start;
                 let mut fields = Vec::new();
@@ -747,7 +766,7 @@ impl<'a> Parser<'a> {
                 }
                 else if self.at(T::Let) {
                     let s = self.peek().span.clone();
-                    self.unsupported(s, "`let` (CTEs)");
+                    self.unsupported(s, "`let` inside a fn body");
                     return Err(Reported);
                 }
                 else {
@@ -826,6 +845,67 @@ impl<'a> Parser<'a> {
         let nullable = self.split_gte.is_none() && self.eat(T::Question);
         let end = if nullable { self.prev_end() } else { end };
         Ok(TypeExpr { path, args, nullable, span: start..end })
+    }
+
+    /// `{ expr }`: the body of an `if` branch.
+    fn braced(&mut self, what: &str) -> PResult<Expr> {
+        self.expect(T::LBrace, what)?;
+        let e = self.expr(0)?;
+        self.expect(T::RBrace, "`}`")?;
+        Ok(e)
+    }
+
+    /// `if c { a } else if d { b } else { e }`; the `else` is required, because an `if` is a value.
+    fn if_expr(&mut self) -> PResult<Expr> {
+        let start = self.peek().span.start;
+        self.deeper()?;
+        let mut branches = Vec::new();
+        loop {
+            self.expect(T::If, "`if`")?;
+            let cond = self.expr(0)?;
+            let value = self.braced("`{` starting the branch")?;
+            branches.push((cond, value));
+            if !self.at(T::Else) {
+                let at = self.prev_end();
+                self.err(
+                    Diagnostic::error("E0101", "an `if` expression needs an `else`")
+                        .primary(at..at, "every branch must produce a value")
+                        .suggest("add an `else` branch", at..at, " else { <value> }", Applicability::HasPlaceholders),
+                );
+                return Err(Reported);
+            }
+            self.bump();
+            if !self.at(T::If) {
+                break;
+            }
+        }
+        let otherwise = self.braced("`{` or `if` after `else`")?;
+        Ok(Expr { kind: ExprKind::If { branches, otherwise: Box::new(otherwise) }, span: start..self.prev_end() })
+    }
+
+    /// `match x { pattern => value, … }` with literal patterns and `_`.
+    fn match_expr(&mut self) -> PResult<Expr> {
+        let start = self.bump().span.start;
+        self.deeper()?;
+        let scrutinee = self.expr(0)?;
+        self.expect(T::LBrace, "`{` starting the match arms")?;
+        let mut arms = Vec::new();
+        while !self.at(T::RBrace) {
+            let pat = if self.at(T::Identifier) && self.peek().value == "_" {
+                Pattern::Wildcard(self.bump().span.clone())
+            }
+            else {
+                Pattern::Lit(self.expr(0)?)
+            };
+            self.expect(T::FatArrow, "`=>`")?;
+            let value = self.expr(0)?;
+            arms.push((pat, value));
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::RBrace, "`,` or `}`")?;
+        Ok(Expr { kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms }, span: start..self.prev_end() })
     }
 
     /// `x =>` or `(a, b) =>` / `() =>`
@@ -966,7 +1046,7 @@ mod tests {
 
     #[test]
     fn unsupported_features() {
-        assert_eq!(parse_codes("let x = 1;"), vec!["E0110"]);
+        assert_eq!(parse_codes("use \"x.yql\";"), vec!["E0110"]);
         assert!(parse_codes("#impact on;").is_empty());
         assert!(parse_codes("#warn rows > 1000;").is_empty());
     }

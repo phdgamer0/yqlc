@@ -1,0 +1,30 @@
+-- 13: Grouping, aggregates and group filters (HAVING).
+-- After `.group_by(...)` every output column is a key or an aggregate. A `.where` after the
+-- grouping filters groups and may use output names. Ordering may use aggregates.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- albums with more than 20 tracks
+Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks).where(.tracks > 20)!;
+
+-- track count and total length per album, biggest first
+Music.Track.all_rows()
+  .group_by(.AlbumId)
+  .select(.AlbumId, count() as tracks, sum(.Milliseconds) as total_ms, max(.Milliseconds) as longest)
+  .order_by(count().desc())
+  .limit(10)!;
+
+-- a group filter before the select uses aggregates directly
+Music.Customer.all_rows().group_by(.Country).where(count() >= 5).select(.Country, count() as customers)!;
+
+-- an expression as a grouping key: tracks per whole minute
+Music.Track.where(.Milliseconds < 600000)
+  .group_by(.Milliseconds // 60000)
+  .select(.Milliseconds // 60000 as minutes, count() as n, avg(.Milliseconds) as avg_ms)
+  .order_by(.Milliseconds // 60000)!;
+
+-- grouping across a join
+Music.Album.all_rows().join(Music.Artist)
+  .group_by(.Artist.ArtistId, .Artist.Name)
+  .select(.Artist.Name as artist, count() as albums)
+  .where(.albums >= 5)
+  .order_by(count().desc())!;

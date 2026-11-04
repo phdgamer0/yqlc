@@ -1,0 +1,25 @@
+-- 19: Length-checked `String<N>` parameters.
+-- A `String<N>` parameter carries its limit into the type system (so it fits a column of at least
+-- N characters without `.truncate`) and into the manifest (`max_len`). SQLite cannot reject a
+-- longer value in plain SQL, so the `unguarded_length` lint asks you to acknowledge that.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+--- Creates an artist. The name fits `Artist.Name` (NVARCHAR(120)) by type.
+#allow(unguarded_length, "the API layer validates lengths from the manifest")
+fn add_artist(name: String<120>) = Music.Artist.insert({ Name: name })!;
+
+--- Updates a customer's contact details.
+#allow(unguarded_length, "the API layer validates lengths from the manifest")
+fn set_contact(id: i64, email: String<60>, phone: String<24>?) = Music.Customer
+  .where(.CustomerId == id)
+  .update({ Email: email, Phone: phone })!;
+
+--- Customers whose last name starts with a prefix (an unbounded String needs no guard).
+fn customers_by_prefix(prefix: String) = Music.Customer
+  .where(.LastName.starts_with(prefix))
+  .order_by(.LastName, .FirstName)
+  .select(.CustomerId, .FirstName, .LastName)!;
+
+-- lengths add up under `++`: a String<20> ++ String<2> ++ String<40> is a String<62>,
+-- which needs a cut to fit a 60-character column
+Music.Customer.where(.CustomerId == 1).update({ Email: (.LastName ++ ", " ++ .FirstName).truncate(60) })!;

@@ -1,0 +1,16 @@
+-- 07: Patterns with `.like`.
+-- `%` matches any text and `_` exactly one character; a backslash escapes them (written `\\`
+-- inside a string literal). On SQLite `.like` compiles to a case-sensitive GLOB.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- names that start with "Love"
+Music.Track.where(.Name.like("Love%")).select(.Name)!;
+
+-- four-letter names ending in "ve"
+Music.Track.where(.Name.like("__ve")).select(.Name)!;
+
+-- a literal percent sign
+Music.Track.where(.Name.like("%100\\%%")).select(.Name)!;
+
+-- an alternative made of two patterns
+Music.Album.where(.Title.like("The %") || .Title.like("%(Live)%")).select(.Title)!;

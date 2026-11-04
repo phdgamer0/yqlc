@@ -1,10 +1,13 @@
 pub mod ast;
 pub mod check;
+pub mod connect;
 pub mod cli;
 pub mod decimal;
 pub mod diag;
 pub mod explain;
+pub mod fix;
 pub mod ir;
+pub mod lsp;
 pub mod optimizer;
 pub mod parser;
 pub mod schema;
@@ -20,11 +23,16 @@ use std::path::{Path, PathBuf};
 pub struct Options {
     pub pedantic: bool,
     pub opt_level: u8,
+    /// Whether to count affected rows when the file has no `#impact` directive: `None` counts on
+    /// SQLite only, `Some(true)` (`--impact`) on servers too, `Some(false)` nowhere (the editor).
+    pub impact: Option<bool>,
+    /// `--explain-opt`: report each optimizer rewrite as an `info` diagnostic.
+    pub explain_opt: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pedantic: false, opt_level: 1 }
+        Self { pedantic: false, opt_level: 1, impact: None, explain_opt: false }
     }
 }
 
@@ -100,7 +108,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
         if let Code::Lint(lint) = d.code {
             let mut level = lint.default_level();
             if level == Level::Pedantic {
-                level = if opts.pedantic { Level::Warn } else { Level::Allow };
+                level = if opts.pedantic || checked.pedantic { Level::Warn } else { Level::Allow };
             }
             for (l, lv) in &checked.file_lints {
                 if *l == lint {
@@ -131,12 +139,15 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
         return Compiled { outputs, diags };
     }
     let mut stmts = checked.stmts;
-    optimizer::optimize(&mut stmts, opts.opt_level);
+    let rewrites = optimizer::optimize(&mut stmts, opts.opt_level);
+    if opts.explain_opt {
+        diags.extend(rewrites.into_iter().map(|(span, what)| Diagnostic::named(Severity::Info, "opt", what).primary(span, "rewritten by the optimizer")));
+    }
     // `#allow(impact, "reason")` on an item exempts its statements from thresholds
     let allows_impact = |ls: &[(diag::Lint, Level)]| ls.iter().any(|(l, lv)| *l == diag::Lint::Impact && *lv == Level::Allow);
     let file_exempt = allows_impact(&checked.file_lints);
     let exempt = |item: usize| file_exempt || checked.item_lints.get(&item).is_some_and(|ls| allows_impact(ls));
-    diags.extend(impact(&stmts, &checked.dbs, &checked.thresholds, checked.impact, loader, &exempt));
+    diags.extend(impact(&stmts, &checked.dbs, &checked.thresholds, checked.impact.or(opts.impact), loader, &exempt));
     diags.sort_by_key(|d| d.primary_span().map(|s| s.start).unwrap_or(usize::MAX));
     let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
     if !has_errors {
@@ -152,7 +163,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             let mut n = 0;
             let mine: Vec<&ir::Stmt> = stmts.iter().filter(|s| &s.db == name).collect();
             for (k, s) in mine.iter().enumerate() {
-                let text = transpiler::stmt(&s.kind);
+                let text = transpiler::statement(s);
                 let starts_tx = s.tx.is_some() && (k == 0 || mine[k - 1].tx != s.tx);
                 let ends_tx = s.tx.is_some() && mine.get(k + 1).is_none_or(|next| next.tx != s.tx);
                 if starts_tx {
@@ -377,14 +388,15 @@ pub fn manifest_path(sql_path: &Path) -> PathBuf {
 /// counts into `info` diagnostics, or warnings/errors when they cross a threshold.
 fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[check::Threshold], explicit: Option<bool>, loader: &dyn SchemaLoader, exempt: &dyn Fn(usize) -> bool) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    for s in stmts {
+    // exported fns run later, at a time the compiler cannot know, so only the script is counted
+    for s in stmts.iter().filter(|s| s.export.is_none()) {
         let Some((dialect, conn)) = dbs.iter().find(|(n, _, _)| *n == s.db).map(|(_, d, c)| (d.as_str(), c.as_str())) else { continue };
         // on by default for local SQLite files; servers are only queried when asked to
         let enabled = explicit.unwrap_or(dialect == "sqlite");
         if !enabled {
             continue;
         }
-        let Some((count_sql, total_sql)) = transpiler::impact_count(&s.kind) else { continue };
+        let Some((count_sql, total_sql)) = transpiler::impact_count(s) else { continue };
         let mut kind = s.kind.clone();
         if kind.exprs_mut().into_iter().any(|e| e.has_param()) {
             // depends on run-time parameters, so there is nothing to count at compile time

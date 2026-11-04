@@ -24,11 +24,15 @@ pub(super) struct QState {
     distinct: Option<Span>,
     first: Option<Span>,
     /// `.insert(...)`, `.update(...)` or `.delete()`.
-    dml: Option<(Dml, Span)>,
+    pub(super) dml: Option<(Dml, Span)>,
     /// `.on_conflict(cols)` target, and what to do on a conflict.
     conflict: Option<(Vec<String>, Span)>,
     conflict_action: Option<(ConflictAction, Span)>,
     returning: Option<(Vec<OutCol>, Span)>,
+    /// A method argument referred to an enclosing query's row (this is a correlated subquery).
+    pub(super) correlated: bool,
+    /// After `.union(...)` & co: the combined select, whose output columns are now the source.
+    compound: Option<(Select, Span)>,
 }
 
 #[derive(Clone)]
@@ -52,11 +56,11 @@ impl Dml {
 const SECRET_WORDS: &[&str] = &["password", "passwd", "pwd", "secret", "token", "api_key", "apikey"];
 
 impl QState {
-    pub(super) fn new(db: String, table: Rc<Table>, source_span: Span) -> Self {
+    pub(super) fn new(db: String, table: Rc<Table>, source_span: Span, alias: String) -> Self {
         let name = table.name.clone();
         Self {
             db,
-            sources: vec![Source { name: name.clone(), alias: name, table, nullable: false }],
+            sources: vec![Source { name, alias, table, nullable: false }],
             joins: Vec::new(),
             source_span,
             via_alias: None,
@@ -76,6 +80,8 @@ impl QState {
             conflict: None,
             conflict_action: None,
             returning: None,
+            correlated: false,
+            compound: None,
         }
     }
 
@@ -92,6 +98,42 @@ impl QState {
             ("distinct", self.distinct.clone()),
             ("first", self.first.clone()),
         ])
+    }
+
+    /// Renames the SQL alias of one of the query's tables, everywhere it is referred to.
+    pub(super) fn rename_alias(&mut self, from: &str, to: &str) {
+        for s in &mut self.sources {
+            if s.alias == from {
+                s.alias = to.to_string();
+            }
+        }
+        let mut exprs: Vec<&mut TExpr> = Vec::new();
+        exprs.extend(self.joins.iter_mut().filter_map(|j| j.1.as_mut()));
+        exprs.extend(self.wheres.iter_mut());
+        if let Some((keys, _)) = &mut self.group {
+            exprs.extend(keys.iter_mut());
+        }
+        exprs.extend(self.having.iter_mut().map(|h| &mut h.0));
+        if let Some((cols, _)) = &mut self.select {
+            exprs.extend(cols.iter_mut().map(|c| &mut c.expr));
+        }
+        if let Some((keys, _)) = &mut self.order {
+            exprs.extend(keys.iter_mut().map(|k| &mut k.expr));
+        }
+        exprs.extend(self.limit.iter_mut().map(|l| &mut l.0));
+        exprs.extend(self.offset.iter_mut().map(|o| &mut o.0));
+        if let Some((cols, _)) = &mut self.returning {
+            exprs.extend(cols.iter_mut().map(|c| &mut c.expr));
+        }
+        if let Some((Dml::Update(sets), _)) = &mut self.dml {
+            exprs.extend(sets.iter_mut().map(|(_, e)| e));
+        }
+        for e in exprs {
+            e.rename_alias(from, to);
+        }
+        if let Some((sel, _)) = &mut self.compound {
+            sel.rename_alias(from, to);
+        }
     }
 
     pub(super) fn table_name(&self) -> &str {
@@ -168,12 +210,42 @@ fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
     if let TKind::Column { .. } = e.kind {
         return Some(e.span.clone());
     }
-    e.children().into_iter().find_map(|c| ungrouped(c, keys))
+    // a correlated subquery sees the grouped row too: its references to the outer tables must be
+    // grouping keys (inner tables have their own aliases, so they never match the outer ones)
+    e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys))
+}
+
+/// Column references inside the subqueries of `e` that point at tables outside those subqueries.
+fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
+    let (TKind::Exists { select, .. } | TKind::InSubquery { select, .. }) = &e.kind else { return Vec::new() };
+    let inner = select_aliases(select);
+    let mut out = Vec::new();
+    let mut stack: Vec<&TExpr> = select.exprs();
+    while let Some(x) = stack.pop() {
+        if let TKind::Column { table, .. } = &x.kind
+            && !inner.iter().any(|a| a == table)
+        {
+            out.push(x);
+        }
+        stack.extend(x.children());
+        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &x.kind {
+            stack.extend(select.exprs());
+        }
+    }
+    out
+}
+
+fn select_aliases(s: &Select) -> Vec<String> {
+    let mut v: Vec<String> = std::iter::once(s.from.alias.clone()).chain(s.joins.iter().map(|j| j.source.alias.clone())).collect();
+    for (_, part) in &s.compound {
+        v.extend(select_aliases(part));
+    }
+    v
 }
 
 impl<'p> Checker<'p, '_> {
     pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, outputs: Vec::new() }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, outputs: Vec::new(), db: q.db.clone() }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -272,6 +344,15 @@ impl<'p> Checker<'p, '_> {
         if !matches!(m, "select" | "returning") && !self.no_as(name, args) {
             return Val::Error;
         }
+        if q.compound.is_some() && !matches!(m, "union" | "union_all" | "intersect" | "except" | "order_by" | "limit" | "offset" | "first" | "exists") {
+            self.emit(
+                Diagnostic::error("E0332", format!("`.{m}()` cannot follow a set operation"))
+                    .primary(call.clone(), "not allowed here")
+                    .note("after `.union(...)` & co. only ordering, limits and further set operations may follow")
+                    .help("to filter or reshape the combined rows, name them with `let` and query that"),
+            );
+            return Val::Error;
+        }
         if let Some((dml, dspan)) = &q.dml {
             let allowed = match m {
                 "returning" => true,
@@ -301,7 +382,12 @@ impl<'p> Checker<'p, '_> {
             );
             return Val::Error;
         }
+        if m == "exists" {
+            return self.m_exists(q, name, args, call);
+        }
+        let hits = self.outer_hits;
         let ok = match m {
+            "union" | "union_all" | "intersect" | "except" => self.m_set_op(&mut q, name, args, call),
             "all_rows" => self.m_all_rows(&mut q, name, args, call),
             "where" if q.group.is_some() => self.m_having(&mut q, name, args, call),
             "where" => self.m_where(&mut q, name, args, call),
@@ -322,7 +408,142 @@ impl<'p> Checker<'p, '_> {
             "ignore" => self.m_ignore(&mut q, name, args, call),
             _ => unreachable!("checked against QUERY_METHODS"),
         };
+        q.correlated |= self.outer_hits > hits;
         if ok { Val::Query(Box::new(q)) } else { Val::Error }
+    }
+
+    /// `q.exists()`: whether the query has at least one row. Columns do not matter.
+    fn m_exists(&mut self, q: QState, name: &Ident, args: &'p [Arg], call: &Span) -> Val {
+        if !self.arg_count(name, args, 0, call) {
+            return Val::Error;
+        }
+        if q.dml.is_some() {
+            self.emit(Diagnostic::error("E0332", "`.exists()` cannot follow a write").primary(call.clone(), "not allowed here"));
+            return Val::Error;
+        }
+        let mut q = q;
+        if let Some(outer) = self.outer.last()
+            && outer.db != q.db
+        {
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, outer.db)).primary(q.source_span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            return Val::Error;
+        }
+        if q.select.is_none() && q.all_cols.is_none() && q.compound.is_none() {
+            q.select = Some((vec![OutCol { expr: texpr(TKind::Int(1), Ty::new(Base::I64), call.clone()), name: "one".to_string() }], call.clone()));
+        }
+        let correlated = q.correlated;
+        let span = q.source_span.start..call.end;
+        let Some(sel) = self.finish_select(q, &span, call.start, true) else { return Val::Error };
+        Val::Scalar(texpr(TKind::Exists { select: Box::new(sel), correlated }, Ty::bool(), span))
+    }
+
+    /// `.union(q)`, `.union_all(q)`, `.intersect(q)`, `.except(q)`: both sides must return the same
+    /// number of columns with the same types (by position); names come from the left side.
+    fn m_set_op(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        let op = match name.name.as_str() {
+            "union" => SetOp::Union,
+            "union_all" => SetOp::UnionAll,
+            "intersect" => SetOp::Intersect,
+            _ => SetOp::Except,
+        };
+        if !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        if q.dml.is_some() {
+            self.emit(Diagnostic::error("E0332", format!("`.{}()` cannot follow a write", name.name)).primary(call.clone(), "not allowed here"));
+            return false;
+        }
+        if let Some(c) = q.row_limiting_clause().or_else(|| q.order.as_ref().map(|o| ("order_by", o.1.clone()))) {
+            self.clause_order(name, call, c, "ordering and limits apply to the combined rows, so they come after the set operation");
+            return false;
+        }
+        let arg = &args[0].expr;
+        let right = match self.expr(arg, None) {
+            Val::Query(r) => *r,
+            Val::Table { db, table, span } => self.new_query(db, table, span),
+            Val::Error => return false,
+            _ => {
+                self.emit(Diagnostic::error("E0312", format!("`.{}()` takes a query", name.name)).primary(arg.span.clone(), "not a query"));
+                return false;
+            }
+        };
+        if right.db != q.db {
+            self.emit(Diagnostic::error("E0204", format!("cannot combine a query on `{}` with one on `{}`", q.db, right.db)).primary(arg.span.clone(), format!("this runs on `{}`", right.db)));
+            return false;
+        }
+        if right.compound.is_some() {
+            self.emit(
+                Diagnostic::error("E0343", "the right side of a set operation cannot itself be combined")
+                    .primary(arg.span.clone(), "a combined query")
+                    .help("combine left to right: `a.union(b).union(c)`, or name the inner combination with `let`"),
+            );
+            return false;
+        }
+        if let Some(c) = right.row_limiting_clause().or_else(|| right.order.as_ref().map(|o| ("order_by", o.1.clone()))) {
+            self.emit(
+                Diagnostic::error("E0310", format!("the right side of `.{}()` cannot use `.{}()`", name.name, c.0))
+                    .primary(c.1, "applied inside the set operation")
+                    .note("ordering and limits apply to the combined rows; put them after the set operation"),
+            );
+            return false;
+        }
+        q.correlated |= right.correlated;
+        let left_sel = match q.compound.take() {
+            Some((sel, _)) => Some(sel),
+            None => {
+                let span = q.source_span.start..call.start;
+                self.finish_select(q.clone(), &span, call.start, false)
+            }
+        };
+        let right_sel = self.finish_select(right, &arg.span, arg.span.end, false);
+        let (Some(mut left), Some(right)) = (left_sel, right_sel) else { return false };
+        if left.cols.len() != right.cols.len() {
+            self.emit(
+                Diagnostic::error("E0301", format!("both sides of `.{}()` must return the same number of columns ({} and {})", name.name, left.cols.len(), right.cols.len()))
+                    .primary(arg.span.clone(), format!("{} columns", right.cols.len())),
+            );
+            return false;
+        }
+        let mut cols = Vec::new();
+        for (l, r) in left.cols.iter().zip(&right.cols) {
+            if !l.expr.ty.base.same_kind(&r.expr.ty.base) {
+                self.emit(
+                    Diagnostic::error("E0301", format!("column `{}` is `{}` on the left but `{}` on the right", l.name, l.expr.ty, r.expr.ty))
+                        .primary(r.expr.span.clone(), format!("this is `{}`", r.expr.ty))
+                        .note("columns are matched by position"),
+                );
+                return false;
+            }
+            let base = match (&l.expr.ty.base, &r.expr.ty.base) {
+                (Base::Str(Some(a)), Base::Str(Some(b))) => Base::Str(Some(*a.max(b))),
+                (Base::Str(_), Base::Str(_)) => Base::Str(None),
+                (b, _) => b.clone(),
+            };
+            cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }));
+        }
+        // types of the combined output: widen the first part's columns
+        for (c, (_, ty)) in left.cols.iter_mut().zip(&cols) {
+            c.expr.ty = ty.clone();
+        }
+        left.compound.push((op, right));
+        // the combined rows become the new source: a table made of the output columns, referred to
+        // without a table name (ORDER BY "col")
+        let table = Rc::new(Table {
+            name: String::new(),
+            columns: cols
+                .into_iter()
+                .map(|(n, ty)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false })
+                .collect(),
+            fks: Vec::new(),
+            indexes: Vec::new(),
+            unique_keys: Vec::new(),
+            is_view: true,
+            is_cte: false,
+        });
+        q.sources = vec![Source { name: String::new(), alias: String::new(), table, nullable: false }];
+        q.joins.clear();
+        q.compound = Some((left, call.clone()));
+        true
     }
 
     pub(super) fn m_all_rows(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
@@ -569,8 +790,18 @@ impl<'p> Checker<'p, '_> {
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut keys = Vec::new();
         let mut ok = true;
+        let combined = q.compound.is_some();
         for (e, _, r) in elems {
             match self.order_key(e, &r) {
+                Some(k) if combined && !matches!(k.expr.kind, TKind::Column { .. }) => {
+                    self.emit(
+                        Diagnostic::error("E0332", "after a set operation, order by output columns only")
+                            .primary(k.expr.span.clone(), "an expression")
+                            .note("SQL can only order combined rows by their output columns")
+                            .help("compute the value as a column in each part, or name the combination with `let` and order that"),
+                    );
+                    ok = false;
+                }
                 Some(k) => keys.push(k),
                 None => ok = false,
             }
@@ -621,7 +852,7 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let row = self.row_of(q, AggCtx::Forbidden("in a row count"));
-        let Some(n) = self.count_arg(&args[0].expr, Some(&row)) else { return false };
+        let Some(n) = self.count_arg(&args[0].expr, Some(&row), "row count") else { return false };
         if m == "limit" {
             q.limit = Some((n, call.clone()));
         }
@@ -631,30 +862,31 @@ impl<'p> Checker<'p, '_> {
         true
     }
 
-    /// A row count: a non-negative `i64` literal or an `i64` parameter.
-    pub(super) fn count_arg(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
+    /// A row count (or another count, named by `what`): a non-negative `i64` literal or an `i64`
+    /// parameter.
+    pub(super) fn count_arg(&mut self, e: &'p Expr, row: Option<&Row>, what: &str) -> Option<TExpr> {
         let t = self.scalar(e, row)?;
         if t.ty.is_error() {
             return None;
         }
         if t.ty.base != Base::I64 {
-            self.emit(Diagnostic::error("E0301", format!("expected `i64`, found `{}`", t.ty)).primary(t.span, "row counts are `i64`"));
+            self.emit(Diagnostic::error("E0301", format!("expected `i64`, found `{}`", t.ty)).primary(t.span, format!("{what}s are `i64`")));
             return None;
         }
         match t.kind {
             TKind::Int(n) if n < 0 => {
-                self.emit(Diagnostic::error("E0313", "row counts cannot be negative").primary(t.span, "negative"));
+                self.emit(Diagnostic::error("E0313", format!("{what}s cannot be negative")).primary(t.span, "negative"));
                 None
             }
             TKind::Int(_) => Some(t),
             TKind::Param { .. } if !t.ty.nullable => Some(t),
             TKind::Param { .. } => {
-                self.not_null(&t, "as a row count");
+                self.not_null(&t, &format!("as a {what}"));
                 None
             }
             _ => {
                 self.emit(
-                    Diagnostic::error("E0110", "computed row counts are not supported yet")
+                    Diagnostic::error("E0110", format!("a computed {what} is not supported yet"))
                         .primary(t.span, "expected an integer literal or a parameter")
                         .note("pass the value as a parameter of an exported fn instead"),
                 );
@@ -665,7 +897,7 @@ impl<'p> Checker<'p, '_> {
 
     /// A length: a non-negative `i64` literal.
     pub(super) fn count_lit(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<i64> {
-        let t = self.count_arg(e, row)?;
+        let t = self.count_arg(e, row, "length")?;
         match t.kind {
             TKind::Int(n) => Some(n),
             _ => {
@@ -713,9 +945,10 @@ impl<'p> Checker<'p, '_> {
     /// Views can be read but not written.
     fn writable(&mut self, q: &QState, call: &Span, verb: &str) -> bool {
         if q.sources[0].table.is_view {
+            let what = if q.sources[0].table.is_cte { "a `let`" } else { "a view" };
             self.emit(
-                Diagnostic::error("E0336", format!("cannot {verb} `{}`: it is a view", q.table_name()))
-                    .primary(call.clone(), format!("`{}` is a view", q.table_name()))
+                Diagnostic::error("E0336", format!("cannot {verb} `{}`: it is {what}", q.table_name()))
+                    .primary(call.clone(), format!("`{}` is {what}", q.table_name()))
                     .help("write to the underlying table instead"),
             );
             return false;
@@ -952,7 +1185,7 @@ impl<'p> Checker<'p, '_> {
     fn insert_query(&mut self, q: &mut QState, table: &Table, arg: &'p Expr, call: &Span) -> bool {
         let inner = match self.expr(arg, None) {
             Val::Query(iq) => *iq,
-            Val::Table { db, table, span } => QState::new(db, table, span),
+            Val::Table { db, table, span } => self.new_query(db, table, span),
             Val::Error => return false,
             _ => {
                 self.emit(Diagnostic::error("E0312", "`.insert(...)` takes a record, a list of records, or a query").primary(arg.span.clone(), "none of these").help("e.g. `.insert({ Name: \"x\" })`"));
@@ -967,7 +1200,7 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0312", "expected a query that reads rows").primary(arg.span.clone(), "this query writes rows"));
             return false;
         }
-        let Some(sel) = self.finish_select(inner, &arg.span, arg.span.end) else { return false };
+        let Some(sel) = self.finish_select(inner, &arg.span, arg.span.end, false) else { return false };
         let mut ok = true;
         for c in &sel.cols {
             let Some(col) = table.column(&c.name) else {
@@ -1207,7 +1440,7 @@ impl<'p> Checker<'p, '_> {
         }
         let mut alias = table.name.clone();
         let mut n = 2;
-        while q.sources.iter().any(|s| s.alias.eq_ignore_ascii_case(&alias)) {
+        while q.sources.iter().any(|s| s.alias.eq_ignore_ascii_case(&alias)) || self.alias_taken(&alias) {
             alias = format!("{}_{n}", table.name);
             n += 1;
         }
@@ -1364,9 +1597,9 @@ impl<'p> Checker<'p, '_> {
         let v = self.expr(expr, None);
         let q = match v {
             Val::Query(q) => *q,
-            Val::Table { db, table, span } => QState::new(db, table, span),
+            Val::Table { db, table, span } => self.new_query(db, table, span),
             Val::Error => return None,
-            Val::Scalar(_) | Val::Db(_) | Val::RowRef(_) => {
+            Val::Scalar(_) | Val::Db(_) | Val::RowRef(_) | Val::OuterRef(..) => {
                 self.emit(Diagnostic::error("E0312", "only queries can be fired").primary(expr.span.clone(), "this is not a query").secondary(bang.clone(), "fired here"));
                 return None;
             }
@@ -1374,7 +1607,7 @@ impl<'p> Checker<'p, '_> {
         let db = q.db.clone();
         match q.dml.clone() {
             None => {
-                let sel = self.finish_select(q, &expr.span, bang.start)?;
+                let sel = self.finish_select(q, &expr.span, bang.start, false)?;
                 let one = sel.one;
                 Some((db, StmtKind::Select(Box::new(sel)), one))
             }
@@ -1429,13 +1662,21 @@ impl<'p> Checker<'p, '_> {
 
     /// The checks a SELECT needs before it can run: safety markers, grouping, ordering rules.
     /// `cols_at` is where a missing `.all_cols()` would be inserted.
-    pub(super) fn finish_select(&mut self, q: QState, expr_span: &Span, cols_at: usize) -> Option<Select> {
+    pub(super) fn finish_select(&mut self, q: QState, expr_span: &Span, cols_at: usize, implicit_cols: bool) -> Option<Select> {
+        if let Some((mut sel, _)) = q.compound {
+            // each part was checked when it was combined; ordering and limits apply to the whole
+            sel.order = q.order.map(|o| o.0).unwrap_or_default();
+            sel.limit = q.limit.map(|l| l.0).or_else(|| q.first.as_ref().map(|s| texpr(TKind::Int(1), Ty::new(Base::I64), s.clone())));
+            sel.offset = q.offset.map(|o| o.0);
+            sel.one = q.first.is_some();
+            return Some(sel);
+        }
         let mut ok = true;
         if q.first_where.is_none() && q.all_rows.is_none() {
             ok = false;
             self.missing_all_rows(&q, "a query", "this reads every row of");
         }
-        if q.select.is_none() && q.all_cols.is_none() {
+        if q.select.is_none() && q.all_cols.is_none() && !implicit_cols {
             ok = false;
             let at = cols_at;
             let mut d = Diagnostic::error("E0305", "a query without `.select(...)` needs `.all_cols()`")
@@ -1492,6 +1733,7 @@ impl<'p> Checker<'p, '_> {
         let joins = q.joins.into_iter().zip(&q.sources[1..]).map(|((kind, on, _), s)| Join { kind, source: From { table: s.table.name.clone(), alias: s.alias.clone() }, on }).collect();
         Some(
             Select {
+                compound: Vec::new(),
                 from,
                 joins,
                 distinct: q.distinct.is_some(),

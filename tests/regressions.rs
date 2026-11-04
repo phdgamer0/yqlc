@@ -152,7 +152,7 @@ fn datetime_literals_are_canonical() {
 #[test]
 fn no_follow_on_errors() {
     assert_eq!(codes("M.Track.where(.TrackId == 1).select(String(1e20) as s)!;"), ["E0003"]);
-    assert_eq!(codes("let x = M.Track;\nx.select(.Name)!;"), ["E0110"]);
+    assert_eq!(codes("type x = M.Track;\nx.select(.Name)!;"), ["E0110"]);
     assert_eq!(codes("alias a = b;\nalias b = .TrackId > 1;\nM.Track.where(a).select(.Name)!;"), ["E0203"]);
 }
 
@@ -240,4 +240,82 @@ fn case_mapping_on_sqlite_warns_unless_ascii_literal() {
     assert_eq!(codes("M.Track.where(.Name.lower() == \"x\").select(.Name)!;"), ["ascii_case_mapping"]);
     assert_eq!(codes("M.Track.where(.Name == \"É\".upper()).select(.Name)!;"), ["ascii_case_mapping"]);
     assert!(codes("M.Track.where(.Name == \"abc\".upper()).select(.Name)!;").is_empty());
+}
+
+// --- spec/compiler mismatches found while rewriting the book ---
+
+#[test]
+fn constant_decimal_division_is_exact_when_it_ends() {
+    assert_eq!(sql("M.Track.where(.TrackId == 1).select(1d / 4d as a, 0.9d / 0.3d as b)!;"), "SELECT 0.25 AS \"a\", 3 AS \"b\" FROM \"Track\" WHERE \"Track\".\"TrackId\" = 1;");
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(1d / 3d as a)!;"), vec!["inexact_decimal"]);
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(1d / 0d as a)!;"), vec!["E0317"]);
+}
+
+#[test]
+fn pedantic_directive_enables_pedantic_lints() {
+    let f = "fn t(id: i64) = M.Track.where(.TrackId == id).select(.Name)!;";
+    assert!(codes(f).is_empty());
+    assert_eq!(codes(&format!("#pedantic;\n{f}")), vec!["missing_doc"]);
+    assert!(codes(&format!("#pedantic;\n#allow(missing_doc, \"internal\");\n{f}")).is_empty());
+}
+
+#[test]
+fn exported_fns_are_never_impact_counted() {
+    let (c, _) = comp("fn wipe() = M.Genre.where(.GenreId > 1000).delete()!;");
+    assert!(c.diags.is_empty(), "{:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+}
+
+#[test]
+fn insert_of_one_record_returns_exactly_one_row() {
+    let f = |ret: &str, tail: &str| codes(&format!("fn add(id: i64) -> {ret} = M.Genre.insert({{ GenreId: id, Name: \"x\" }}){tail}.returning(.GenreId)!;"));
+    assert!(f("i64", "").is_empty());
+    assert_eq!(f("i64?", ""), vec!["E0327"]);
+    assert!(f("i64?", ".on_conflict(.GenreId).ignore()").is_empty());
+    assert_eq!(f("i64", ".on_conflict(.GenreId).ignore()"), vec!["E0327"]);
+}
+
+#[test]
+fn table_name_as_a_type_suggests_query() {
+    assert_eq!(fix("fn f(q: Query<Track>) -> Track = q.where(.TrackId > 1);\nf(M.Track).select(.Name)!;", "write `Query<Track>`"), "Query<Track>");
+    // the definition's error is enough; no "unused" on top
+    assert_eq!(codes("fn x(q: M.Track) = q;"), vec!["E0208"]);
+}
+
+#[test]
+fn coalesce_precedence_gets_parentheses() {
+    assert_eq!(fix("M.Track.where(.Composer ?? \"x\" == \"y\").select(.Name)!;", "add parentheses"), "(.Composer ?? \"x\") == \"y\"");
+}
+
+#[test]
+fn blank_allow_reason_is_replaced() {
+    assert_eq!(fix("#allow(cross_join, \"  \")\nM.Genre.all_rows().cross_join(M.MediaType).select(.Genre.GenreId)!;", "add a reason"), ", \"<why this is fine>\"");
+    let (c, src) = comp("#allow(cross_join, \"  \")\nM.Genre.all_rows().cross_join(M.MediaType).select(.Genre.GenreId)!;");
+    let s = c.diags.iter().flat_map(|d| &d.helps).find_map(|h| h.suggestion.clone()).unwrap();
+    assert_eq!(&src[s.span], ", \"  \"");
+}
+
+#[test]
+fn numeric_mismatch_converts_the_non_literal_side() {
+    assert_eq!(fix("M.Track.where(.Milliseconds + 1.5 > 5.0).select(.Name)!;", "convert explicitly"), "f64(.Milliseconds)");
+    assert_eq!(fix("M.Track.where(.Milliseconds + 1.0 > 5).select(.Name)!;", "write the literal"), "1");
+}
+
+#[test]
+fn uuid_literals_are_lowercased() {
+    assert!(sql("M.Track.where(.TrackId == 1).select(uuid\"0F8FAD5B-D9CB-469F-A165-70867728950E\" as u)!;").contains("'0f8fad5b-d9cb-469f-a165-70867728950e'"));
+}
+
+#[test]
+fn truncate_errors_talk_about_lengths() {
+    let (c, _) = comp("M.Track.where(.TrackId == 1).select(.Name.truncate(-1) as n)!;");
+    assert_eq!(c.diags[0].message, "lengths cannot be negative");
+}
+
+#[test]
+fn whole_table_aggregate_is_one_row() {
+    let label = |body: &str| comp(body).0.outputs[0].sql.lines().find(|l| l.starts_with("-- name:")).unwrap().to_string();
+    assert_eq!(label("fn s(c: i64) = M.Invoice.where(.CustomerId == c).select(count() as n)!;"), "-- name: s :one");
+    assert!(codes("fn s(c: i64) -> i64 = M.Invoice.where(.CustomerId == c).select(count() as n)!;").is_empty());
+    assert_eq!(codes("fn s(c: i64) -> i64? = M.Invoice.where(.CustomerId == c).select(count() as n)!;"), vec!["E0327"]);
+    assert_eq!(label("fn s(c: i64) = M.Invoice.where(.CustomerId == c).group_by(.BillingCity).select(count() as n)!;"), "-- name: s :many");
 }

@@ -61,6 +61,13 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0336" => "Views can be read but not written. Write to the underlying table.",
         "E0337" => "Generated columns (`GENERATED ALWAYS AS …`) are computed by the database and cannot be written.",
         "E0338" => "Invalid threshold directive. Use `#warn rows > 1000;` (a whole number of rows) or `#deny ratio > 0.5;` (a share of the table between 0 and 1).",
+        "E0339" => "A `match` arm can never be reached: its value is already matched by an earlier arm, or it comes after `_`.",
+        "E0340" => "A `match` must cover every value. In SQL a value that matches no arm would silently become NULL, so YQL requires a `_ => …` arm (unless the arms cover `true` and `false`).",
+        "E0341" => "A `let` has the same name as a table of its database. In SQL the CTE would hide the table, so choose another name.",
+        "E0342" => "A recursive `let rec` must be `base.union_all(step)` (or `.union`), where the step refers to the `let rec` name exactly once, runs on the same database, returns columns that fit the base's, and does not group, aggregate or use `.distinct()`.",
+        "E0343" => "The right side of a set operation cannot itself be a combined query. Combine left to right (`a.union(b).union(c)`), or name the inner combination with `let`.",
+        "E0344" => "The subquery of `.in(...)` must return exactly one column: `.TrackId.in(M.Track.where(…).select(.TrackId))`.",
+        "E0345" => "An aggregate inside a subquery must aggregate a column of that subquery. `max(a.AlbumId)` where `a` is the enclosing query's row would be computed by the enclosing query in SQL, silently turning it into an aggregate query.",
         "E0501" => "The schema of a database could not be read at compile time. For sqlite, the path is resolved relative to the .yql file and the file must exist; it is opened read-only.",
         "E0502" => "A column's declared type has no YQL equivalent (see docs/SPEC.md §7). Select other columns explicitly.",
         "E0503" => "`.join(T)` without a condition uses the foreign key between T and the query. There must be exactly one; otherwise give the condition:\n\n    M.Employee.join(M.Employee, (e, m) => e.ReportsTo == m.EmployeeId)",
@@ -72,9 +79,38 @@ pub fn explain(code: &str) -> Option<&'static str> {
     })
 }
 
+/// The explanation of a lint, for `yqlc explain <lint>`.
+pub fn explain_lint(name: &str) -> Option<String> {
+    use crate::diag::{Level, Lint};
+    let lint = Lint::from_name(name)?;
+    let level = match lint.default_level() {
+        Level::Allow => "allow",
+        Level::Warn => "warn (warnings fail the build unless --allow-warnings)",
+        Level::Deny => "deny",
+        Level::Pedantic => "off; enabled by `#pedantic;` or --pedantic",
+    };
+    let mut s = format!("Lint `{name}`, default level: {level}.\n\nFires on {}.", lint.description());
+    if lint.planned() {
+        s.push_str("\n\nThis lint is planned: its name is accepted in attributes, but it does not fire yet.");
+    }
+    s.push_str(&format!("\n\nChange its level with `#allow({name}, \"<reason>\")` before an item, or file-wide with `#allow({name}, \"<reason>\");`, `#warn({name});` or `#deny({name});`."));
+    Some(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_lints_are_exactly_the_ones_never_emitted() {
+        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("lib.rs")].concat();
+        for l in crate::diag::ALL_LINTS {
+            // `impact` is reported by the threshold check, not as a lint diagnostic
+            let emitted = *l == crate::diag::Lint::Impact || sources.contains(&format!("Lint::{l:?},")) || sources.contains(&format!("Lint::{l:?})"));
+            assert_eq!(l.planned(), !emitted, "lint `{}`: planned() = {}, emitted = {emitted}", l.name(), l.planned());
+            assert!(explain_lint(l.name()).is_some());
+        }
+    }
 
     #[test]
     fn every_emitted_code_is_explained() {

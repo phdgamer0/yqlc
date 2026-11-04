@@ -1,0 +1,422 @@
+//! `yqlc lsp`: a language server over stdio. It publishes the compiler's diagnostics, offers
+//! their suggestions as quick fixes, and explains error codes and lints on hover.
+//!
+//! Only the small part of LSP that this needs is implemented, with plain JSON values.
+use crate::diag::{Applicability, Diagnostic, Severity, Span};
+use crate::{FsLoader, Options, compile};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+/// How positions are counted in a line: UTF-16 code units (the LSP default) or bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Encoding {
+    Utf16,
+    Utf8,
+}
+
+/// Converts between byte offsets and LSP positions in one text.
+pub struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+    enc: Encoding,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(text: &'a str, enc: Encoding) -> Self {
+        let mut starts = vec![0];
+        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+        Lines { text, starts, enc }
+    }
+
+    pub fn position(&self, offset: usize) -> Value {
+        let offset = offset.min(self.text.len());
+        let line = self.starts.partition_point(|&s| s <= offset) - 1;
+        let start = self.starts[line];
+        let mut end = offset;
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = &self.text[start..end];
+        let character = match self.enc {
+            Encoding::Utf8 => prefix.len(),
+            Encoding::Utf16 => prefix.encode_utf16().count(),
+        };
+        json!({ "line": line, "character": character })
+    }
+
+    pub fn range(&self, span: &Span) -> Value {
+        json!({ "start": self.position(span.start), "end": self.position(span.end) })
+    }
+
+    /// The byte offset of an LSP position, clamped to the text.
+    pub fn offset(&self, pos: &Value) -> usize {
+        let line = pos["line"].as_u64().unwrap_or(0) as usize;
+        let character = pos["character"].as_u64().unwrap_or(0) as usize;
+        let Some(&start) = self.starts.get(line) else { return self.text.len() };
+        let end = self.starts.get(line + 1).map_or(self.text.len(), |e| e - 1);
+        let line_text = &self.text[start..end];
+        let mut units = 0;
+        for (i, c) in line_text.char_indices() {
+            if units >= character {
+                return start + i;
+            }
+            units += match self.enc {
+                Encoding::Utf8 => c.len_utf8(),
+                Encoding::Utf16 => c.len_utf16(),
+            };
+        }
+        end
+    }
+}
+
+/// `file:///a/b%20c.yql` -> `/a/b c.yql`
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(b);
+            i += 3;
+        }
+        else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let mut s = String::from_utf8(out).ok()?;
+    // Windows: `file:///C:/x` -> `C:/x`
+    if s.len() > 2 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' {
+        s.remove(0);
+    }
+    Some(PathBuf::from(s))
+}
+
+struct Doc {
+    text: String,
+    /// The diagnostics of the last compile of `text`.
+    diags: Vec<Diagnostic>,
+}
+
+pub struct Server {
+    docs: HashMap<String, Doc>,
+    enc: Encoding,
+    out: Box<dyn Write>,
+}
+
+fn severity(s: Severity) -> u8 {
+    match s {
+        Severity::Error => 1,
+        Severity::Warning => 2,
+        Severity::Info => 3,
+    }
+}
+
+impl Server {
+    pub fn new(out: Box<dyn Write>) -> Self {
+        Server { docs: HashMap::new(), enc: Encoding::Utf16, out }
+    }
+
+    fn send(&mut self, msg: Value) {
+        let body = msg.to_string();
+        // a closed client ends the session; there is nobody left to report the error to
+        let _ = write!(self.out, "Content-Length: {}\r\n\r\n{body}", body.len());
+        let _ = self.out.flush();
+    }
+
+    fn reply(&mut self, id: &Value, result: Value) {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    fn reply_error(&mut self, id: &Value, code: i64, message: &str) {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }));
+    }
+
+    /// Handles one message. Returns false after `exit`.
+    pub fn handle(&mut self, msg: &Value) -> bool {
+        let method = msg["method"].as_str().unwrap_or("");
+        let id = msg.get("id").cloned();
+        let params = &msg["params"];
+        match (method, id) {
+            ("initialize", Some(id)) => {
+                let offered = params["capabilities"]["general"]["positionEncodings"].as_array();
+                if offered.is_some_and(|a| a.iter().any(|e| e == "utf-8")) {
+                    self.enc = Encoding::Utf8;
+                }
+                let enc = if self.enc == Encoding::Utf8 { "utf-8" } else { "utf-16" };
+                self.reply(
+                    &id,
+                    json!({
+                        "capabilities": {
+                            "positionEncoding": enc,
+                            "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": true } },
+                            "codeActionProvider": { "codeActionKinds": ["quickfix"] },
+                            "hoverProvider": true,
+                        },
+                        "serverInfo": { "name": "yqlc", "version": crate::cli::VERSION },
+                    }),
+                );
+            }
+            ("shutdown", Some(id)) => self.reply(&id, Value::Null),
+            ("exit", _) => return false,
+            ("textDocument/didOpen", _) => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+                let text = params["textDocument"]["text"].as_str().unwrap_or("").to_string();
+                self.docs.insert(uri.clone(), Doc { text, diags: Vec::new() });
+                self.check(&uri);
+            }
+            ("textDocument/didChange", _) => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+                // full sync: the last change holds the whole text
+                if let (Some(doc), Some(text)) = (self.docs.get_mut(&uri), params["contentChanges"].as_array().and_then(|c| c.last()).and_then(|c| c["text"].as_str())) {
+                    doc.text = text.to_string();
+                    self.check(&uri);
+                }
+            }
+            ("textDocument/didSave", _) => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+                if let Some(doc) = self.docs.get_mut(&uri) {
+                    if let Some(text) = params["text"].as_str() {
+                        doc.text = text.to_string();
+                    }
+                    // the database may have changed, so check again even if the text did not
+                    self.check(&uri);
+                }
+            }
+            ("textDocument/didClose", _) => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+                self.docs.remove(&uri);
+                self.send(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": { "uri": uri, "diagnostics": [] } }));
+            }
+            ("textDocument/codeAction", Some(id)) => {
+                let r = self.code_actions(params);
+                self.reply(&id, r);
+            }
+            ("textDocument/hover", Some(id)) => {
+                let r = self.hover(params);
+                self.reply(&id, r);
+            }
+            (_, Some(id)) => self.reply_error(&id, -32601, &format!("method `{method}` is not supported")),
+            // other notifications ($/cancelRequest, initialized, …) need no answer
+            (_, None) => {}
+        }
+        true
+    }
+
+    /// Compiles a document and publishes its diagnostics.
+    fn check(&mut self, uri: &str) {
+        let Some(doc) = self.docs.get_mut(uri) else { return };
+        let path = uri_to_path(uri);
+        let file_name = path.as_ref().map_or_else(|| uri.to_string(), |p| p.display().to_string());
+        // database paths are relative to the .yql file; an unsaved file has no directory
+        let base_dir = path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
+        // row counts query the database; they are left to the command line unless the file asks
+        let opts = Options { impact: Some(false), ..Options::default() };
+        let text = doc.text.clone();
+        let compiled = match std::panic::catch_unwind(|| compile(&text, &file_name, &FsLoader { base_dir }, &opts)) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("yqlc lsp: the compiler panicked on `{file_name}`");
+                return;
+            }
+        };
+        doc.diags = compiled.diags;
+        let lines = Lines::new(&doc.text, self.enc);
+        let out: Vec<Value> = doc.diags.iter().map(|d| to_lsp(d, &lines, uri)).collect();
+        self.send(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": { "uri": uri, "diagnostics": out } }));
+    }
+
+    fn code_actions(&self, params: &Value) -> Value {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+        let Some(doc) = self.docs.get(uri) else { return json!([]) };
+        let lines = Lines::new(&doc.text, self.enc);
+        let (lo, hi) = (lines.offset(&params["range"]["start"]), lines.offset(&params["range"]["end"]));
+        let mut actions = Vec::new();
+        for d in &doc.diags {
+            let Some(sp) = d.primary_span() else { continue };
+            if sp.end < lo || sp.start > hi {
+                continue;
+            }
+            for h in &d.helps {
+                let Some(s) = &h.suggestion else { continue };
+                if s.applicability == Applicability::HasPlaceholders {
+                    continue;
+                }
+                actions.push(json!({
+                    "title": h.msg,
+                    "kind": "quickfix",
+                    "isPreferred": s.applicability == Applicability::MachineApplicable,
+                    "diagnostics": [to_lsp(d, &lines, uri)],
+                    "edit": { "changes": { uri: [{ "range": lines.range(&s.span), "newText": s.replacement }] } },
+                }));
+            }
+        }
+        Value::Array(actions)
+    }
+
+    fn hover(&self, params: &Value) -> Value {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+        let Some(doc) = self.docs.get(uri) else { return Value::Null };
+        let lines = Lines::new(&doc.text, self.enc);
+        let at = lines.offset(&params["position"]);
+        // the innermost diagnostic under the cursor
+        let hit = doc.diags.iter().filter_map(|d| d.primary_span().map(|s| (d, s))).filter(|(_, s)| s.start <= at && at <= s.end).min_by_key(|(_, s)| s.end - s.start);
+        if let Some((d, s)) = hit {
+            let code = d.code_str();
+            let long = crate::explain::explain(&code).map(str::to_string).or_else(|| crate::explain::explain_lint(&code));
+            let mut md = format!("**{code}**: {}", d.message);
+            if let Some(l) = long {
+                md.push_str(&format!("\n\n```text\n{l}\n```"));
+            }
+            return json!({ "contents": { "kind": "markdown", "value": md }, "range": lines.range(&s) });
+        }
+        // a lint name or error code written in the source, e.g. in `#allow(cross_join, "…")`
+        let bytes = doc.text.as_bytes();
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let (mut a, mut b) = (at, at);
+        while a > 0 && is_word(bytes[a - 1]) {
+            a -= 1;
+        }
+        while b < bytes.len() && is_word(bytes[b]) {
+            b += 1;
+        }
+        let word = &doc.text[a..b];
+        let text = crate::explain::explain_lint(word).or_else(|| crate::explain::explain(word).map(str::to_string));
+        match text {
+            Some(t) => json!({ "contents": { "kind": "markdown", "value": format!("**{word}**\n\n```text\n{t}\n```") }, "range": lines.range(&(a..b)) }),
+            None => Value::Null,
+        }
+    }
+}
+
+fn to_lsp(d: &Diagnostic, lines: &Lines, uri: &str) -> Value {
+    let span = d.primary_span().unwrap_or(0..0);
+    let mut message = d.message.clone();
+    if let Some(l) = d.labels.iter().find(|l| l.primary && !l.msg.is_empty()) {
+        message.push_str(&format!("\n{}", l.msg));
+    }
+    for n in &d.notes {
+        message.push_str(&format!("\nnote: {n}"));
+    }
+    for h in &d.helps {
+        message.push_str(&format!("\nhelp: {}", h.msg));
+    }
+    let related: Vec<Value> = d.labels.iter().filter(|l| !l.primary).map(|l| json!({ "location": { "uri": uri, "range": lines.range(&l.span) }, "message": l.msg })).collect();
+    let mut v = json!({
+        "range": lines.range(&span),
+        "severity": severity(d.severity),
+        "code": d.code_str(),
+        "source": "yqlc",
+        "message": message,
+    });
+    if !related.is_empty() {
+        v["relatedInformation"] = Value::Array(related);
+    }
+    if d.code_str().starts_with("unused_") {
+        v["tags"] = json!([1]);
+    }
+    v
+}
+
+/// Reads one `Content-Length` framed message. `None` at the end of input.
+fn read_message(r: &mut impl BufRead) -> Option<Result<Value, String>> {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("Content-Length:") {
+            len = v.trim().parse::<usize>().ok();
+        }
+    }
+    let Some(len) = len else { return Some(Err("a message without Content-Length".into())) };
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).ok()?;
+    Some(serde_json::from_slice(&body).map_err(|e| e.to_string()))
+}
+
+/// Runs the server on stdin/stdout until `exit` or the end of input.
+pub fn run() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = BufReader::new(std::io::stdin().lock());
+        while let Some(m) = read_message(&mut input) {
+            if tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+    let mut server = Server::new(Box::new(std::io::stdout()));
+    while let Ok(first) = rx.recv() {
+        // While typing, changes arrive faster than they compile: only the newest text of each
+        // document is checked. Other messages keep their order.
+        let mut batch = vec![first];
+        batch.extend(rx.try_iter());
+        let last_change: HashMap<String, usize> = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.as_ref().ok().filter(|m| m["method"] == "textDocument/didChange").map(|m| (m["params"]["textDocument"]["uri"].as_str().unwrap_or("").to_string(), i)))
+            .collect();
+        for (i, m) in batch.into_iter().enumerate() {
+            let m = match m {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("yqlc lsp: {e}");
+                    continue;
+                }
+            };
+            if m["method"] == "textDocument/didChange" && last_change.get(m["params"]["textDocument"]["uri"].as_str().unwrap_or("")) != Some(&i) {
+                continue;
+            }
+            if !server.handle(&m) {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_round_trip_in_both_encodings() {
+        let text = "ab\nçé𝄞x\n";
+        for enc in [Encoding::Utf16, Encoding::Utf8] {
+            let l = Lines::new(text, enc);
+            for off in [0, 1, 3, 5, 7, 11, 12, 13] {
+                assert_eq!(l.offset(&l.position(off)), off, "{enc:?} {off}");
+            }
+        }
+        let l = Lines::new(text, Encoding::Utf16);
+        assert_eq!(l.position(11), json!({ "line": 1, "character": 4 }));
+        assert_eq!(Lines::new(text, Encoding::Utf8).position(11), json!({ "line": 1, "character": 8 }));
+    }
+
+    #[test]
+    fn file_uris() {
+        assert_eq!(uri_to_path("file:///home/a%20b/x.yql"), Some(PathBuf::from("/home/a b/x.yql")));
+        assert_eq!(uri_to_path("file:///C:/x.yql"), Some(PathBuf::from("C:/x.yql")));
+        assert_eq!(uri_to_path("untitled:1"), None);
+    }
+
+    #[test]
+    fn framing() {
+        let mut r = std::io::Cursor::new(b"Content-Length: 2\r\n\r\n{}Content-Length: 4\r\n\r\nnull".to_vec());
+        assert_eq!(read_message(&mut r), Some(Ok(json!({}))));
+        assert_eq!(read_message(&mut r), Some(Ok(Value::Null)));
+        assert_eq!(read_message(&mut r), None);
+    }
+}

@@ -12,7 +12,7 @@ fn chinook() -> PathBuf {
 /// Compiles `body` against `db` and returns the SQL statements (one per fired statement).
 fn sql_for(db: &Path, body: &str, opt: u8) -> Vec<String> {
     let src = format!("#DB = sqlite(\"{}\");\n{body}\n", db.display());
-    let c = compile(&src, "test.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { pedantic: false, opt_level: opt });
+    let c = compile(&src, "test.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, ..Options::default() });
     let rendered = yqlc::render_human(&c, "test.yql", &src, false, false);
     assert!(c.diags.is_empty(), "unexpected diagnostics:\n{rendered}");
     let sql = &c.outputs[0].sql;

@@ -2,6 +2,10 @@
 //! Only provably equivalent rewrites are made; anything uncertain is left untouched.
 use crate::ast::{BinOp, UnOp};
 use crate::ir::*;
+use crate::diag::Span;
+
+/// The rewrites made, for `--explain-opt`: where, and what was done.
+pub type Log = Vec<(Span, String)>;
 
 /// Constant-folds integer arithmetic exactly as SQLite evaluates it. Returns None on overflow or
 /// division by zero (the checker reports those, so they never reach the optimizer).
@@ -24,41 +28,58 @@ pub fn fold_int(op: BinOp, a: i64, b: i64) -> Option<i64> {
     }
 }
 
-pub fn optimize(stmts: &mut [Stmt], level: u8) {
+pub fn optimize(stmts: &mut [Stmt], level: u8) -> Log {
+    let mut log = Log::new();
     if level == 0 {
-        return;
+        return log;
     }
     for s in stmts {
         for e in s.kind.exprs_mut() {
-            expr(e);
+            simplify(e, &mut log);
         }
         match &mut s.kind {
-            StmtKind::Select(sel) => select(sel),
-            StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => select(sel),
+            StmtKind::Select(sel) => select(sel, &mut log),
+            StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => select(sel, &mut log),
             // Filters of writes are only de-duplicated: a write never loses a filter.
-            StmtKind::Update(u) => dedupe(&mut u.wheres),
-            StmtKind::Delete(d) => dedupe(&mut d.wheres),
+            StmtKind::Update(u) => dedupe(&mut u.wheres, &mut log),
+            StmtKind::Delete(d) => dedupe(&mut d.wheres, &mut log),
             StmtKind::Insert(_) => {}
         }
     }
+    log.sort_by_key(|(s, _)| (s.start, s.end));
+    log
 }
 
 /// Identical predicates are only needed once.
-fn dedupe(preds: &mut Vec<TExpr>) {
+fn dedupe(preds: &mut Vec<TExpr>, log: &mut Log) {
     let mut unique: Vec<TExpr> = Vec::new();
     for w in preds.drain(..) {
-        if !unique.iter().any(|u| u.same(&w)) {
+        if unique.iter().any(|u| u.same(&w)) {
+            log.push((w.span.clone(), "removed a filter that repeats an earlier one".to_string()));
+        }
+        else {
             unique.push(w);
         }
     }
     *preds = unique;
 }
 
-fn select(sel: &mut Select) {
-    // `where(true)` filters nothing (the checker rejects it, but folding may produce it)
-    sel.wheres.retain(|w| !matches!(w.kind, TKind::Bool(true)));
-    dedupe(&mut sel.wheres);
-    sel.having.retain(|h| !matches!(h.kind, TKind::Bool(true)));
+/// Drops filters that folded to `true`; they filter nothing (the checker rejects a literal
+/// `where(true)`, but folding may produce one).
+fn drop_true(preds: &mut Vec<TExpr>, log: &mut Log) {
+    preds.retain(|w| {
+        let t = matches!(w.kind, TKind::Bool(true));
+        if t {
+            log.push((w.span.clone(), "removed a filter that is always true".to_string()));
+        }
+        !t
+    });
+}
+
+fn select(sel: &mut Select, log: &mut Log) {
+    drop_true(&mut sel.wheres, log);
+    dedupe(&mut sel.wheres, log);
+    drop_true(&mut sel.having, log);
 }
 
 fn as_bool(e: &TExpr) -> Option<bool> {
@@ -70,62 +91,88 @@ fn as_bool(e: &TExpr) -> Option<bool> {
 
 /// Bottom-up simplification of a single expression.
 pub fn expr(e: &mut TExpr) {
+    simplify(e, &mut Log::new());
+}
+
+fn simplify(e: &mut TExpr, log: &mut Log) {
+    let mut rec = |x: &mut TExpr| simplify(x, log);
     match &mut e.kind {
-        TKind::Unary { expr: inner, .. } => expr(inner),
+        TKind::Unary { expr: inner, .. } => rec(inner),
         TKind::Binary { lhs, rhs, .. } => {
-            expr(lhs);
-            expr(rhs);
+            rec(lhs);
+            rec(rhs);
         }
-        TKind::IsNull { expr: inner, .. } | TKind::Like { expr: inner, .. } | TKind::Cast { expr: inner, .. } | TKind::Truncate { expr: inner, .. } => expr(inner),
+        TKind::IsNull { expr: inner, .. } | TKind::Like { expr: inner, .. } | TKind::Cast { expr: inner, .. } | TKind::Truncate { expr: inner, .. } => rec(inner),
         TKind::StrMatch { expr: a, pat: b, .. } => {
-            expr(a);
-            expr(b);
+            rec(a);
+            rec(b);
         }
-        TKind::Func { args, .. } => args.iter_mut().for_each(expr),
+        TKind::Func { args, .. } => args.iter_mut().for_each(rec),
         TKind::InList { expr: a, items } => {
-            expr(a);
-            items.iter_mut().for_each(expr);
+            rec(a);
+            items.iter_mut().for_each(rec);
         }
         TKind::Between { expr: a, lo, hi } => {
-            expr(a);
-            expr(lo);
-            expr(hi);
+            rec(a);
+            rec(lo);
+            rec(hi);
         }
-        TKind::Agg { arg: Some(a), .. } => expr(a),
+        TKind::Agg { arg: Some(a), .. } => rec(a),
+        TKind::Case { scrutinee, whens, otherwise } => {
+            if let Some(x) = scrutinee {
+                rec(x);
+            }
+            for (w, t) in whens {
+                rec(w);
+                rec(t);
+            }
+            if let Some(o) = otherwise {
+                rec(o);
+            }
+        }
+        TKind::InSubquery { expr: x, .. } => rec(x),
         _ => {}
     }
-    let replacement: Option<TKind> = match &e.kind {
+    let replacement: Option<(TKind, &str)> = match &e.kind {
         TKind::Binary { op, lhs, rhs } => match (op, &lhs.kind, &rhs.kind) {
-            (_, TKind::Int(a), TKind::Int(b)) => fold_int(*op, *a, *b).map(TKind::Int),
-            (BinOp::Concat, TKind::Str(a), TKind::Str(b)) => Some(TKind::Str(format!("{a}{b}"))),
+            (_, TKind::Int(a), TKind::Int(b)) => fold_int(*op, *a, *b).map(|v| (TKind::Int(v), "folded the constant")),
+            (BinOp::Concat, TKind::Str(a), TKind::Str(b)) => Some((TKind::Str(format!("{a}{b}")), "folded the constant")),
             // x && true -> x, x && false -> false (operands are non-null bools, so this is exact)
             (BinOp::And, _, _) => match (as_bool(lhs), as_bool(rhs)) {
-                (Some(true), _) => Some(rhs.kind.clone()),
-                (_, Some(true)) => Some(lhs.kind.clone()),
-                (Some(false), _) | (_, Some(false)) => Some(TKind::Bool(false)),
+                (Some(true), _) => Some((rhs.kind.clone(), "removed `true &&`")),
+                (_, Some(true)) => Some((lhs.kind.clone(), "removed `&& true`")),
+                (Some(false), _) | (_, Some(false)) => Some((TKind::Bool(false), "`&& false` is always false")),
                 _ => None,
             },
             (BinOp::Or, _, _) => match (as_bool(lhs), as_bool(rhs)) {
-                (Some(false), _) => Some(rhs.kind.clone()),
-                (_, Some(false)) => Some(lhs.kind.clone()),
-                (Some(true), _) | (_, Some(true)) => Some(TKind::Bool(true)),
+                (Some(false), _) => Some((rhs.kind.clone(), "removed `false ||`")),
+                (_, Some(false)) => Some((lhs.kind.clone(), "removed `|| false`")),
+                (Some(true), _) | (_, Some(true)) => Some((TKind::Bool(true), "`|| true` is always true")),
                 _ => None,
             },
             _ => None,
         },
         TKind::Unary { op: UnOp::Not, expr: inner } => match &inner.kind {
-            TKind::Bool(b) => Some(TKind::Bool(!b)),
-            TKind::Unary { op: UnOp::Not, expr: x } => Some(x.kind.clone()),
+            TKind::Bool(b) => Some((TKind::Bool(!b), "folded the constant")),
+            TKind::Unary { op: UnOp::Not, expr: x } => Some((x.kind.clone(), "removed a double negation")),
             _ => None,
         },
         TKind::Unary { op: UnOp::Neg, expr: inner } => match &inner.kind {
-            TKind::Int(v) => v.checked_neg().map(TKind::Int),
-            TKind::Unary { op: UnOp::Neg, expr: x } if x.ty.base.is_integer() || x.ty.base == crate::types::Base::F64 => Some(x.kind.clone()),
+            TKind::Int(v) => v.checked_neg().map(|v| (TKind::Int(v), "folded the constant")),
+            TKind::Unary { op: UnOp::Neg, expr: x } if x.ty.base.is_integer() || x.ty.base == crate::types::Base::F64 => Some((x.kind.clone(), "removed a double negation")),
             _ => None,
         },
         _ => None,
     };
-    if let Some(k) = replacement {
+    if let Some((k, what)) = replacement {
+        let shown = match &k {
+            TKind::Int(v) => format!(" to `{v}`"),
+            TKind::Bool(b) => format!(" to `{b}`"),
+            TKind::Str(s) if s.chars().count() <= 40 => format!(" to `{s:?}`"),
+            _ => String::new(),
+        };
+        let shown = if what == "folded the constant" { shown } else { String::new() };
+        log.push((e.span.clone(), format!("{what}{shown}")));
         e.kind = k;
     }
 }

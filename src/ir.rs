@@ -80,6 +80,14 @@ pub enum TKind {
     Agg { func: AggFunc, arg: Option<Box<TExpr>> },
     /// The `null` literal, where a nullable value is expected (e.g. a `T?` fn argument).
     Null,
+    /// `if` (no scrutinee: searched CASE) or `match` (simple CASE). `otherwise` is None only for an
+    /// exhaustive `match` on `bool`.
+    Case { scrutinee: Option<Box<TExpr>>, whens: Vec<(TExpr, TExpr)>, otherwise: Option<Box<TExpr>> },
+    /// `q.exists()`. `correlated`: the subquery refers to an enclosing row.
+    Exists { select: Box<Select>, correlated: bool },
+    /// `x.in(q)`. `skip_nulls`: the subquery's column is nullable, so NULLs are filtered out and
+    /// membership is a plain true/false.
+    InSubquery { expr: Box<TExpr>, select: Box<Select>, skip_nulls: bool, correlated: bool },
     /// A parameter of an exported fn, bound at run time. `index` is 0-based.
     Param { index: usize, name: String },
 }
@@ -120,8 +128,38 @@ pub struct Join {
     pub on: Option<TExpr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+}
+
+impl SetOp {
+    pub fn sql(self) -> &'static str {
+        match self {
+            SetOp::Union => "UNION",
+            SetOp::UnionAll => "UNION ALL",
+            SetOp::Intersect => "INTERSECT",
+            SetOp::Except => "EXCEPT",
+        }
+    }
+}
+
+/// `let name = query;`: a common table expression, emitted in `WITH` before statements using it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    pub select: Select,
+    pub recursive: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
+    /// Further parts combined with this one by UNION / INTERSECT / EXCEPT. `order`, `limit` and
+    /// `offset` then apply to the whole combination.
+    pub compound: Vec<(SetOp, Select)>,
     pub from: From,
     pub joins: Vec<Join>,
     pub distinct: bool,
@@ -203,6 +241,58 @@ pub enum StmtKind {
     Delete(Delete),
 }
 
+impl Select {
+    /// Mutable access to every expression of this select and its compound parts.
+    pub fn exprs_mut(&mut self) -> Vec<&mut TExpr> {
+        let mut v: Vec<&mut TExpr> = Vec::new();
+        v.extend(self.cols.iter_mut().map(|c| &mut c.expr));
+        v.extend(self.joins.iter_mut().filter_map(|j| j.on.as_mut()));
+        v.extend(self.wheres.iter_mut());
+        v.extend(self.group_by.iter_mut());
+        v.extend(self.having.iter_mut());
+        v.extend(self.order.iter_mut().map(|k| &mut k.expr));
+        v.extend(self.limit.iter_mut());
+        v.extend(self.offset.iter_mut());
+        for (_, part) in &mut self.compound {
+            v.extend(part.exprs_mut());
+        }
+        v
+    }
+
+    /// Renames the SQL alias `from` to `to` in this select (sources and column references,
+    /// including inside nested subqueries).
+    pub fn rename_alias(&mut self, from: &str, to: &str) {
+        if self.from.alias == from {
+            self.from.alias = to.to_string();
+        }
+        for j in &mut self.joins {
+            if j.source.alias == from {
+                j.source.alias = to.to_string();
+            }
+        }
+        for e in self.exprs_mut() {
+            e.rename_alias(from, to);
+        }
+    }
+
+    /// Every expression of this select and its compound parts (not of nested subqueries).
+    pub fn exprs(&self) -> Vec<&TExpr> {
+        let mut v: Vec<&TExpr> = Vec::new();
+        v.extend(self.cols.iter().map(|c| &c.expr));
+        v.extend(self.joins.iter().filter_map(|j| j.on.as_ref()));
+        v.extend(self.wheres.iter());
+        v.extend(self.group_by.iter());
+        v.extend(self.having.iter());
+        v.extend(self.order.iter().map(|k| &k.expr));
+        v.extend(self.limit.iter());
+        v.extend(self.offset.iter());
+        for (_, part) in &self.compound {
+            v.extend(part.exprs());
+        }
+        v
+    }
+}
+
 impl StmtKind {
     /// The rows a statement returns: the projection, or the `.returning(...)` columns.
     pub fn result_cols(&self) -> &[OutCol] {
@@ -217,16 +307,7 @@ impl StmtKind {
     /// Every expression in the statement, for passes that rewrite them.
     pub fn exprs_mut(&mut self) -> Vec<&mut TExpr> {
         fn select(s: &mut Select) -> Vec<&mut TExpr> {
-            let mut v: Vec<&mut TExpr> = Vec::new();
-            v.extend(s.cols.iter_mut().map(|c| &mut c.expr));
-            v.extend(s.joins.iter_mut().filter_map(|j| j.on.as_mut()));
-            v.extend(s.wheres.iter_mut());
-            v.extend(s.group_by.iter_mut());
-            v.extend(s.having.iter_mut());
-            v.extend(s.order.iter_mut().map(|k| &mut k.expr));
-            v.extend(s.limit.iter_mut());
-            v.extend(s.offset.iter_mut());
-            v
+            s.exprs_mut()
         }
         match self {
             StmtKind::Select(s) => select(s),
@@ -269,6 +350,8 @@ pub struct Stmt {
     pub tx: Option<usize>,
     /// At most one result row (`.first()`, or an insert of one row with `.returning`).
     pub one: bool,
+    /// The `let` CTEs this statement uses, in definition order.
+    pub ctes: Vec<Cte>,
 }
 
 impl TExpr {
@@ -281,12 +364,71 @@ impl TExpr {
             TKind::InList { expr, items } => std::iter::once(&**expr).chain(items.iter()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
+            TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter().map(|b| &**b).chain(whens.iter().flat_map(|(w, t)| [w, t])).chain(otherwise.iter().map(|b| &**b)).collect(),
+            TKind::InSubquery { expr, .. } => vec![expr],
             _ => Vec::new(),
         }
     }
 
+    /// Every expression inside the subqueries of this tree (for checks such as "uses parameters").
+    pub fn subquery_exprs(&self) -> Vec<&TExpr> {
+        let mut out = Vec::new();
+        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &self.kind {
+            out.extend(select.exprs());
+        }
+        for c in self.children() {
+            out.extend(c.subquery_exprs());
+        }
+        out
+    }
+
+    /// Renames column references to the SQL alias `from` (also inside subqueries).
+    pub fn rename_alias(&mut self, from: &str, to: &str) {
+        match &mut self.kind {
+            TKind::Column { table, .. } if table == from => *table = to.to_string(),
+            TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => expr.rename_alias(from, to),
+            TKind::Binary { lhs, rhs, .. } => {
+                lhs.rename_alias(from, to);
+                rhs.rename_alias(from, to);
+            }
+            TKind::StrMatch { expr, pat, .. } => {
+                expr.rename_alias(from, to);
+                pat.rename_alias(from, to);
+            }
+            TKind::Func { args, .. } => args.iter_mut().for_each(|a| a.rename_alias(from, to)),
+            TKind::InList { expr, items } => {
+                expr.rename_alias(from, to);
+                items.iter_mut().for_each(|a| a.rename_alias(from, to));
+            }
+            TKind::Between { expr, lo, hi } => {
+                expr.rename_alias(from, to);
+                lo.rename_alias(from, to);
+                hi.rename_alias(from, to);
+            }
+            TKind::Agg { arg: Some(a), .. } => a.rename_alias(from, to),
+            TKind::Case { scrutinee, whens, otherwise } => {
+                if let Some(x) = scrutinee {
+                    x.rename_alias(from, to);
+                }
+                for (w, t) in whens {
+                    w.rename_alias(from, to);
+                    t.rename_alias(from, to);
+                }
+                if let Some(o) = otherwise {
+                    o.rename_alias(from, to);
+                }
+            }
+            TKind::Exists { select, .. } => select.rename_alias(from, to),
+            TKind::InSubquery { expr, select, .. } => {
+                expr.rename_alias(from, to);
+                select.rename_alias(from, to);
+            }
+            _ => {}
+        }
+    }
+
     pub fn has_param(&self) -> bool {
-        matches!(self.kind, TKind::Param { .. }) || self.children().iter().any(|c| c.has_param())
+        matches!(self.kind, TKind::Param { .. }) || self.children().iter().any(|c| c.has_param()) || self.subquery_exprs().iter().any(|c| c.has_param())
     }
 
     pub fn has_agg(&self) -> bool {
@@ -295,7 +437,8 @@ impl TExpr {
 
     /// Whether the value depends on the current row.
     pub fn has_column(&self) -> bool {
-        matches!(self.kind, TKind::Column { .. }) || self.children().iter().any(|c| c.has_column())
+        matches!(self.kind, TKind::Column { .. } | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. })
+            || self.children().iter().any(|c| c.has_column())
     }
 
     /// Structural equality, ignoring source spans.
@@ -315,6 +458,11 @@ impl TExpr {
             (TKind::InList { items: a, .. }, TKind::InList { items: b, .. }) => a.len() == b.len(),
             (TKind::Between { .. }, TKind::Between { .. }) => true,
             (TKind::Agg { func: a, arg: x }, TKind::Agg { func: b, arg: y }) => a == b && x.is_some() == y.is_some(),
+            (TKind::Case { scrutinee: a, whens: x, otherwise: o }, TKind::Case { scrutinee: b, whens: y, otherwise: p }) => {
+                a.is_some() == b.is_some() && x.len() == y.len() && o.is_some() == p.is_some()
+            }
+            // subqueries are never treated as equal (conservative for grouping, de-duplication, tautologies)
+            (TKind::Exists { .. } | TKind::InSubquery { .. }, _) => false,
             (a, b) if self.children().is_empty() && other.children().is_empty() => a == b,
             _ => false,
         };

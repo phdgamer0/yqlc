@@ -1,0 +1,25 @@
+-- 16: Templates: functions without `!`.
+-- An unfired fn is inlined at every call, like an alias with parameters. A `Query<T>` parameter
+-- takes a query over table T, so templates compose like ordinary functions.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+fn longer_than(ms: i64) -> bool = .Milliseconds > ms;
+fn or_zero(x: i64?) -> i64 = x ?? 0;
+fn on_album(q: Query<Track>, album: i64) -> Query<Track> = q.where(or_zero(.AlbumId) == album);
+fn longest_first(q: Query<Track>) = q.order_by(.Milliseconds.desc());
+fn albums_of(artist: i64) -> Query<Album> = Music.Album.where(.ArtistId == artist);
+fn gmail(q: Query<Customer>) = q.where(.Email.ends_with("@gmail.com"));
+
+Music.Track.where(longer_than(600000)).select(.Name)!;
+
+-- composition: filter, then order, then limit
+longest_first(on_album(Music.Track, 1)).limit(3).select(.Name, .Milliseconds)!;
+
+-- a template over a full table still needs the caller's marker
+longest_first(Music.Track.all_rows()).limit(5).select(.Name)!;
+
+albums_of(22).order_by(.Title).select(.Title)!;
+gmail(Music.Customer).select(.FirstName, .Email)!;
+
+-- a template parameter typed `i64?` handles NULL for every caller
+Music.Track.where(.Milliseconds > or_zero(.Bytes) / 1000 && .TrackId < 5).select(.Name)!;
