@@ -5,6 +5,8 @@ pub type Span = Range<usize>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
+    /// Information that never fails the build (e.g. row-impact counts).
+    Info,
     Warning,
     Error,
 }
@@ -72,6 +74,7 @@ pub enum Lint {
     UnusedDb,
     UnusedFn,
     UnguardedLength,
+    Impact,
     ShadowedBinding,
     MagicNumber,
     MissingDoc,
@@ -122,6 +125,7 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::UnusedDb,
     Lint::UnusedFn,
     Lint::UnguardedLength,
+    Lint::Impact,
     Lint::ShadowedBinding,
     Lint::MagicNumber,
     Lint::MissingDoc,
@@ -165,6 +169,7 @@ impl Lint {
             Lint::UnusedDb => "unused_db",
             Lint::UnusedFn => "unused_fn",
             Lint::UnguardedLength => "unguarded_length",
+            Lint::Impact => "impact",
             Lint::ShadowedBinding => "shadowed_binding",
             Lint::MagicNumber => "magic_number",
             Lint::MissingDoc => "missing_doc",
@@ -191,6 +196,8 @@ impl Lint {
 pub enum Code {
     Error(&'static str),
     Lint(Lint),
+    /// A named check that is not a lint, e.g. `impact`.
+    Named(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +215,11 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn error(code: &'static str, message: impl Into<String>) -> Self {
         Self { severity: Severity::Error, code: Code::Error(code), message: message.into(), labels: Vec::new(), notes: Vec::new(), helps: Vec::new(), item: None }
+    }
+
+    /// A diagnostic for a named check that is not a lint (e.g. `impact`), at a given severity.
+    pub fn named(severity: Severity, name: &'static str, message: impl Into<String>) -> Self {
+        Self { severity, code: Code::Named(name), message: message.into(), labels: Vec::new(), notes: Vec::new(), helps: Vec::new(), item: None }
     }
 
     pub fn lint(lint: Lint, message: impl Into<String>) -> Self {
@@ -247,6 +259,7 @@ impl Diagnostic {
         match self.code {
             Code::Error(c) => c.to_string(),
             Code::Lint(l) => l.name().to_string(),
+            Code::Named(n) => n.to_string(),
         }
     }
 }
@@ -349,6 +362,7 @@ pub fn render(d: &Diagnostic, sm: &SourceMap, color: bool) -> String {
     let (word, wcolor) = match d.severity {
         Severity::Error => ("error", "1;31"),
         Severity::Warning => ("warning", "1;33"),
+        Severity::Info => ("info", "1;36"),
     };
     let head = format!("{word}[{}]", d.code_str());
     let _ = writeln!(out, "{}{}", st.paint(wcolor, &head), st.paint("1", &format!(": {}", printable(&d.message))));

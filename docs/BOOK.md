@@ -19,9 +19,10 @@
 - [10. Grouping and Aggregates](#10-grouping-and-aggregates)
 - [11. Naming Things: Aliases](#11-naming-things-aliases)
 - [12. Functions](#12-functions)
-- [13. Diagnostics and Lints](#13-diagnostics-and-lints)
-- [14. The Compiler](#14-the-compiler)
-- [15. Notes on SQLite](#15-notes-on-sqlite)
+- [13. Changing Data](#13-changing-data)
+- [14. Diagnostics and Lints](#14-diagnostics-and-lints)
+- [15. The Compiler](#15-the-compiler)
+- [16. Notes on SQLite](#16-notes-on-sqlite)
 - [Appendix A. Grammar](#appendix-a-grammar)
 - [Appendix B. Operator Precedence](#appendix-b-operator-precedence)
 - [Appendix C. Error Codes](#appendix-c-error-codes)
@@ -211,7 +212,7 @@ A YQL program is a UTF-8 text file, usually with the extension `.yql`. A file is
 | Item | Example | Purpose |
 |---|---|---|
 | database directive | `#Music = sqlite("chinook.sqlite");` | declares a database |
-| lint attribute | `#deny(float_equality);` | changes how strict a lint is (§13.3) |
+| lint attribute | `#deny(float_equality);` | changes how strict a lint is (§14.3) |
 | alias | `alias long = .Milliseconds > 300000;` | names an expression (chapter 11) |
 | function | `fn f(x: i64) = …;` | a reusable or exported query (chapter 12) |
 | fired statement | `Music.Genre.all_rows().all_cols()!;` | produces one SQL statement |
@@ -485,7 +486,7 @@ Music.Track.where(.TrackId == 1).select(.Name ++ "!" as loud)!;
 | Method | Result | Notes |
 |---|---|---|
 | `.len()` | `i64` | number of characters |
-| `.lower()`, `.upper()` | same type | see §15 for SQLite |
+| `.lower()`, `.upper()` | same type | see §16 for SQLite |
 | `.trim()` | same type | strips spaces, tabs and line breaks |
 | `.contains(s)` | `bool` | `s` is plain text, never a pattern |
 | `.starts_with(s)`, `.ends_with(s)` | `bool` | the same |
@@ -624,7 +625,7 @@ A lambda body may be a tuple `(a, b as x)` in `.select`, `.order_by` and `.group
 | `.left_join(T)` | every row on the left | the columns of `T` |
 | `.right_join(T)` | every row of `T` | the columns already in the query |
 | `.full_join(T)` | every row on both sides | everything |
-| `.cross_join(T)` | every combination | nothing (denied by a lint, §13) |
+| `.cross_join(T)` | every combination | nothing (denied by a lint, §14) |
 
 Nullability follows the data: after a `left_join`, a track may have no genre, so `Genre.Name` is
 a `String<120>?` and must be handled:
@@ -848,9 +849,190 @@ every lint that was silenced.
 
 ---
 
-## 13. Diagnostics and Lints
+## 13. Changing Data
 
-### 13.1 Reading an error
+Reading data is half the story. This chapter covers the statements that change it, and the
+checks that make sure a write does exactly what it says.
+
+### 13.1 Inserting rows
+
+`.insert(...)` is called directly on a table. It takes a **record**, `{ Column: value, … }`:
+
+```yql
+Music.Genre.insert({ GenreId: 30, Name: "Synthwave" })!;
+```
+
+```sql
+INSERT INTO "Genre" ("GenreId", "Name") VALUES (30, 'Synthwave');
+```
+
+Every field is checked against the table. The column must exist, the value must have the
+column's exact type, NULL is only allowed where the column is nullable, and a string must fit
+the column's length. A column that is NOT NULL and has no default must be given a value:
+
+```yql error=E0333
+Music.Album.insert({ AlbumId: 9999 })!;
+```
+
+```text
+error[E0333]: missing values for `Title`, `ArtistId`
+  = note: these columns are NOT NULL and have no default
+```
+
+An `INTEGER PRIMARY KEY` is filled in automatically, so it may be left out. A list of
+records inserts several rows. Every record must set the same columns:
+
+```yql
+Music.Genre.insert([{ GenreId: 31, Name: "Lo-fi" }, { GenreId: 32, Name: "Chiptune" }])!;
+```
+
+To copy rows, pass a query. Its output columns are matched to the table's columns **by
+name**, so rename with `as` where needed:
+
+```yql
+Music.Genre.insert(Music.MediaType.where(.MediaTypeId < 3).select(.MediaTypeId + 100 as GenreId, .Name))!;
+```
+
+### 13.2 Updating rows
+
+`.update(...)` takes a record of new values. Values may use the current row:
+
+```yql
+Music.Track.where(.TrackId == 5).update({ Name: "Remastered", Milliseconds: .Milliseconds + 1000 })!;
+```
+
+Like every statement that touches rows, an update without `.where(...)` must say `.all_rows()`
+(chapter 4). An update works on the rows of **one** table, chosen by `.where(...)` or
+`.all_rows()`. It cannot be combined with joins, grouping, projection, ordering or limits (E0332).
+
+Strings must still fit their column. Making a name longer needs an explicit cut:
+
+```yql error=E0303
+Music.Track.where(.TrackId == 5).update({ Name: .Name ++ " (live)" })!;
+```
+
+```yql
+Music.Track.where(.TrackId == 5).update({ Name: (.Name ++ " (live)").truncate(200) })!;
+```
+
+Changing a primary key raises `update_pk`, because other rows may refer to it.
+
+### 13.3 Deleting rows
+
+```yql
+Music.InvoiceLine.where(.InvoiceLineId == 1).delete()!;
+```
+
+```yql error=E0304
+Music.InvoiceLine.delete()!;
+```
+
+The database still enforces its own rules. Deleting a track that invoices refer to fails when
+foreign keys are enforced, just as it would without YQL.
+
+### 13.4 Getting rows back
+
+`.returning(...)` lists the columns to return from the rows that were written, just like
+`.select(...)`:
+
+```yql
+Music.Genre.insert({ Name: "Ambient" }).returning(.GenreId)!;
+```
+
+### 13.5 Upserts
+
+When an insert collides with an existing row on a primary key or unique constraint,
+`.on_conflict(...)` decides what happens. `.update(...)` changes the existing row (`.Col`
+refers to its current values), and `.ignore()` keeps it unchanged:
+
+```yql
+Music.Genre.insert({ GenreId: 1, Name: "Rock" }).on_conflict(.GenreId).update({ Name: "Rock" })!;
+Music.Genre.insert({ GenreId: 2, Name: "Jazz" }).on_conflict(.GenreId).ignore()!;
+```
+
+The conflict target must be exactly a unique key of the table (E0335). Only those columns can
+conflict.
+
+### 13.6 Transactions
+
+A transaction runs several statements as one unit: either all of them take effect or none do.
+
+```yql
+Music.tx {
+  Music.Genre.insert({ GenreId: 40, Name: "New" })!;
+  Music.Track.where(.TrackId == 1).update({ GenreId: 40 })!;
+}
+```
+
+```sql
+BEGIN;
+INSERT INTO "Genre" ("GenreId", "Name") VALUES (40, 'New');
+UPDATE "Track" SET "GenreId" = 40 WHERE "Track"."TrackId" = 1;
+COMMIT;
+```
+
+Every statement inside must be fired and must run on the transaction's database. A delete
+inside a transaction raises `delete_without_returning_in_tx` unless it has `.returning(...)`, so
+the caller can see what was removed.
+
+### 13.7 Knowing the impact before you run
+
+For every update, delete and `insert(query)`, yqlc counts at compile time how many rows the
+statement would touch. It uses read-only `COUNT(*)` queries, so it never changes anything:
+
+```text
+info[impact]: this delete affects 3 rows of `Track`
+ --> app.yql:4:1
+  |
+4 | Music.Track.where((.AlbumId ?? 0) == 3).delete()!;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 3 of 3503 rows (0.1%)
+```
+
+`info` never fails the build. To set limits, use **thresholds**: `rows` is an absolute
+number, and `ratio` a share of the table:
+
+```text
+#warn rows > 100;       -- more than 100 rows: a warning (which fails the build by default)
+#deny ratio > 0.5;      -- more than half the table: an error
+```
+
+Statements that depend on parameters can't be counted at compile time, and a count that takes
+longer than five seconds is stopped. Counting is on by default for SQLite files. `#impact off;`
+turns it off, and for server databases it will be opt-in. A statement that intentionally touches
+many rows can be exempted from the thresholds, with a reason like every `#allow`:
+
+```text
+#allow(impact, "yearly archive job")
+Music.Track.where(.Milliseconds > 300000).update({ Composer: null })!;
+```
+
+### 13.8 Secrets
+
+Writing a literal or parameter into a column named like `password`, `secret`, `token` or
+`api_key` is an error by default (`plaintext_secret`): credentials should be hashed before they
+reach the database. If the value already is a hash, say so:
+
+```text
+#allow(plaintext_secret, "the application stores an Argon2 hash")
+fn set_password(id: i64, hash: String) = DB.Users.where(.id == id).update({ password_hash: hash })!;
+```
+
+### 13.9 Exported writes
+
+Writes can be exported like queries (§12.2). Their kind in the output and manifest is `:exec`
+for inserts, `:execrows` for updates and deletes (the host usually wants the number of affected
+rows), and `:one` / `:many` when they have `.returning(...)`:
+
+```yql
+--- Renames a genre.
+fn rename_genre(id: i64, name: String) = Music.Genre.where(.GenreId == id).update({ Name: name.truncate(120) })!;
+```
+
+---
+
+## 14. Diagnostics and Lints
+
+### 14.1 Reading an error
 
 Every diagnostic follows the same layout:
 
@@ -872,7 +1054,7 @@ error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison   �
 **all** errors in one run, and leaves out follow-on errors caused by an earlier one.
 `yqlc explain E0302` prints a longer explanation with examples. Appendix C lists every code.
 
-### 13.2 Lints
+### 14.2 Lints
 
 Errors are rules of the language. **Lints** are warnings about code that is legal but
 suspicious, such as `count(x)` on a nullable column (which skips NULLs) or `==` on floating
@@ -885,7 +1067,7 @@ point. Each lint has a name and a level:
 Warnings fail the build unless you pass `--allow-warnings`. Pedantic lints, such as `missing_doc` on
 exported functions, are off unless you pass `--pedantic`. Appendix D lists every lint.
 
-### 13.3 Changing a lint's level
+### 14.3 Changing a lint's level
 
 Lint attributes work like Rust's. With a `;` an attribute applies to the whole file. Without
 one, it applies to the next item:
@@ -905,9 +1087,9 @@ written.
 
 ---
 
-## 14. The Compiler
+## 15. The Compiler
 
-### 14.1 Command line
+### 15.1 Command line
 
 ```text
 yqlc -c FILE [-o PATH] [-O0|-O1|-O2] [--allow-warnings] [--pedantic] [--format human|json]
@@ -927,14 +1109,14 @@ Exit codes: `0` success, `1` the program has errors (or warnings), `2` a usage o
 problem. No output file is written unless compilation succeeds. yqlc also refuses to
 overwrite the input file or a database it read.
 
-### 14.2 The optimizer
+### 15.2 The optimizer
 
 The optimizer only makes rewrites that **cannot change the result**: folding constants
 (`1000 * 60` → `60000`), simplifying booleans (`x && true` → `x`), and removing duplicate
 filters. Every diagnostic is produced before it runs, so optimization can never hide a problem.
 All levels produce the same results, and the test suite checks that on real data.
 
-### 14.3 What the output looks like
+### 15.3 What the output looks like
 
 Generated SQL is meant to be correct before it is pretty. Every column is qualified with its
 table, every identifier and string is quoted, operations are parenthesized whenever SQLite's
@@ -943,7 +1125,7 @@ once instead.
 
 ---
 
-## 15. Notes on SQLite
+## 16. Notes on SQLite
 
 SQLite is a small, dynamically typed database, and YQL works around several of its quirks.
 
@@ -967,9 +1149,12 @@ optional.
 
 ```text
 program     = { item } ;
-item        = directive | alias | function | statement ;
+item        = directive | alias | function | statement | transaction ;
+transaction = IDENT ".tx" "{" { expr "!" ";" } "}" ;
 directive   = "#" IDENT "=" IDENT "(" STRING ")" ";"
-            | "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" [ ";" ] ;
+            | "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" [ ";" ]
+            | "#" ( "warn" | "deny" ) ( "rows" | "ratio" ) ">" NUMBER ";"
+            | "#impact" ( "on" | "off" ) ";" ;
 alias       = "alias" IDENT "=" expr ";" ;
 function    = "fn" IDENT "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] body ;
 param       = IDENT ":" type ;
@@ -983,7 +1168,8 @@ statement   = expr [ "!" ] ";" ;
 expr        = unary { binop unary } ;              (* see Appendix B *)
 unary       = { "-" | "!" | "not" } postfix ;
 postfix     = primary { "." NAME [ args ] } ;
-primary     = literal | "." NAME | IDENT [ args ] | "(" expr ")" | "[" [ expr { "," expr } ] "]" | lambda ;
+primary     = literal | "." NAME | IDENT [ args ] | "(" expr ")" | "[" [ expr { "," expr } ] "]" | lambda | record ;
+record      = "{" [ NAME ":" expr { "," NAME ":" expr } [ "," ] ] "}" ;
 args        = "(" [ arg { "," arg } [ "," ] ] ")" ;
 arg         = expr [ "as" NAME ] ;
 lambda      = ( IDENT | "(" [ IDENT { "," IDENT } ] ")" ) "=>" ( expr | "(" arg { "," arg } ")" ) ;
@@ -1027,6 +1213,7 @@ Run `yqlc explain CODE` for a full explanation with examples.
 | E02xx | names: unknown tables, columns, names and types, use before definition, duplicates, cross-database queries |
 | E03xx | types and rules: mismatches, nullability, safety markers, clause order, grouping, aggregates, functions |
 | E05xx | databases: schema cannot be read, unmappable column types, join inference |
+| `impact` | row counts of writes: `info`, or a warning/error past a `#warn` / `#deny` threshold |
 | E07xx | lint attributes: missing reasons, unknown lints, dangling attributes |
 | E0999 | internal compiler error: a statement produced no SQL and no error. Please report it |
 
@@ -1044,6 +1231,9 @@ Run `yqlc explain CODE` for a full explanation with examples.
 | `inexact_decimal` | warn | Decimal arithmetic on columns on SQLite |
 | `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite |
 | `unguarded_length` | warn | `String<N>` parameters of exported fns on SQLite |
+| `update_pk` | warn | an update that changes a primary key |
+| `delete_without_returning_in_tx` | warn | a delete inside `tx { }` without `.returning(...)` |
+| `plaintext_secret` | **deny** | a literal or parameter written to a column named like a password or token |
 | `unused_alias`, `unused_fn`, `unused_param`, `unused_db` | warn | definitions that are never used |
 | `shadowed_binding` | warn | a parameter or lambda parameter that hides a top-level name |
 | `cross_join` | **deny** | any `.cross_join` |
@@ -1062,6 +1252,6 @@ are designed but not built. Using them gives error **E0110** rather than a confu
 - `type` declarations for named record types, and `use` for modules;
 - `if` / `match` expressions, subqueries, `.exists()`, set operations, window functions, `raw<T>`;
 - date/time functions and intervals, `round`, `ceil`, `floor`;
-- `insert`, `update`, `delete`, upserts, `returning`, `create table` and other DDL, `tx { }`;
+- `create table` and other DDL;
 - the `postgres`, `mysql` and `tsql` dialects;
 - `yqlc fix`.

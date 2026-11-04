@@ -49,7 +49,18 @@ impl<'p> Checker<'p, '_> {
                 );
                 None
             }
-            _ => match self.expr(e, row) {
+            ExprKind::Record(_) => {
+                self.emit(
+                    Diagnostic::error("E0312", "a record `{ … }` can only be passed to `.insert(...)` or `.update(...)`")
+                        .primary(sp, "not allowed here")
+                        .help("e.g. `DB.Genre.insert({ GenreId: 30, Name: \"x\" })`"),
+                );
+                None
+            }
+            // Names, members, method calls, fn calls and parentheses are resolved by `expr`, which
+            // sends everything else back here. The list is explicit so that a new kind of
+            // expression can never bounce between the two forever.
+            ExprKind::Name(_) | ExprKind::Member { .. } | ExprKind::Method { .. } | ExprKind::Call { .. } | ExprKind::Paren(_) | ExprKind::Error => match self.expr(e, row) {
                 Val::Scalar(t) => Some(t),
                 Val::Error => None,
                 Val::Query(_) | Val::Table { .. } => {
@@ -867,8 +878,12 @@ impl<'p> Checker<'p, '_> {
                     return None;
                 }
                 let n = self.count_lit(&args[0].expr, row)?;
-                let len = n as u64;
-                Some(texpr(TKind::Truncate { expr: Box::new(t), len }, Ty::new(Base::Str(Some(len))), sp))
+                // at most n characters, and never longer than it already was
+                let len = match t.ty.base {
+                    Base::Str(Some(m)) => m.min(n as u64),
+                    _ => n as u64,
+                };
+                Some(texpr(TKind::Truncate { expr: Box::new(t), len: n as u64 }, Ty::new(Base::Str(Some(len))), sp))
             }
             "in" => {
                 if !self.arg_count(name, args, 1, &call) || !self.not_null(&t, "with `.in()`") {

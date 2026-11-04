@@ -75,6 +75,7 @@ pub fn expr(e: &TExpr) -> String {
         }
         TKind::Bool(b) => if *b { "1" } else { "0" }.to_string(),
         TKind::Null => "NULL".to_string(),
+        TKind::Column { table, name } if table.is_empty() => quote_ident(name),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
         TKind::Unary { op: UnOp::Neg, expr: x } => format!("-({})", expr(x)),
         TKind::Unary { op: UnOp::Not, expr: x } => format!("NOT {}", operand(x)),
@@ -215,19 +216,141 @@ fn count(e: &TExpr) -> String {
 }
 
 pub fn select(s: &Select) -> String {
-    let mut out = String::from("SELECT ");
-    if s.distinct {
-        out.push_str("DISTINCT ");
-    }
-    let cols: Vec<String> = s
-        .cols
-        .iter()
+    let mut out = select_body(s, false);
+    out.push(';');
+    out
+}
+
+fn columns(cols: &[OutCol]) -> String {
+    cols.iter()
         .map(|c| match &c.expr.kind {
             TKind::Column { name, .. } if *name == c.name => expr(&c.expr),
             _ => format!("{} AS {}", expr(&c.expr), quote_ident(&c.name)),
         })
-        .collect();
-    out.push_str(&cols.join(", "));
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Column references without the table name: RETURNING may only name the modified table's
+/// columns, unqualified.
+fn unqualified(e: &TExpr) -> TExpr {
+    let mut e = e.clone();
+    fn strip(e: &mut TExpr) {
+        if let TKind::Column { table, .. } = &mut e.kind {
+            table.clear();
+        }
+        match &mut e.kind {
+            TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => strip(expr),
+            TKind::Binary { lhs, rhs, .. } => {
+                strip(lhs);
+                strip(rhs);
+            }
+            TKind::StrMatch { expr, pat, .. } => {
+                strip(expr);
+                strip(pat);
+            }
+            TKind::Func { args, .. } => args.iter_mut().for_each(strip),
+            TKind::InList { expr, items } => {
+                strip(expr);
+                items.iter_mut().for_each(strip);
+            }
+            TKind::Between { expr, lo, hi } => {
+                strip(expr);
+                strip(lo);
+                strip(hi);
+            }
+            TKind::Agg { arg: Some(a), .. } => strip(a),
+            _ => {}
+        }
+    }
+    strip(&mut e);
+    e
+}
+
+fn returning(out: &mut String, cols: &[OutCol]) {
+    if !cols.is_empty() {
+        let cols: Vec<OutCol> = cols.iter().map(|c| OutCol { expr: unqualified(&c.expr), name: c.name.clone() }).collect();
+        let _ = write!(out, " RETURNING {}", columns(&cols));
+    }
+}
+
+fn sets(sets: &[(String, TExpr)]) -> String {
+    sets.iter().map(|(c, e)| format!("{} = {}", quote_ident(c), expr(e))).collect::<Vec<_>>().join(", ")
+}
+
+/// One statement of any kind, ending in `;`.
+pub fn stmt(k: &StmtKind) -> String {
+    let mut out = String::new();
+    match k {
+        StmtKind::Select(s) => return select(s),
+        StmtKind::Insert(i) => {
+            let cols = i.cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            let _ = write!(out, "INSERT INTO {} ({cols}) ", quote_ident(&i.table));
+            match &i.source {
+                InsertSource::Values(rows) => {
+                    let rows: Vec<String> = rows.iter().map(|r| format!("({})", r.iter().map(expr).collect::<Vec<_>>().join(", "))).collect();
+                    let _ = write!(out, "VALUES {}", rows.join(", "));
+                }
+                // SQLite needs a WHERE in INSERT … SELECT … ON CONFLICT to parse it unambiguously
+                InsertSource::Query(q) => out.push_str(&select_body(q, i.conflict.is_some())),
+            }
+            if let Some(c) = &i.conflict {
+                let target = c.target.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+                match &c.action {
+                    ConflictAction::Nothing => {
+                        let _ = write!(out, " ON CONFLICT ({target}) DO NOTHING");
+                    }
+                    ConflictAction::Update(s) => {
+                        let _ = write!(out, " ON CONFLICT ({target}) DO UPDATE SET {}", sets(s));
+                    }
+                }
+            }
+            returning(&mut out, &i.returning);
+        }
+        StmtKind::Update(u) => {
+            let _ = write!(out, "UPDATE {} SET {}", quote_ident(&u.table), sets(&u.sets));
+            if !u.wheres.is_empty() {
+                let _ = write!(out, " WHERE {}", conjunction(&u.wheres));
+            }
+            returning(&mut out, &u.returning);
+        }
+        StmtKind::Delete(d) => {
+            let _ = write!(out, "DELETE FROM {}", quote_ident(&d.table));
+            if !d.wheres.is_empty() {
+                let _ = write!(out, " WHERE {}", conjunction(&d.wheres));
+            }
+            returning(&mut out, &d.returning);
+        }
+    }
+    out.push(';');
+    out
+}
+
+/// The SQL counting the rows a write would touch, if it has a filter-shaped source.
+pub fn impact_count(k: &StmtKind) -> Option<(String, String)> {
+    let filtered = |table: &str, wheres: &[TExpr]| {
+        let mut q = format!("SELECT COUNT(*) FROM {}", quote_ident(table));
+        if !wheres.is_empty() {
+            let _ = write!(q, " WHERE {}", conjunction(wheres));
+        }
+        (q, format!("SELECT COUNT(*) FROM {}", quote_ident(table)))
+    };
+    match k {
+        StmtKind::Update(u) => Some(filtered(&u.table, &u.wheres)),
+        StmtKind::Delete(d) => Some(filtered(&d.table, &d.wheres)),
+        StmtKind::Insert(Insert { table, source: InsertSource::Query(q), .. }) => {
+            Some((format!("SELECT COUNT(*) FROM ({})", select_body(q, false)), format!("SELECT COUNT(*) FROM {}", quote_ident(table))))
+        }
+        _ => None,
+    }
+}
+
+fn select_body(s: &Select, force_where: bool) -> String {
+    let mut out = String::from("SELECT ");
+    if s.distinct {
+        out.push_str("DISTINCT ");
+    }
+    out.push_str(&columns(&s.cols));
     let _ = write!(out, " FROM {}", source(&s.from));
     for j in &s.joins {
         let kw = match j.kind {
@@ -244,6 +367,9 @@ pub fn select(s: &Select) -> String {
     }
     if !s.wheres.is_empty() {
         let _ = write!(out, " WHERE {}", conjunction(&s.wheres));
+    }
+    else if force_where {
+        out.push_str(" WHERE 1");
     }
     if !s.group_by.is_empty() {
         let _ = write!(out, " GROUP BY {}", s.group_by.iter().map(expr).collect::<Vec<_>>().join(", "));
@@ -281,7 +407,6 @@ pub fn select(s: &Select) -> String {
         }
         (None, None) => {}
     }
-    out.push(';');
     out
 }
 

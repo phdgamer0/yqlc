@@ -23,7 +23,33 @@ pub(super) struct QState {
     offset: Option<(TExpr, Span)>,
     distinct: Option<Span>,
     first: Option<Span>,
+    /// `.insert(...)`, `.update(...)` or `.delete()`.
+    dml: Option<(Dml, Span)>,
+    /// `.on_conflict(cols)` target, and what to do on a conflict.
+    conflict: Option<(Vec<String>, Span)>,
+    conflict_action: Option<(ConflictAction, Span)>,
+    returning: Option<(Vec<OutCol>, Span)>,
 }
+
+#[derive(Clone)]
+pub(super) enum Dml {
+    Insert { cols: Vec<String>, source: InsertSource },
+    Update(Vec<(String, TExpr)>),
+    Delete,
+}
+
+impl Dml {
+    fn verb(&self) -> &'static str {
+        match self {
+            Dml::Insert { .. } => "insert",
+            Dml::Update(_) => "update",
+            Dml::Delete => "delete",
+        }
+    }
+}
+
+/// Column names that suggest the value is a credential (`plaintext_secret`).
+const SECRET_WORDS: &[&str] = &["password", "passwd", "pwd", "secret", "token", "api_key", "apikey"];
 
 impl QState {
     pub(super) fn new(db: String, table: Rc<Table>, source_span: Span) -> Self {
@@ -46,7 +72,26 @@ impl QState {
             offset: None,
             distinct: None,
             first: None,
+            dml: None,
+            conflict: None,
+            conflict_action: None,
+            returning: None,
         }
+    }
+
+    /// Clauses that cannot be combined with an update or delete.
+    fn read_only_clause(&self) -> Option<(&'static str, Span)> {
+        Self::earliest(vec![
+            ("join", self.joins.first().map(|j| j.2.clone())),
+            ("group_by", self.group.as_ref().map(|g| g.1.clone())),
+            ("select", self.select.as_ref().map(|s| s.1.clone())),
+            ("all_cols", self.all_cols.clone()),
+            ("order_by", self.order.as_ref().map(|o| o.1.clone())),
+            ("limit", self.limit.as_ref().map(|l| l.1.clone())),
+            ("offset", self.offset.as_ref().map(|o| o.1.clone())),
+            ("distinct", self.distinct.clone()),
+            ("first", self.first.clone()),
+        ])
     }
 
     pub(super) fn table_name(&self) -> &str {
@@ -224,8 +269,26 @@ impl<'p> Checker<'p, '_> {
             }
             return Val::Error;
         }
-        if m != "select" && !self.no_as(name, args) {
+        if !matches!(m, "select" | "returning") && !self.no_as(name, args) {
             return Val::Error;
+        }
+        if let Some((dml, dspan)) = &q.dml {
+            let allowed = match m {
+                "returning" => true,
+                "on_conflict" => matches!(dml, Dml::Insert { .. }),
+                "update" | "ignore" => q.conflict.is_some() && q.conflict_action.is_none(),
+                _ => false,
+            };
+            if !allowed {
+                let verb = dml.verb();
+                self.emit(
+                    Diagnostic::error("E0332", format!("`.{m}()` cannot follow `.{verb}()`"))
+                        .primary(call.clone(), "not allowed here")
+                        .secondary(dspan.clone(), format!("the `.{verb}()`"))
+                        .note(if verb == "insert" { "after `.insert(...)` only `.on_conflict(...)`, `.update(...)` / `.ignore()` and `.returning(...)` may follow" } else { "after an update or delete only `.returning(...)` may follow" }),
+                );
+                return Val::Error;
+            }
         }
         if let Some(first) = q.first.clone()
             && !matches!(m, "select" | "all_cols")
@@ -250,6 +313,13 @@ impl<'p> Checker<'p, '_> {
             "first" => self.m_first(&mut q, name, args, call),
             "group_by" => self.m_group_by(&mut q, name, args, call),
             "join" | "left_join" | "right_join" | "full_join" | "cross_join" => self.m_join(&mut q, name, args, call),
+            "insert" => self.m_insert(&mut q, name, args, call),
+            "update" if q.conflict.is_some() => self.m_conflict_update(&mut q, name, args, call),
+            "update" => self.m_update(&mut q, name, args, call),
+            "delete" => self.m_delete(&mut q, name, args, call),
+            "returning" => self.m_returning(&mut q, name, args, call),
+            "on_conflict" => self.m_on_conflict(&mut q, name, args, call),
+            "ignore" => self.m_ignore(&mut q, name, args, call),
             _ => unreachable!("checked against QUERY_METHODS"),
         };
         if ok { Val::Query(Box::new(q)) } else { Val::Error }
@@ -638,6 +708,452 @@ impl<'p> Checker<'p, '_> {
         true
     }
 
+    // ----- writes -----------------------------------------------------------------------------
+
+    /// Views can be read but not written.
+    fn writable(&mut self, q: &QState, call: &Span, verb: &str) -> bool {
+        if q.sources[0].table.is_view {
+            self.emit(
+                Diagnostic::error("E0336", format!("cannot {verb} `{}`: it is a view", q.table_name()))
+                    .primary(call.clone(), format!("`{}` is a view", q.table_name()))
+                    .help("write to the underlying table instead"),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Updates and deletes work on rows of one table, chosen by `.where(...)` / `.all_rows()` only.
+    fn write_shape(&mut self, q: &QState, name: &Ident, call: &Span) -> bool {
+        if let Some((c, span)) = q.read_only_clause() {
+            self.emit(
+                Diagnostic::error("E0332", format!("cannot `.{}()` a query that uses `.{c}()`", name.name))
+                    .primary(call.clone(), format!("`.{}()` here", name.name))
+                    .secondary(span, format!("`.{c}()` applied here"))
+                    .note("updates and deletes change rows of one table, chosen with `.where(...)` or `.all_rows()`"),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Checks one value written into a column.
+    fn write_value(&mut self, table: &Table, col: &crate::schema::Column, value: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
+        if matches!(value.kind, ExprKind::Null) {
+            if col.ty.nullable {
+                return Some(texpr(TKind::Null, col.ty.clone(), value.span.clone()));
+            }
+            self.emit(
+                Diagnostic::error("E0302", format!("`{}.{}` cannot be NULL", table.name, col.name))
+                    .primary(value.span.clone(), format!("the column is `{}` (NOT NULL)", col.ty)),
+            );
+            return None;
+        }
+        let t = self.scalar(value, row)?;
+        if t.ty.is_error() {
+            return None;
+        }
+        if !t.ty.base.same_kind(&col.ty.base) {
+            let mut d = Diagnostic::error("E0301", format!("`{}.{}` is `{}`, found `{}`", table.name, col.name, col.ty, t.ty))
+                .primary(t.span.clone(), format!("this is `{}`", t.ty))
+                .note("YQL never converts types implicitly");
+            if is_lit(&t)
+                && let Some(f) = self.literal_fix(&t, &col.ty.base)
+            {
+                d = d.suggest(format!("write the literal as `{f}`"), t.span.clone(), f, Applicability::MachineApplicable);
+            }
+            self.emit(d);
+            return None;
+        }
+        if t.ty.nullable && !col.ty.nullable && !self.not_null(&t, &format!("for the NOT NULL column `{}`", col.name)) {
+            return None;
+        }
+        if let Base::Str(Some(max)) = col.ty.base {
+            let (too_long, what) = match t.ty.base {
+                Base::Str(Some(n)) if n > max => (true, format!("this is up to {n} characters")),
+                Base::Str(None) => (true, "this string has no length limit".to_string()),
+                _ => (false, String::new()),
+            };
+            if too_long {
+                let txt = self.text(&value.span).to_string();
+                let txt = if is_atomic_syntax(value) { txt } else { format!("({txt})") };
+                self.emit(
+                    Diagnostic::error("E0303", format!("value may be too long for `{}.{}` (`{}`)", table.name, col.name, col.ty))
+                        .primary(t.span.clone(), what)
+                        .note("a database may silently store or reject a too-long value; YQL checks lengths at compile time")
+                        .suggest(format!("cut it to {max} characters"), value.span.clone(), format!("{txt}.truncate({max})"), Applicability::MaybeIncorrect),
+                );
+                return None;
+            }
+        }
+        self.check_secret(table, col, &t);
+        Some(t)
+    }
+
+    /// `plaintext_secret`: a literal or parameter flowing (also through string operations such
+    /// as `.truncate`, `++`, `??` or casts) into a column named like a credential.
+    fn check_secret(&mut self, table: &Table, col: &crate::schema::Column, t: &TExpr) {
+        fn plain(e: &TExpr) -> bool {
+            match &e.kind {
+                TKind::Str(_) | TKind::Param { .. } => true,
+                TKind::Truncate { .. } | TKind::Func { .. } | TKind::Cast { .. } | TKind::Binary { op: BinOp::Concat | BinOp::Coalesce, .. } => e.children().into_iter().any(plain),
+                _ => false,
+            }
+        }
+        let lower = col.name.to_ascii_lowercase();
+        if SECRET_WORDS.iter().any(|w| lower.contains(w)) && plain(t) {
+            self.emit(
+                Diagnostic::lint(Lint::PlaintextSecret, format!("`{}.{}` looks like a secret, but a plain value is written to it", table.name, col.name))
+                    .primary(t.span.clone(), "stored as given")
+                    .note("passwords and tokens should be hashed (or encrypted) by the application before they reach the database")
+                    .help("if the value is already hashed, say so with `#allow(plaintext_secret, \"<why>\")`"),
+            );
+        }
+    }
+
+    /// `{ Col: value, … }` for an insert or update: known, writable, distinct columns with fitting values.
+    fn record(&mut self, table: &Table, fields: &'p [(Ident, Expr)], row: Option<&Row>, is_update: bool) -> Option<Vec<(String, TExpr)>> {
+        let mut out: Vec<(String, TExpr)> = Vec::new();
+        let mut ok = true;
+        for (i, (name, value)) in fields.iter().enumerate() {
+            if let Some((prev, _)) = fields[..i].iter().find(|(p, _)| p.name == name.name) {
+                self.emit(Diagnostic::error("E0205", format!("`{}` is set twice", name.name)).primary(name.span.clone(), "second value").secondary(prev.span.clone(), "first value"));
+                ok = false;
+                continue;
+            }
+            let Some(col) = table.column(&name.name) else {
+                let mut d = Diagnostic::error("E0202", format!("unknown column `{}` on `{}`", name.name, table.name)).primary(name.span.clone(), "no such column");
+                if let Some(s) = did_you_mean(&name.name, table.columns.iter().map(|c| c.name.as_str())) {
+                    d = d.suggest(format!("did you mean `{s}`?"), name.span.clone(), s, certainty(&name.name, s));
+                }
+                self.emit(d);
+                ok = false;
+                continue;
+            };
+            if col.generated {
+                self.emit(Diagnostic::error("E0337", format!("`{}.{}` is a generated column", table.name, col.name)).primary(name.span.clone(), "computed by the database; it cannot be written"));
+                ok = false;
+                continue;
+            }
+            if let Base::Unmappable(decl) = &col.ty.base {
+                self.emit(Diagnostic::error("E0502", format!("column `{}.{}` has a type yqlc cannot map", table.name, col.name)).primary(name.span.clone(), format!("declared as `{decl}`")));
+                ok = false;
+                continue;
+            }
+            if is_update && col.pk {
+                self.emit(
+                    Diagnostic::lint(Lint::UpdatePk, format!("this changes the primary key `{}.{}`", table.name, col.name))
+                        .primary(name.span.clone(), "primary key")
+                        .note("rows elsewhere may refer to this key; changing it can break those references"),
+                );
+            }
+            match self.write_value(table, col, value, row) {
+                Some(v) => out.push((col.name.clone(), v)),
+                None => ok = false,
+            }
+        }
+        ok.then_some(out)
+    }
+
+    /// Every NOT NULL column without a default must get a value.
+    fn required_columns(&mut self, table: &Table, given: &[String], span: &Span) -> bool {
+        let missing: Vec<&str> = table
+            .columns
+            .iter()
+            .filter(|c| !c.ty.nullable && !c.has_default && !c.rowid_alias && !c.generated && !given.contains(&c.name))
+            .map(|c| c.name.as_str())
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        self.emit(
+            Diagnostic::error("E0333", format!("missing value{} for {}", if missing.len() == 1 { "" } else { "s" }, missing.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")))
+                .primary(span.clone(), format!("`{}` requires {}", table.name, if missing.len() == 1 { "this column" } else { "these columns" }))
+                .note("these columns are NOT NULL and have no default"),
+        );
+        false
+    }
+
+    fn m_insert(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if q.has_any_method() || q.all_rows.is_some() || q.via_alias.is_some() {
+            self.emit(
+                Diagnostic::error("E0332", "`.insert(...)` must be called directly on a table")
+                    .primary(call.clone(), "the query before it already applies methods")
+                    .help("write `DB.Table.insert(...)`; to insert the result of a query, pass the query as the argument"),
+            );
+            return false;
+        }
+        if !self.writable(q, call, "insert into") || !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        let table = q.sources[0].table.clone();
+        let arg = &args[0].expr;
+        let records: Vec<&'p [(Ident, Expr)]> = match &arg.kind {
+            ExprKind::Record(fields) => vec![fields.as_slice()],
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    self.emit(Diagnostic::error("E0318", "`.insert([])` inserts nothing").primary(arg.span.clone(), "empty list"));
+                    return false;
+                }
+                let mut v = Vec::new();
+                for it in items {
+                    match &it.kind {
+                        ExprKind::Record(fields) => v.push(fields.as_slice()),
+                        _ => {
+                            self.emit(Diagnostic::error("E0312", "expected a record `{ Col: value, … }`").primary(it.span.clone(), "not a record"));
+                            return false;
+                        }
+                    }
+                }
+                v
+            }
+            _ => return self.insert_query(q, &table, arg, call),
+        };
+        let mut cols: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<TExpr>> = Vec::new();
+        let mut ok = true;
+        let mut first = true;
+        for (i, fields) in records.iter().enumerate() {
+            let Some(values) = self.record(&table, fields, None, false) else {
+                ok = false;
+                continue;
+            };
+            // records are compared with the first one that checked successfully
+            if first {
+                cols = values.iter().map(|(c, _)| c.clone()).collect();
+                first = false;
+            }
+            let names: Vec<&String> = values.iter().map(|(c, _)| c).collect();
+            if names.len() != cols.len() || cols.iter().any(|c| !names.contains(&c)) {
+                let span = records[i].first().map(|(n, _)| n.span.clone()).unwrap_or(arg.span.clone());
+                self.emit(
+                    Diagnostic::error("E0334", "every inserted record must set the same columns")
+                        .primary(span, "this record sets different columns")
+                        .note(format!("the first record sets {}", cols.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", "))),
+                );
+                ok = false;
+                continue;
+            }
+            // values in the column order of the first record
+            rows.push(cols.iter().map(|c| values.iter().find(|(n, _)| n == c).map(|(_, v)| v.clone()).expect("checked above")).collect());
+        }
+        if !ok || !self.required_columns(&table, &cols, &arg.span) {
+            return false;
+        }
+        if cols.is_empty() {
+            self.emit(Diagnostic::error("E0333", "an insert needs at least one column").primary(arg.span.clone(), "`{}` sets nothing"));
+            return false;
+        }
+        q.dml = Some((Dml::Insert { cols, source: InsertSource::Values(rows) }, call.clone()));
+        true
+    }
+
+    /// `DB.T.insert(query)`: the query's output columns are matched to the table's columns by name.
+    fn insert_query(&mut self, q: &mut QState, table: &Table, arg: &'p Expr, call: &Span) -> bool {
+        let inner = match self.expr(arg, None) {
+            Val::Query(iq) => *iq,
+            Val::Table { db, table, span } => QState::new(db, table, span),
+            Val::Error => return false,
+            _ => {
+                self.emit(Diagnostic::error("E0312", "`.insert(...)` takes a record, a list of records, or a query").primary(arg.span.clone(), "none of these").help("e.g. `.insert({ Name: \"x\" })`"));
+                return false;
+            }
+        };
+        if inner.db != q.db {
+            self.emit(Diagnostic::error("E0204", format!("cannot insert rows from `{}` into `{}`", inner.db, q.db)).primary(arg.span.clone(), format!("this query runs on `{}`", inner.db)));
+            return false;
+        }
+        if inner.dml.is_some() {
+            self.emit(Diagnostic::error("E0312", "expected a query that reads rows").primary(arg.span.clone(), "this query writes rows"));
+            return false;
+        }
+        let Some(sel) = self.finish_select(inner, &arg.span, arg.span.end) else { return false };
+        let mut ok = true;
+        for c in &sel.cols {
+            let Some(col) = table.column(&c.name) else {
+                let mut d = Diagnostic::error("E0202", format!("`{}` has no column `{}`", table.name, c.name)).primary(c.expr.span.clone(), "inserted columns are matched by name");
+                if let Some(s) = did_you_mean(&c.name, table.columns.iter().map(|c| c.name.as_str())) {
+                    d = d.help(format!("name it `{s}` with `as {s}`"));
+                }
+                self.emit(d);
+                ok = false;
+                continue;
+            };
+            if col.generated {
+                self.emit(Diagnostic::error("E0337", format!("`{}.{}` is a generated column", table.name, col.name)).primary(c.expr.span.clone(), "it cannot be written"));
+                ok = false;
+            }
+            else if fits(&c.expr.ty, &col.ty) {
+                self.check_secret(table, col, &c.expr);
+            }
+            else {
+                self.emit(
+                    Diagnostic::error("E0301", format!("`{}.{}` is `{}`, but the query gives `{}`", table.name, col.name, col.ty, c.expr.ty))
+                        .primary(c.expr.span.clone(), format!("this is `{}`", c.expr.ty))
+                        .note("NULL-able values need `??`, longer strings `.truncate(n)`; YQL never converts types implicitly"),
+                );
+                ok = false;
+            }
+        }
+        let cols: Vec<String> = sel.cols.iter().map(|c| c.name.clone()).collect();
+        if !ok || !self.required_columns(table, &cols, &arg.span) {
+            return false;
+        }
+        q.dml = Some((Dml::Insert { cols, source: InsertSource::Query(Box::new(sel)) }, call.clone()));
+        true
+    }
+
+    fn m_update(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.write_shape(q, name, call) || !self.writable(q, call, "update") || !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        let ExprKind::Record(fields) = &args[0].expr.kind else {
+            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(args[0].expr.span.clone(), "expected `{ Col: value, … }`"));
+            return false;
+        };
+        if fields.is_empty() {
+            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(args[0].expr.span.clone(), "no columns"));
+            return false;
+        }
+        let table = q.sources[0].table.clone();
+        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
+        let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
+        q.dml = Some((Dml::Update(sets), call.clone()));
+        true
+    }
+
+    fn m_delete(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.write_shape(q, name, call) || !self.writable(q, call, "delete from") || !self.arg_count(name, args, 0, call) {
+            return false;
+        }
+        q.dml = Some((Dml::Delete, call.clone()));
+        true
+    }
+
+    fn m_returning(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if q.dml.is_none() {
+            self.emit(Diagnostic::error("E0332", "`.returning(...)` needs an insert, update or delete before it").primary(call.clone(), "nothing is written here").help("to read columns, use `.select(...)`"));
+            return false;
+        }
+        if let Some((_, prev)) = q.returning.clone() {
+            self.duplicate_clause(name, call, prev, "list every column in one `.returning(...)`");
+            return false;
+        }
+        if args.is_empty() {
+            self.emit(Diagnostic::error("E0308", "`.returning()` needs at least one column").primary(call.clone(), "nothing returned"));
+            return false;
+        }
+        let row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
+        let Some(elems) = self.elements(args, &row, true) else { return false };
+        let mut cols: Vec<OutCol> = Vec::new();
+        let mut ok = true;
+        for (e, alias, r) in elems {
+            let Some(t) = self.scalar(e, Some(&r)) else {
+                ok = false;
+                continue;
+            };
+            let Some((n, nspan)) = alias.map(|a| (a.name.clone(), a.span.clone())).or_else(|| natural_name(e)) else {
+                let at = e.span.end;
+                self.emit(Diagnostic::error("E0315", "computed columns need a name").primary(e.span.clone(), "this column has no name").suggest("name it with `as`", at..at, " as <name>", Applicability::HasPlaceholders));
+                ok = false;
+                continue;
+            };
+            if cols.iter().any(|c| c.name.eq_ignore_ascii_case(&n)) {
+                self.emit(Diagnostic::error("E0315", format!("the column name `{n}` is used twice")).primary(nspan, "rename one of them with `as`"));
+                ok = false;
+                continue;
+            }
+            cols.push(OutCol { expr: t, name: n });
+        }
+        if !ok {
+            return false;
+        }
+        q.returning = Some((cols, call.clone()));
+        true
+    }
+
+    fn m_on_conflict(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !matches!(q.dml, Some((Dml::Insert { .. }, _))) {
+            self.emit(Diagnostic::error("E0332", "`.on_conflict(...)` needs `.insert(...)` before it").primary(call.clone(), "nothing is inserted here"));
+            return false;
+        }
+        if let Some((_, prev)) = q.conflict.clone() {
+            self.duplicate_clause(name, call, prev, "a statement has one conflict target");
+            return false;
+        }
+        if q.returning.is_some() {
+            self.emit(Diagnostic::error("E0332", "`.on_conflict(...)` must come before `.returning(...)`").primary(call.clone(), "move it before `.returning(...)`"));
+            return false;
+        }
+        if args.is_empty() {
+            self.emit(Diagnostic::error("E0308", "`.on_conflict()` needs the columns of a unique key").primary(call.clone(), "e.g. `.on_conflict(.Email)`"));
+            return false;
+        }
+        let table = q.sources[0].table.clone();
+        let row = self.row_of(q, AggCtx::Forbidden("in `.on_conflict(...)`"));
+        let mut target: Vec<String> = Vec::new();
+        for a in args {
+            match self.scalar(&a.expr, Some(&row)) {
+                Some(TExpr { kind: TKind::Column { name, .. }, .. }) => target.push(name),
+                Some(t) if !t.ty.is_error() => {
+                    self.emit(Diagnostic::error("E0312", "expected a column").primary(a.expr.span.clone(), "the conflict target is a list of columns"));
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        let mut sorted = target.clone();
+        sorted.sort();
+        let unique = table.unique_keys.iter().any(|k| {
+            let mut k = k.clone();
+            k.sort();
+            k == sorted
+        });
+        if !unique {
+            let keys = table.unique_keys.iter().map(|k| format!("({})", k.join(", "))).collect::<Vec<_>>().join(", ");
+            self.emit(
+                Diagnostic::error("E0335", format!("({}) is not a unique key of `{}`", target.join(", "), table.name))
+                    .primary(call.clone(), "a conflict can only happen on a primary key or unique constraint")
+                    .note(if keys.is_empty() { format!("`{}` has no unique keys", table.name) } else { format!("unique keys of `{}`: {keys}", table.name) }),
+            );
+            return false;
+        }
+        q.conflict = Some((target, call.clone()));
+        true
+    }
+
+    fn m_conflict_update(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        let ExprKind::Record(fields) = &args[0].expr.kind else {
+            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(args[0].expr.span.clone(), "expected `{ Col: value, … }`"));
+            return false;
+        };
+        if fields.is_empty() {
+            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(args[0].expr.span.clone(), "use `.ignore()` to keep the existing row"));
+            return false;
+        }
+        let table = q.sources[0].table.clone();
+        // `.Col` refers to the existing row
+        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
+        let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
+        q.conflict_action = Some((ConflictAction::Update(sets), call.clone()));
+        true
+    }
+
+    fn m_ignore(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if q.conflict.is_none() {
+            self.emit(Diagnostic::error("E0332", "`.ignore()` needs `.on_conflict(...)` before it").primary(call.clone(), "nothing to ignore"));
+            return false;
+        }
+        if !self.arg_count(name, args, 0, call) {
+            return false;
+        }
+        q.conflict_action = Some((ConflictAction::Nothing, call.clone()));
+        true
+    }
+
     // ----- joins ------------------------------------------------------------------------------
 
     pub(super) fn m_join(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
@@ -843,7 +1359,8 @@ impl<'p> Checker<'p, '_> {
 
     // ----- firing -----------------------------------------------------------------------------
 
-    pub(super) fn fire(&mut self, expr: &'p Expr, bang: &Span) -> Option<(String, Select)> {
+    /// Checks a fired statement. Returns its database, its IR and whether it yields at most one row.
+    pub(super) fn fire(&mut self, expr: &'p Expr, bang: &Span) -> Option<(String, StmtKind, bool)> {
         let v = self.expr(expr, None);
         let q = match v {
             Val::Query(q) => *q,
@@ -854,28 +1371,75 @@ impl<'p> Checker<'p, '_> {
                 return None;
             }
         };
+        let db = q.db.clone();
+        match q.dml.clone() {
+            None => {
+                let sel = self.finish_select(q, &expr.span, bang.start)?;
+                let one = sel.one;
+                Some((db, StmtKind::Select(Box::new(sel)), one))
+            }
+            Some((dml, dspan)) => self.finish_write(q, dml, dspan).map(|(k, one)| (db, k, one)),
+        }
+    }
+
+    fn finish_write(&mut self, q: QState, dml: Dml, dspan: Span) -> Option<(StmtKind, bool)> {
+        let table = q.table_name().to_string();
+        let returning = q.returning.clone().map(|r| r.0).unwrap_or_default();
+        let is_update = matches!(dml, Dml::Update(_));
+        let _ = dspan;
+        match dml {
+            Dml::Insert { cols, source } => {
+                if let (Some((_, cs)), None) = (&q.conflict, &q.conflict_action) {
+                    self.emit(
+                        Diagnostic::error("E0332", "`.on_conflict(...)` needs `.update({...})` or `.ignore()`")
+                            .primary(cs.clone(), "what should happen on a conflict?")
+                            .help("follow it with `.update({ Col: value })` or `.ignore()`"),
+                    );
+                    return None;
+                }
+                let one = matches!(&source, InsertSource::Values(rows) if rows.len() == 1) && !returning.is_empty();
+                let conflict = q.conflict.zip(q.conflict_action).map(|((target, _), (action, _))| Conflict { target, action });
+                Some((StmtKind::Insert(Insert { table, cols, source, conflict, returning }), one))
+            }
+            Dml::Update(_) | Dml::Delete if q.first_where.is_none() && q.all_rows.is_none() => {
+                let (verb, every) = if is_update { ("an update", "this updates every row of") } else { ("a delete", "this deletes every row of") };
+                self.missing_all_rows(&q, verb, every);
+                None
+            }
+            Dml::Update(sets) => Some((StmtKind::Update(Update { table, sets, wheres: q.wheres, returning }), false)),
+            Dml::Delete => Some((StmtKind::Delete(Delete { table, wheres: q.wheres, returning }), false)),
+        }
+    }
+
+    fn missing_all_rows(&mut self, q: &QState, what: &str, every: &str) {
+        let at = q.source_span.end;
+        let mut d = Diagnostic::error("E0304", format!("{what} without a filter needs `.all_rows()`"))
+            .primary(q.source_span.clone(), format!("{every} `{}`", q.table_name()))
+            .note("reading, updating or deleting a whole table must be explicit");
+        d = match &q.via_alias {
+            None => d
+                .suggest("if you really mean every row, say so", at..at, ".all_rows()", Applicability::MachineApplicable)
+                .suggest("or add a filter", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
+            Some(a) => d
+                .help(format!("`{a}` already applies methods, so `.all_rows()` must go directly after the table inside it"))
+                .suggest("or add a filter here", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
+        };
+        self.emit(d);
+    }
+
+    /// The checks a SELECT needs before it can run: safety markers, grouping, ordering rules.
+    /// `cols_at` is where a missing `.all_cols()` would be inserted.
+    pub(super) fn finish_select(&mut self, q: QState, expr_span: &Span, cols_at: usize) -> Option<Select> {
         let mut ok = true;
         if q.first_where.is_none() && q.all_rows.is_none() {
             ok = false;
-            let at = q.source_span.end;
-            let mut d = Diagnostic::error("E0304", "a query without a filter needs `.all_rows()`")
-                .primary(q.source_span.clone(), format!("this reads every row of `{}`", q.table_name()))
-                .note("reading, updating or deleting a whole table must be explicit");
-            d = match &q.via_alias {
-                None => d
-                    .suggest("if you really mean every row, say so", at..at, ".all_rows()", Applicability::MachineApplicable)
-                    .suggest("or add a filter", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
-                Some(a) => d
-                    .help(format!("`{a}` already applies methods, so `.all_rows()` must go directly after the table inside it"))
-                    .suggest("or add a filter here", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
-            };
-            self.emit(d);
+            self.missing_all_rows(&q, "a query", "this reads every row of");
         }
         if q.select.is_none() && q.all_cols.is_none() {
             ok = false;
-            let at = bang.start;
+            let at = cols_at;
             let mut d = Diagnostic::error("E0305", "a query without `.select(...)` needs `.all_cols()`")
-                .primary(expr.span.clone(), format!("this returns every column of `{}`", q.table_name()))
+                .primary(expr_span.clone(), format!("this returns every column of `{}`", q.table_name()))
                 .note("selecting all columns must be explicit");
             if q.group.is_none() {
                 d = d.suggest("if you really want every column, say so", at..at, ".all_cols()", Applicability::MachineApplicable);
@@ -926,8 +1490,7 @@ impl<'p> Checker<'p, '_> {
         let limit = q.limit.map(|l| l.0).or_else(|| q.first.as_ref().map(|s| texpr(TKind::Int(1), Ty::new(Base::I64), s.clone())));
         let from = From { table: q.sources[0].table.name.clone(), alias: q.sources[0].alias.clone() };
         let joins = q.joins.into_iter().zip(&q.sources[1..]).map(|((kind, on, _), s)| Join { kind, source: From { table: s.table.name.clone(), alias: s.alias.clone() }, on }).collect();
-        Some((
-            q.db,
+        Some(
             Select {
                 from,
                 joins,
@@ -941,7 +1504,7 @@ impl<'p> Checker<'p, '_> {
                 offset: q.offset.map(|o| o.0),
                 one: q.first.is_some(),
             },
-        ))
+        )
     }
 
     /// `.all_cols()`: every column of every table, which must have distinct names and mappable types.

@@ -29,34 +29,36 @@ pub fn optimize(stmts: &mut [Stmt], level: u8) {
         return;
     }
     for s in stmts {
-        let sel = &mut s.select;
-        for w in &mut sel.wheres {
-            expr(w);
+        for e in s.kind.exprs_mut() {
+            expr(e);
         }
-        // `where(true)` filters nothing; drop it. Identical predicates are only needed once.
-        sel.wheres.retain(|w| !matches!(w.kind, TKind::Bool(true)));
-        let mut unique: Vec<TExpr> = Vec::new();
-        for w in sel.wheres.drain(..) {
-            if !unique.iter().any(|u| u.same(&w)) {
-                unique.push(w);
-            }
-        }
-        sel.wheres = unique;
-        for c in &mut sel.cols {
-            expr(&mut c.expr);
-        }
-        for j in &mut sel.joins {
-            if let Some(on) = &mut j.on {
-                expr(on);
-            }
-        }
-        sel.group_by.iter_mut().for_each(expr);
-        sel.having.iter_mut().for_each(expr);
-        sel.having.retain(|h| !matches!(h.kind, TKind::Bool(true)));
-        for k in &mut sel.order {
-            expr(&mut k.expr);
+        match &mut s.kind {
+            StmtKind::Select(sel) => select(sel),
+            StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => select(sel),
+            // Filters of writes are only de-duplicated: a write never loses a filter.
+            StmtKind::Update(u) => dedupe(&mut u.wheres),
+            StmtKind::Delete(d) => dedupe(&mut d.wheres),
+            StmtKind::Insert(_) => {}
         }
     }
+}
+
+/// Identical predicates are only needed once.
+fn dedupe(preds: &mut Vec<TExpr>) {
+    let mut unique: Vec<TExpr> = Vec::new();
+    for w in preds.drain(..) {
+        if !unique.iter().any(|u| u.same(&w)) {
+            unique.push(w);
+        }
+    }
+    *preds = unique;
+}
+
+fn select(sel: &mut Select) {
+    // `where(true)` filters nothing (the checker rejects it, but folding may produce it)
+    sel.wheres.retain(|w| !matches!(w.kind, TKind::Bool(true)));
+    dedupe(&mut sel.wheres);
+    sel.having.retain(|h| !matches!(h.kind, TKind::Bool(true)));
 }
 
 fn as_bool(e: &TExpr) -> Option<bool> {

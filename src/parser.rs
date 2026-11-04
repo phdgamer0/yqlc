@@ -275,8 +275,14 @@ impl<'a> Parser<'a> {
             _ => {
                 let expr = self.expr(0)?;
                 if self.at(T::LBrace) {
+                    if let ExprKind::Member { recv, name } = &expr.kind
+                        && name.name == "tx"
+                        && let ExprKind::Name(db) = &recv.kind
+                    {
+                        return self.tx_block(db.clone());
+                    }
                     let s = self.peek().span.clone();
-                    self.unsupported(s, "blocks (`{ … }`, e.g. `tx { … }`)");
+                    self.err(Diagnostic::error("E0101", "unexpected block").primary(s, "a `{ … }` block can only follow `DB.tx`").help("transactions are written `DB.tx { stmt!; stmt!; }`"));
                     return Err(Reported);
                 }
                 if self.at(T::Bang) {
@@ -301,10 +307,89 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `DB.tx { stmt!; … }`: every statement inside must be fired. After an error inside, the rest
+    /// of the block is skipped, so the closing `}` does not cause a follow-on error.
+    fn tx_block(&mut self, db: Ident) -> PResult<Option<ItemKind>> {
+        self.expect(T::LBrace, "`{`")?;
+        let r = self.tx_body(db);
+        if r.is_err() {
+            let mut depth = 0i32;
+            loop {
+                match self.peek().token_type {
+                    T::Eof => break,
+                    T::LBrace | T::Lpar | T::LBracket => depth += 1,
+                    T::RBrace if depth == 0 => {
+                        self.bump();
+                        self.eat(T::Semicolon);
+                        break;
+                    }
+                    T::RBrace | T::Rpar | T::RBracket => depth -= 1,
+                    _ => {}
+                }
+                self.bump();
+            }
+            return Ok(None);
+        }
+        r
+    }
+
+    fn tx_body(&mut self, db: Ident) -> PResult<Option<ItemKind>> {
+        let mut stmts = Vec::new();
+        while !self.at(T::RBrace) && !self.at(T::Eof) {
+            if matches!(self.peek().token_type, T::Alias | T::Fn | T::Let | T::Hashtag) {
+                let s = self.peek().span.clone();
+                self.err(Diagnostic::error("E0101", "only fired statements can appear in a `tx { … }` block").primary(s, "not a statement").help("define aliases and fns above the transaction"));
+                return Err(Reported);
+            }
+            let expr = self.expr(0)?;
+            if self.at(T::LBrace) {
+                let s = self.peek().span.clone();
+                self.err(Diagnostic::error("E0101", "transactions cannot be nested").primary(s, "a `tx` block inside a `tx` block"));
+                return Err(Reported);
+            }
+            if !self.at(T::Bang) {
+                let end = expr.span.end;
+                self.err(
+                    Diagnostic::error("E0105", "statements in a transaction must be fired")
+                        .primary(expr.span.clone(), "this statement is never run")
+                        .suggest("fire it with `!`", end..end, "!", Applicability::MachineApplicable),
+                );
+                return Err(Reported);
+            }
+            let bang = self.bump().span.clone();
+            self.expect_semi()?;
+            stmts.push((expr, bang));
+        }
+        let close = self.expect(T::RBrace, "`}` closing the transaction")?.span.clone();
+        self.eat(T::Semicolon);
+        Ok(Some(ItemKind::Tx { db, stmts, close }))
+    }
+
     fn directive(&mut self, pending: &mut Vec<LintAttr>) -> PResult<Option<ItemKind>> {
         let hash = self.bump().span.clone();
         let name = self.ident("a directive name after `#`")?;
         match name.name.as_str() {
+            "warn" | "deny" if self.at(T::Identifier) => {
+                let metric = self.ident("`rows` or `ratio`")?;
+                self.expect(T::Gt, "`>`")?;
+                let n = self.expect(T::Number, "a number")?;
+                let (value, value_span) = (n.value.clone(), n.span.clone());
+                self.expect_semi()?;
+                Ok(Some(ItemKind::Threshold { level: name, metric, value, value_span }))
+            }
+            "impact" => {
+                let v = self.ident("`on` or `off`")?;
+                let on = match v.name.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        self.err(Diagnostic::error("E0101", format!("expected `on` or `off`, found `{}`", v.name)).primary(v.span, "expected `on` or `off`"));
+                        return Err(Reported);
+                    }
+                };
+                self.expect_semi()?;
+                Ok(Some(ItemKind::Impact { on }))
+            }
             "allow" | "warn" | "deny" if self.at(T::Lpar) => {
                 self.bump();
                 let parsed = (|| -> PResult<(Ident, Option<String>)> {
@@ -570,9 +655,19 @@ impl<'a> Parser<'a> {
                 Err(Reported)
             }
             T::LBrace => {
-                let s = t.span.clone();
-                self.unsupported(s, "record literals (`{ … }`)");
-                Err(Reported)
+                let start = self.bump().span.start;
+                let mut fields = Vec::new();
+                while !self.at(T::RBrace) {
+                    let name = self.member_name()?;
+                    self.expect(T::Colon, "`:` and a value")?;
+                    let value = self.expr(0)?;
+                    fields.push((name, value));
+                    if !self.eat(T::Comma) {
+                        break;
+                    }
+                }
+                self.expect(T::RBrace, "`,` or `}`")?;
+                Ok(Expr { kind: ExprKind::Record(fields), span: start..self.prev_end() })
             }
             _ => {
                 self.error_expected("an expression");
@@ -872,7 +967,8 @@ mod tests {
     #[test]
     fn unsupported_features() {
         assert_eq!(parse_codes("let x = 1;"), vec!["E0110"]);
-        assert_eq!(parse_codes("#impact on;"), vec!["E0110"]);
+        assert!(parse_codes("#impact on;").is_empty());
+        assert!(parse_codes("#warn rows > 1000;").is_empty());
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::ir::*;
 use crate::schema::{Schema, Table};
 use crate::types::{Base, Ty};
 use query::QState;
+use scalar::is_atomic_syntax;
 pub use scalar::like_pattern_error;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -21,6 +22,11 @@ use std::rc::Rc;
 /// Loads the schema for `#Name = dialect("conn")`.
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
+
+    /// Runs a read-only `SELECT COUNT(*) …` for the row-impact report (docs/SPEC.md §11).
+    fn count(&self, _dialect: &str, _conn: &str, _sql: &str) -> Result<i64, String> {
+        Err("counting rows is not supported for this database".to_string())
+    }
 }
 
 const MAX_ALIAS_DEPTH: usize = 32;
@@ -28,12 +34,9 @@ const MAX_EXPANSION: usize = 100_000;
 const DIALECTS: &[&str] = &["sqlite", "postgres", "mysql", "tsql"];
 const QUERY_METHODS: &[&str] = &[
     "all_rows", "all_cols", "where", "select", "order_by", "limit", "offset", "distinct", "first", "join", "left_join", "right_join", "full_join", "cross_join",
-    "group_by",
+    "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore",
 ];
-const FUTURE_QUERY_METHODS: &[&str] = &[
-    "insert", "update", "delete", "returning", "on_conflict", "union", "union_all", "intersect", "except", "exists", "drop", "truncate", "add_column",
-    "rename_column", "drop_column", "add_index",
-];
+const FUTURE_QUERY_METHODS: &[&str] = &["union", "union_all", "intersect", "except", "exists", "drop", "truncate", "add_column", "rename_column", "drop_column", "add_index"];
 const SCALAR_METHODS: &[&str] = &["is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between"];
 const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat", "year", "month", "day", "hour", "minute", "second", "date", "diff_days", "over"];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
@@ -141,6 +144,9 @@ pub struct Checked {
     pub item_lints: HashMap<usize, Vec<(Lint, crate::diag::Level)>>,
     /// Every `#allow(lint, "reason")`: (lint, reason, byte offset), for the manifest.
     pub allows: Vec<(String, String, usize)>,
+    pub thresholds: Vec<Threshold>,
+    /// `#impact on;` / `#impact off;`, if given.
+    pub impact: Option<bool>,
 }
 
 pub struct Checker<'p, 'l> {
@@ -174,6 +180,24 @@ pub struct Checker<'p, 'l> {
     file_lints: Vec<(Lint, crate::diag::Level)>,
     item_lints: HashMap<usize, Vec<(Lint, crate::diag::Level)>>,
     allows: Vec<(String, String, usize)>,
+    thresholds: Vec<Threshold>,
+    impact: Option<bool>,
+}
+
+/// The rows a statement returns, for checking return annotations.
+struct ResultShape<'a> {
+    cols: &'a [OutCol],
+    one: bool,
+}
+
+/// `#warn rows > N;` / `#deny ratio > R;` (docs/SPEC.md §2, §11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Threshold {
+    pub deny: bool,
+    /// `rows` (absolute) or, if false, `ratio` (share of the table, 0..=1).
+    pub rows: bool,
+    pub value: f64,
+    pub text: String,
 }
 
 /// A did-you-mean that only fixes letter case is certainly right; other edits may change meaning.
@@ -232,6 +256,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             file_lints: Vec::new(),
             item_lints: HashMap::new(),
             allows: Vec::new(),
+            thresholds: Vec::new(),
+            impact: None,
         }
     }
 
@@ -322,9 +348,17 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
                 ItemKind::Alias { name, value } => self.alias_item(i, name, value),
                 ItemKind::Fire { expr, bang } => match self.fire(expr, bang) {
-                    Some((db, select)) => stmts.push(Stmt { db, select, item: i, export: None }),
+                    Some((db, kind, one)) => stmts.push(Stmt { db, kind, item: i, span: expr.span.clone(), export: None, tx: None, one }),
                     None => self.ensure_error(before, &item.span),
                 },
+                ItemKind::Tx { db, stmts: body, close } => self.tx_item(i, db, body, close, &mut stmts),
+                ItemKind::Threshold { level, metric, value, value_span } => self.threshold_item(level, metric, value, value_span),
+                ItemKind::Impact { on } => {
+                    if self.impact.is_some() {
+                        self.emit(Diagnostic::error("E0338", "`#impact` is set more than once").primary(item.span.clone(), "second `#impact`").help("keep one `#impact on;` or `#impact off;`"));
+                    }
+                    self.impact = Some(*on);
+                }
                 ItemKind::Bare { expr } => self.bare(expr),
                 ItemKind::Unsupported { name } => {
                     if let Some(n) = name {
@@ -374,7 +408,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         unused.sort_by_key(|(s, _)| *s);
         self.diags.extend(unused.into_iter().map(|(_, d)| d));
         let dbs = self.db_order.iter().map(|n| (n.clone(), self.dbs[n].dialect.clone(), self.dbs[n].conn.clone())).collect();
-        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows }
+        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact }
     }
 
     fn lint_attrs(&mut self, item: usize, attrs: &[LintAttr]) {
@@ -662,7 +696,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         if !self.errors_since(before) {
             self.unused_locals(&frame, def);
         }
-        let (db, select) = fired?;
+        let (db, kind, one) = fired?;
         if self.is_sqlite(&db) {
             for (t, p) in &params {
                 if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t {
@@ -679,9 +713,95 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(Diagnostic::lint(Lint::MissingDoc, format!("exported fn `{}` has no doc comment", def.name.name)).primary(def.name.span.clone(), "add `--- what it returns` above it"));
         }
         if let Some(r) = &def.ret {
-            self.check_export_ret(r, &select, def);
+            if kind.result_cols().is_empty() {
+                self.emit(
+                    Diagnostic::error("E0327", format!("`{}` returns no rows", def.name.name))
+                        .primary(r.span.clone(), "remove the return type")
+                        .help("to get rows back from a write, add `.returning(...)`"),
+                );
+                return None;
+            }
+            self.check_export_ret(r, kind.result_cols(), one, def);
         }
-        Some(Stmt { db, select, item: index, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params }) })
+        let span = def.body.span.clone();
+        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params }), tx: None, one })
+    }
+
+    /// `DB.tx { s1!; s2!; }`: statements that run in one transaction on one database.
+    fn tx_item(&mut self, index: usize, db: &Ident, body: &'p [(Expr, Span)], close: &Span, out: &mut Vec<Stmt>) {
+        let before = self.diags.len();
+        // the statements are checked even when the database name is wrong, for complete diagnostics
+        let db_name = match self.name(db, None) {
+            Val::Db(n) => Some(n),
+            Val::Error => None,
+            _ => {
+                self.emit(Diagnostic::error("E0312", format!("`{}` is not a database", db.name)).primary(db.span.clone(), "expected `DB.tx { … }` with a declared database"));
+                None
+            }
+        };
+        if body.is_empty() {
+            self.emit(Diagnostic::error("E0105", "this transaction is empty").primary(close.clone(), "it has no statements"));
+            return;
+        }
+        let mut stmts = Vec::new();
+        for (expr, bang) in body {
+            let n = self.diags.len();
+            self.expansion = 0;
+            self.expansion_reported = false;
+            self.item_span = expr.span.clone();
+            let Some((sdb, kind, one)) = self.fire(expr, bang) else {
+                if !self.errors_since(n) {
+                    self.ensure_error(n, &expr.span);
+                }
+                continue;
+            };
+            let Some(db_name) = &db_name else { continue };
+            if sdb != *db_name {
+                self.emit(
+                    Diagnostic::error("E0204", format!("this statement runs on `{sdb}`, but the transaction is on `{db_name}`"))
+                        .primary(expr.span.clone(), format!("a statement on `{sdb}`"))
+                        .secondary(db.span.clone(), "the transaction's database")
+                        .note("a transaction covers one database"),
+                );
+                continue;
+            }
+            if let StmtKind::Delete(d) = &kind
+                && d.returning.is_empty()
+            {
+                self.emit(
+                    Diagnostic::lint(Lint::DeleteWithoutReturningInTx, "this delete inside a transaction does not say what it removed")
+                        .primary(expr.span.clone(), "deleted rows are not returned")
+                        .help("add `.returning(...)` with the key columns, so the caller can see what was removed"),
+                );
+            }
+            stmts.push(Stmt { db: sdb, kind, item: index, span: expr.span.clone(), export: None, tx: Some(index), one });
+        }
+        if !self.errors_since(before) {
+            out.extend(stmts);
+        }
+    }
+
+    fn threshold_item(&mut self, level: &Ident, metric: &Ident, value: &str, value_span: &Span) {
+        let rows = match metric.name.as_str() {
+            "rows" => true,
+            "ratio" => false,
+            _ => {
+                self.emit(Diagnostic::error("E0338", format!("unknown threshold `{}`", metric.name)).primary(metric.span.clone(), "expected `rows` or `ratio`"));
+                return;
+            }
+        };
+        let v = value.parse::<f64>().ok().filter(|v| v.is_finite());
+        let ok = match v {
+            Some(v) if rows => v >= 0.0 && v.fract() == 0.0 && !value.contains('.'),
+            Some(v) => (0.0..=1.0).contains(&v),
+            None => false,
+        };
+        if !ok {
+            let want = if rows { "a whole number of rows" } else { "a share between 0 and 1, e.g. `0.5`" };
+            self.emit(Diagnostic::error("E0338", format!("invalid threshold `{value}`")).primary(value_span.clone(), format!("expected {want}")));
+            return;
+        }
+        self.thresholds.push(Threshold { deny: level.name == "deny", rows, value: v.expect("checked"), text: format!("#{} {} > {value}", level.name, metric.name) });
     }
 
     fn add_local_aliases(&mut self, frame: &mut HashMap<String, Local<'p>>, def: &'p FnDef) {
@@ -724,7 +844,8 @@ impl<'p, 'l> Checker<'p, 'l> {
 
     /// `-> Track?` on an exported fn: the result must be exactly the table's columns, and `?`
     /// must match `.first()`.
-    fn check_export_ret(&mut self, r: &TypeExpr, select: &Select, def: &FnDef) {
+    fn check_export_ret(&mut self, r: &TypeExpr, cols: &[OutCol], one: bool, def: &FnDef) {
+        let select = ResultShape { cols, one };
         let wrong = |s: &mut Self, msg: String| {
             s.emit(Diagnostic::error("E0327", format!("`{}` does not return `{}`", def.name.name, s.text(&r.span))).primary(r.span.clone(), msg));
         };

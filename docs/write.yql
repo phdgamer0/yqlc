@@ -1,0 +1,17 @@
+#DB = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- More than 100 rows touched is a warning; more than half a table is an error.
+#warn rows > 100;
+#deny ratio > 0.5;
+
+DB.Genre.insert({ GenreId: 30, Name: "Synthwave" })!;
+DB.Genre.insert({ GenreId: 1, Name: "Rock" }).on_conflict(.GenreId).ignore()!;
+DB.Track.where(.TrackId == 5).update({ Milliseconds: .Milliseconds + 1000 }).returning(.TrackId, .Milliseconds)!;
+
+DB.tx {
+  DB.Genre.insert({ GenreId: 40, Name: "New" })!;
+  DB.Track.where(.TrackId == 1).update({ GenreId: 40 })!;
+}
+
+--- Renames a genre; the host gets the number of changed rows.
+fn rename_genre(id: i64, name: String) = DB.Genre.where(.GenreId == id).update({ Name: name.truncate(120) })!;

@@ -152,12 +152,123 @@ pub struct Export {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// One row per inner vector, values in the order of `Insert::cols`.
+    Values(Vec<Vec<TExpr>>),
+    /// `INSERT … SELECT`: output columns in the order of `Insert::cols`.
+    Query(Box<Select>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictAction {
+    Nothing,
+    Update(Vec<(String, TExpr)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conflict {
+    pub target: Vec<String>,
+    pub action: ConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    pub table: String,
+    pub cols: Vec<String>,
+    pub source: InsertSource,
+    pub conflict: Option<Conflict>,
+    pub returning: Vec<OutCol>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    pub table: String,
+    pub sets: Vec<(String, TExpr)>,
+    pub wheres: Vec<TExpr>,
+    pub returning: Vec<OutCol>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delete {
+    pub table: String,
+    pub wheres: Vec<TExpr>,
+    pub returning: Vec<OutCol>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    Select(Box<Select>),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
+}
+
+impl StmtKind {
+    /// The rows a statement returns: the projection, or the `.returning(...)` columns.
+    pub fn result_cols(&self) -> &[OutCol] {
+        match self {
+            StmtKind::Select(s) => &s.cols,
+            StmtKind::Insert(i) => &i.returning,
+            StmtKind::Update(u) => &u.returning,
+            StmtKind::Delete(d) => &d.returning,
+        }
+    }
+
+    /// Every expression in the statement, for passes that rewrite them.
+    pub fn exprs_mut(&mut self) -> Vec<&mut TExpr> {
+        fn select(s: &mut Select) -> Vec<&mut TExpr> {
+            let mut v: Vec<&mut TExpr> = Vec::new();
+            v.extend(s.cols.iter_mut().map(|c| &mut c.expr));
+            v.extend(s.joins.iter_mut().filter_map(|j| j.on.as_mut()));
+            v.extend(s.wheres.iter_mut());
+            v.extend(s.group_by.iter_mut());
+            v.extend(s.having.iter_mut());
+            v.extend(s.order.iter_mut().map(|k| &mut k.expr));
+            v.extend(s.limit.iter_mut());
+            v.extend(s.offset.iter_mut());
+            v
+        }
+        match self {
+            StmtKind::Select(s) => select(s),
+            StmtKind::Insert(i) => {
+                let mut v: Vec<&mut TExpr> = match &mut i.source {
+                    InsertSource::Values(rows) => rows.iter_mut().flatten().collect(),
+                    InsertSource::Query(q) => select(q),
+                };
+                if let Some(Conflict { action: ConflictAction::Update(sets), .. }) = &mut i.conflict {
+                    v.extend(sets.iter_mut().map(|(_, e)| e));
+                }
+                v.extend(i.returning.iter_mut().map(|c| &mut c.expr));
+                v
+            }
+            StmtKind::Update(u) => {
+                let mut v: Vec<&mut TExpr> = u.sets.iter_mut().map(|(_, e)| e).collect();
+                v.extend(u.wheres.iter_mut());
+                v.extend(u.returning.iter_mut().map(|c| &mut c.expr));
+                v
+            }
+            StmtKind::Delete(d) => {
+                let mut v: Vec<&mut TExpr> = d.wheres.iter_mut().collect();
+                v.extend(d.returning.iter_mut().map(|c| &mut c.expr));
+                v
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {
     pub db: String,
-    pub select: Select,
+    pub kind: StmtKind,
     /// Index of the source item, for ordering and numbering.
     pub item: usize,
+    /// Source of the fired expression, for diagnostics after checking (impact counts).
+    pub span: Span,
     pub export: Option<Export>,
+    /// The item index of the `tx { … }` block this statement belongs to.
+    pub tx: Option<usize>,
+    /// At most one result row (`.first()`, or an insert of one row with `.returning`).
+    pub one: bool,
 }
 
 impl TExpr {
@@ -172,6 +283,10 @@ impl TExpr {
             TKind::Agg { arg: Some(a), .. } => vec![a],
             _ => Vec::new(),
         }
+    }
+
+    pub fn has_param(&self) -> bool {
+        matches!(self.kind, TKind::Param { .. }) || self.children().iter().any(|c| c.has_param())
     }
 
     pub fn has_agg(&self) -> bool {

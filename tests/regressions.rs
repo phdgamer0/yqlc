@@ -160,7 +160,6 @@ fn no_follow_on_errors() {
 fn unsupported_syntax_says_so() {
     for body in [
         "M.Track.where(.TrackId == 1).select(raw<i64>(\"1\") as x)!;",
-        "M.tx { M.Track.all_rows().all_cols()!; }",
         "M.create table X { id: i64 }!;",
         "M.Track.all_rows().select(row_number(order_by: .Name) as n)!;",
     ] {
