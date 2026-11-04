@@ -163,7 +163,6 @@ fn unsupported_syntax_says_so() {
         "M.tx { M.Track.all_rows().all_cols()!; }",
         "M.create table X { id: i64 }!;",
         "M.Track.all_rows().select(row_number(order_by: .Name) as n)!;",
-        "M.Track.where(t => t.TrackId == 1).select(.Name)!;",
     ] {
         assert_eq!(codes(body), ["E0110"], "{body}");
     }
@@ -204,10 +203,10 @@ fn output_cannot_overwrite_inputs() {
     let c = compile(&src, "x.yql", &FsLoader { base_dir: dir.clone() }, &Options::default());
     assert!(c.diags.is_empty());
     for target in [&db, &input] {
-        let t = yqlc::output_paths(Some(target), &c.outputs).unwrap();
+        let t: Vec<PathBuf> = yqlc::output_paths(Some(target), &c.outputs).unwrap().into_iter().map(|(p, _)| p).collect();
         assert!(yqlc::check_output_targets(&t, &input, &dir, &c.outputs).is_err(), "{}", target.display());
     }
-    let ok = yqlc::output_paths(Some(&dir.join("out.sql")), &c.outputs).unwrap();
+    let ok: Vec<PathBuf> = yqlc::output_paths(Some(&dir.join("out.sql")), &c.outputs).unwrap().into_iter().map(|(p, _)| p).collect();
     assert!(yqlc::check_output_targets(&ok, &input, &dir, &c.outputs).is_ok());
 }
 

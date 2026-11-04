@@ -18,9 +18,11 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0201" => "The database has no table with this name. Names are case-sensitive.",
         "E0202" => "The table has no column with this name. Names are case-sensitive, exactly as in the database.",
         "E0203" => "A name could not be found, or is used before it is defined.\n\nDatabases, aliases and other items must be defined above the line that uses them.",
+        "E0204" => "A query combines tables from different databases. A query runs on exactly one database.",
         "E0205" => "A name is defined twice. Bindings are immutable; choose another name.",
         "E0206" => "This value or query has no such method or field.\n\nThere is no `.unwrap()`: handle NULL with `x ?? default` or `.is_some()`.",
         "E0207" => "Unknown dialect. Use sqlite(\"...\"), postgres(\"...\"), mysql(\"...\") or tsql(\"...\").",
+        "E0208" => "Unknown or malformed type.\n\nValue types: i32 i64 f64 Decimal bool String String<N> Date Time DateTime Bytes Uuid Json, with `?` for nullable.\nQuery types: Query<Track> or Query<Music.Track> (not nullable).",
         "E0301" => "Mismatched types. YQL never converts implicitly, not even i64 to f64.\n\nWrong:  .where(.UnitPrice > 0.99)      -- Decimal vs f64\nRight:  .where(.UnitPrice > 0.99d)\n\nConvert explicitly with constructor functions: f64(x), i64(x), Decimal(x), String(x).",
         "E0302" => "A nullable value (`T?`) is used where a non-null `T` is required.\n\nIn SQL, NULL compared to anything is unknown, which silently drops rows. YQL makes you decide:\n\n    .where((.Composer ?? \"\") == \"AC/DC\")\n    .where(.Composer.is_some())\n\nComparing with `null` is never true; use `.is_null()` / `.is_some()`.",
         "E0304" => "A query has no `.where(...)`, so it touches every row. Say so explicitly:\n\n    Music.Track.all_rows().select(.Name)!;\n\nThis prevents accidents like deleting a whole table.",
@@ -41,8 +43,20 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0320" => "A filter or ordering key does not depend on the row, so it is the same for every row.\n\nWrong:  .order_by(1)        -- in SQL this would mean \"the first column\"\nWrong:  .where(true)\nRight:  .order_by(.Name)    .where(.TrackId > 18)",
         "E0321" => "A `.where(...)` condition is always true, so it filters nothing. That would bypass the `.all_rows()` rule.\n\nWrong:  Music.Track.where(.TrackId == .TrackId).select(.Name)!;\nRight:  Music.Track.all_rows().select(.Name)!;",
         "E0322" => "Aliases that use aliases are nested too deeply. Flatten the chain.",
+        "E0307" => "In a grouped query each output row is one group, so every column must be a `.group_by(...)` key or inside an aggregate.\n\nWrong:  M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, .Name)!;\nRight:  M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n)!;\n\nThe same applies to a query that aggregates without `.group_by(...)` (it returns a single row).",
+        "E0323" => "In a query over several tables, `.Col` is ambiguous. Qualify it as `.Table.Col`, or name the tables with a lambda:\n\n    M.Track.join(M.Album).select(.Track.Name, .Album.Title)!;\n    M.Track.join(M.Album).select((t, a) => (t.Name, a.Title))!;\n\nIf a table is joined twice, only lambdas can tell the two apart.",
+        "E0324" => "After `.group_by(...)`, a `.where(...)` may refer to output columns by name, but this name is also a column of the table with a different meaning. Rename the output column with `as`.",
+        "E0325" => "Aggregates (count, sum, avg, min, max) are only allowed in `.select(...)`, in a `.where(...)` after `.group_by(...)` (HAVING), and in `.order_by(...)` after `.group_by(...)`. They cannot be nested.",
+        "E0326" => "A fn whose body ends in `!` is an exported prepared statement; it cannot be called from YQL. Put the reusable query in a fn without `!` and call it from both places.",
+        "E0327" => "The declared return type of a fn does not match its body. For an exported fn, `-> Track?` means: at most one row (`.first()`) with exactly the columns of `Track`.",
+        "E0328" => "Parameters of an exported fn are bound at run time, so they must be values (i64, String<N>, …), not queries.",
+        "E0329" => "A lambda passed to a query method takes one parameter per table in the query, in order:\n\n    M.Track.join(M.Album).where((t, a) => a.Title == \"X\")",
+        "E0330" => "Inlining aliases and fns made one statement larger than 100,000 expression nodes. This happens when an alias or fn uses a parameter several times and is nested, so its size doubles with each level. Restructure the expression.",
+        "E0331" => "With `.distinct()`, ordering by a column that is not selected has no defined result: after duplicates are removed, rows with different values of that column may have been merged. Select the ordering key too.",
         "E0501" => "The schema of a database could not be read at compile time. For sqlite, the path is resolved relative to the .yql file and the file must exist; it is opened read-only.",
         "E0502" => "A column's declared type has no YQL equivalent (see docs/SPEC.md §7). Select other columns explicitly.",
+        "E0503" => "`.join(T)` without a condition uses the foreign key between T and the query. There must be exactly one; otherwise give the condition:\n\n    M.Employee.join(M.Employee, (e, m) => e.ReportsTo == m.EmployeeId)",
+        "E0999" => "Internal compiler error: a statement produced neither SQL nor an error. This is a bug in yqlc; please report it with the source file.",
         "E0701" => "`#allow(lint, \"reason\")` requires a reason. Reasons are recorded so reviewers can audit silenced lints.",
         "E0702" => "Unknown lint name in an attribute. The lints are listed in docs/SPEC.md §13.3.",
         "E0703" => "A lint attribute without `;` applies to the next item, but no item follows. End it with `;` to apply it to the whole file.",
@@ -56,7 +70,7 @@ mod tests {
 
     #[test]
     fn every_emitted_code_is_explained() {
-        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check.rs"), include_str!("lib.rs")];
+        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("lib.rs")];
         let mut missing = Vec::new();
         for src in sources {
             let mut rest = src;

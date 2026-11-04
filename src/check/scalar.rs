@@ -1,0 +1,975 @@
+//! Scalar expressions: literals, operators, functions and methods on values.
+use super::*;
+
+impl<'p> Checker<'p, '_> {
+    /// Checks an expression that must be a scalar value. Returns None after reporting an error.
+    pub(super) fn scalar(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
+        let sp = e.span.clone();
+        match &e.kind {
+            ExprKind::Number(text) => self.number(text, &sp, false),
+            ExprKind::Str(s) => {
+                if s.contains('\0') {
+                    self.emit(Diagnostic::error("E0313", "string literals cannot contain NUL characters").primary(sp, "contains `\\0`"));
+                    return None;
+                }
+                let n = s.chars().count() as u64;
+                Some(texpr(TKind::Str(s.clone()), Ty::new(Base::Str(Some(n))), sp))
+            }
+            ExprKind::Date(s) => self.date_lit(s, sp),
+            ExprKind::Time(s) => self.time_lit(s, sp),
+            ExprKind::DateTime(s) => self.datetime_lit(s, sp),
+            ExprKind::Uuid(s) => self.uuid_lit(s, sp),
+            ExprKind::Bytes(s) => Some(texpr(TKind::Bytes(s.as_bytes().to_vec()), Ty::new(Base::Bytes), sp)),
+            ExprKind::Bool(b) => Some(texpr(TKind::Bool(*b), Ty::bool(), sp)),
+            ExprKind::Null => {
+                self.emit(
+                    Diagnostic::error("E0302", "`null` can only be used where a nullable value is expected")
+                        .primary(sp, "no nullable value is expected here")
+                        .help("to test for NULL use `.is_null()` / `.is_some()`; to replace NULL use `x ?? default`"),
+                );
+                None
+            }
+            ExprKind::Column(id) => self.column(id, &sp, row),
+            ExprKind::Unary { op, expr } => self.unary(*op, expr, sp, row),
+            ExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, sp, row),
+            ExprKind::Call { name, args } if !self.fns.contains_key(&name.name) || self.locals.contains_key(&name.name) => self.call(name, args, sp, row),
+            ExprKind::Lambda { .. } | ExprKind::Tuple(_) => {
+                self.emit(
+                    Diagnostic::error("E0312", "a lambda can only be passed directly to a query method")
+                        .primary(sp, "not allowed here")
+                        .help("e.g. `.where((t, a) => t.AlbumId == a.AlbumId)`"),
+                );
+                None
+            }
+            ExprKind::List(_) => {
+                self.emit(
+                    Diagnostic::error("E0312", "list literals can only be used with `.in([...])`")
+                        .primary(sp, "unexpected list")
+                        .help("e.g. `.TrackId.in([1, 2, 3])`"),
+                );
+                None
+            }
+            _ => match self.expr(e, row) {
+                Val::Scalar(t) => Some(t),
+                Val::Error => None,
+                Val::Query(_) | Val::Table { .. } => {
+                    self.emit(Diagnostic::error("E0312", "expected a value, found a query").primary(sp, "this is a query").note("subqueries are not supported yet"));
+                    None
+                }
+                Val::Db(name) => {
+                    self.emit(Diagnostic::error("E0312", format!("expected a value, found database `{name}`")).primary(sp, "this is a database handle"));
+                    None
+                }
+                Val::RowRef(_) => {
+                    self.emit(
+                        Diagnostic::error("E0312", "expected a value, found a whole row")
+                            .primary(sp, "this is a row")
+                            .help(format!("pick a column, e.g. `{}.Name`", self.text(&e.span))),
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    pub(super) fn number(&mut self, text: &str, sp: &Span, negated: bool) -> Option<TExpr> {
+        let (digits, suffix) = match text.find(|c: char| c.is_ascii_alphabetic()) {
+            Some(i) => (&text[..i], &text[i..]),
+            None => (text, ""),
+        };
+        let is_float = digits.contains('.');
+        let sign = if negated { "-" } else { "" };
+        match suffix {
+            "" | "i64" | "i32" if !is_float => {
+                let v: Option<i128> = digits.parse::<i128>().ok().map(|v| if negated { -v } else { v });
+                let (lo, hi, base) = if suffix == "i32" { (i32::MIN as i128, i32::MAX as i128, Base::I32) } else { (i64::MIN as i128, i64::MAX as i128, Base::I64) };
+                match v {
+                    Some(v) if v >= lo && v <= hi => Some(texpr(TKind::Int(v as i64), Ty::new(base), sp.clone())),
+                    _ => {
+                        self.emit(
+                            Diagnostic::error("E0313", format!("integer literal `{sign}{digits}` is out of range for `{base}`"))
+                                .primary(sp.clone(), format!("`{base}` holds {lo} ..= {hi}")),
+                        );
+                        None
+                    }
+                }
+            }
+            "" | "f64" => {
+                let lit = if is_float { format!("{sign}{digits}") } else { format!("{sign}{digits}.0") };
+                if !lit.parse::<f64>().is_ok_and(f64::is_finite) {
+                    self.emit(Diagnostic::error("E0313", "float literal is out of range for `f64`").primary(sp.clone(), "too large"));
+                    return None;
+                }
+                Some(texpr(TKind::Float(lit), Ty::new(Base::F64), sp.clone()))
+            }
+            "d" => Some(texpr(TKind::Decimal(format!("{sign}{digits}")), Ty::new(Base::Decimal), sp.clone())),
+            _ => {
+                self.emit(
+                    Diagnostic::error("E0313", format!("`{suffix}` suffix cannot be used on `{digits}`"))
+                        .primary(sp.clone(), "integer suffix on a fractional number")
+                        .help(format!("use `{digits}` (f64) or `{digits}d` (Decimal)")),
+                );
+                None
+            }
+        }
+    }
+
+    pub(super) fn date_parts(s: &str) -> Option<(u32, u32, u32)> {
+        let b = s.as_bytes();
+        if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+            return None;
+        }
+        let y: u32 = s[0..4].parse().ok()?;
+        let m: u32 = s[5..7].parse().ok()?;
+        let d: u32 = s[8..10].parse().ok()?;
+        if !s[0..4].bytes().all(|c| c.is_ascii_digit()) || !s[5..7].bytes().all(|c| c.is_ascii_digit()) || !s[8..10].bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+        let dim = match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+        (1..=dim).contains(&d).then_some((y, m, d))
+    }
+
+    pub(super) fn time_ok(s: &str) -> bool {
+        let (hms, frac) = match s.split_once('.') {
+            Some((a, f)) => (a, Some(f)),
+            None => (s, None),
+        };
+        let b = hms.as_bytes();
+        if b.len() != 8 || b[2] != b':' || b[5] != b':' || !hms.bytes().enumerate().all(|(i, c)| i == 2 || i == 5 || c.is_ascii_digit()) {
+            return false;
+        }
+        let h: u32 = hms[0..2].parse().unwrap_or(99);
+        let m: u32 = hms[3..5].parse().unwrap_or(99);
+        let sec: u32 = hms[6..8].parse().unwrap_or(99);
+        let frac_ok = frac.is_none_or(|f| !f.is_empty() && f.len() <= 9 && f.bytes().all(|c| c.is_ascii_digit()));
+        h < 24 && m < 60 && sec < 60 && frac_ok
+    }
+
+    pub(super) fn bad_literal(&mut self, kind: &str, sp: Span, expected: &str) -> Option<TExpr> {
+        self.emit(Diagnostic::error("E0006", format!("invalid {kind} literal")).primary(sp, format!("expected {expected}")));
+        None
+    }
+
+    pub(super) fn date_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
+        match Self::date_parts(s) {
+            Some(_) => Some(texpr(TKind::Date(s.to_string()), Ty::new(Base::Date), sp)),
+            None => self.bad_literal("date", sp, "a real calendar date as `YYYY-MM-DD`"),
+        }
+    }
+
+    /// Canonical text for a time: trailing zeros of the fraction are removed (`12:00:00.500` ->
+    /// `12:00:00.5`, `12:00:00.000` -> `12:00:00`) so equal instants compare equal as text.
+    pub(super) fn canonical_time(s: &str) -> String {
+        match s.split_once('.') {
+            Some((hms, frac)) => {
+                let f = frac.trim_end_matches('0');
+                if f.is_empty() { hms.to_string() } else { format!("{hms}.{f}") }
+            }
+            None => s.to_string(),
+        }
+    }
+
+    pub(super) fn time_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
+        if Self::time_ok(s) { Some(texpr(TKind::Time(Self::canonical_time(s)), Ty::new(Base::Time), sp)) } else { self.bad_literal("time", sp, "`HH:MM:SS` or `HH:MM:SS.fff` (24-hour)") }
+    }
+
+    pub(super) fn datetime_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
+        let ok = s.len() > 11 && matches!(s.as_bytes()[10], b'T' | b' ') && Self::date_parts(&s[..10]).is_some() && Self::time_ok(&s[11..]);
+        if ok {
+            let norm = format!("{} {}", &s[..10], Self::canonical_time(&s[11..]));
+            Some(texpr(TKind::DateTime(norm), Ty::new(Base::DateTime), sp))
+        }
+        else {
+            self.bad_literal("datetime", sp, "`YYYY-MM-DDTHH:MM:SS` (a space instead of `T` also works)")
+        }
+    }
+
+    pub(super) fn uuid_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
+        let groups: Vec<&str> = s.split('-').collect();
+        let ok = groups.len() == 5 && groups.iter().zip([8, 4, 4, 4, 12]).all(|(g, n)| g.len() == n && g.bytes().all(|c| c.is_ascii_hexdigit()));
+        if ok { Some(texpr(TKind::Uuid(s.to_string()), Ty::new(Base::Uuid), sp)) } else { self.bad_literal("uuid", sp, "`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (hex)") }
+    }
+
+    // ----- scalars ----------------------------------------------------------------------------
+
+    /// Filters and ordering keys must depend on the row; constants are mistakes (and in SQL,
+    /// `ORDER BY 1` would even mean "the first output column").
+    pub(super) fn row_dependent(&mut self, t: &TExpr, what: &str) -> bool {
+        if t.has_column() || t.has_agg() {
+            return true;
+        }
+        self.emit(
+            Diagnostic::error("E0320", format!("{what} does not depend on the row"))
+                .primary(t.span.clone(), "this is the same for every row")
+                .help("refer to a column of the row, e.g. `.Col`"),
+        );
+        false
+    }
+
+    pub(super) fn expect_bool(&mut self, t: &TExpr, what: &str) -> bool {
+        if t.ty.is_error() {
+            return false;
+        }
+        if t.ty.base != Base::Bool {
+            self.emit(Diagnostic::error("E0301", format!("{what} must be `bool`, found `{}`", t.ty)).primary(t.span.clone(), format!("this is `{}`", t.ty)));
+            return false;
+        }
+        if t.ty.nullable {
+            let sp = t.span.clone();
+            let txt = self.text(&sp).to_string();
+            self.emit(
+                Diagnostic::error("E0302", format!("{what} must be `bool`, found `bool?`"))
+                    .primary(sp.clone(), "may be NULL")
+                    .note("in SQL a NULL condition silently drops the row; YQL makes you decide")
+                    .suggest("treat NULL as false", sp, format!("({txt} ?? false)"), Applicability::MaybeIncorrect),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Reports a nullable operand where a non-null one is required.
+    pub(super) fn not_null(&mut self, t: &TExpr, ctx: &str) -> bool {
+        if !t.ty.nullable || t.ty.is_error() {
+            return true;
+        }
+        let sp = t.span.clone();
+        let txt = self.text(&sp).to_string();
+        let base = t.ty.base.clone();
+        let default = match base {
+            Base::I32 | Base::I64 => "0",
+            Base::F64 => "0.0",
+            Base::Decimal => "0d",
+            Base::Str(_) => "\"\"",
+            Base::Bool => "false",
+            _ => "<default>",
+        };
+        let app = if default == "<default>" { Applicability::HasPlaceholders } else { Applicability::MaybeIncorrect };
+        self.emit(
+            Diagnostic::error("E0302", format!("`{}` may be NULL and cannot be used {ctx}", t.ty))
+                .primary(sp.clone(), format!("this is `{}`", t.ty))
+                .note("NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL")
+                .suggest("provide a default for NULL", sp, format!("({txt} ?? {default})"), app)
+                .help("or filter NULLs out first with `.is_some()`"),
+        );
+        false
+    }
+
+    /// Suggests a typed literal when a literal's type does not match the other operand.
+    pub(super) fn literal_fix(&self, lit: &TExpr, want: &Base) -> Option<String> {
+        match (&lit.kind, want) {
+            (TKind::Int(v), Base::Decimal) => Some(format!("{v}d")),
+            (TKind::Float(f), Base::Decimal) => Some(format!("{}d", f.strip_suffix(".0").unwrap_or(f))),
+            (TKind::Int(v), Base::F64) => Some(format!("{v}.0")),
+            (TKind::Int(v), Base::I32) if i32::try_from(*v).is_ok() => Some(format!("{v}i32")),
+            (TKind::Int(v), Base::I64) => Some(v.to_string()),
+            (TKind::Decimal(d), Base::I64) if !d.contains('.') => Some(d.clone()),
+            (TKind::Decimal(d), Base::I32) if !d.contains('.') && d.parse::<i32>().is_ok() => Some(format!("{d}i32")),
+            (TKind::Decimal(d), Base::F64) => Some(if d.contains('.') { d.clone() } else { format!("{d}.0") }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn mismatch(&mut self, op: BinOp, l: &TExpr, r: &TExpr) {
+        let mut d = Diagnostic::error("E0301", format!("mismatched types: `{}` {} `{}`", l.ty, op.symbol(), r.ty))
+            .primary(r.span.clone(), format!("this is `{}`", r.ty))
+            .secondary(l.span.clone(), format!("this is `{}`", l.ty))
+            .note("YQL never converts types implicitly");
+        let fix = if is_lit(r) { self.literal_fix(r, &l.ty.base).map(|f| (r.span.clone(), f)) } else { None }
+            .or_else(|| if is_lit(l) { self.literal_fix(l, &r.ty.base).map(|f| (l.span.clone(), f)) } else { None });
+        match fix {
+            Some((s, f)) => d = d.suggest(format!("write the literal as `{f}`"), s, f, Applicability::MachineApplicable),
+            None => {
+                if l.ty.base.is_numeric() && r.ty.base.is_numeric() {
+                    let ctor = match &l.ty.base {
+                        Base::I32 => "i32",
+                        Base::I64 => "i64",
+                        Base::F64 => "f64",
+                        _ => "Decimal",
+                    };
+                    let rt = self.text(&r.span).to_string();
+                    d = d.suggest(format!("convert explicitly with `{ctor}(...)`"), r.span.clone(), format!("{ctor}({rt})"), Applicability::MaybeIncorrect);
+                }
+            }
+        }
+        self.emit(d);
+    }
+
+    /// Decimal `+ - *` on constants is computed exactly here, at every optimizer level. Decimal
+    /// arithmetic that involves a column runs in floating point on SQLite, so it gets a warning.
+    pub(super) fn decimal_arith(&mut self, e: TExpr, row: Option<&Row>) -> TExpr {
+        let TKind::Binary { op, lhs, rhs } = &e.kind else { return e };
+        if e.ty.base != Base::Decimal || !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            return e;
+        }
+        if let (TKind::Decimal(a), TKind::Decimal(b)) = (&lhs.kind, &rhs.kind) {
+            let (a, b) = (Dec::parse(a), Dec::parse(b));
+            let exact = a.zip(b).and_then(|(a, b)| match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                _ => None,
+            });
+            if let Some(v) = exact {
+                return texpr(TKind::Decimal(v.to_text()), e.ty.clone(), e.span.clone());
+            }
+        }
+        let inner_warned = |x: &TExpr| matches!(&x.kind, TKind::Binary { op, .. } if x.ty.base == Base::Decimal && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div));
+        if row.is_some_and(|r| r.sqlite) && !inner_warned(lhs) && !inner_warned(rhs) {
+            self.emit(
+                Diagnostic::lint(Lint::InexactDecimal, "this `Decimal` arithmetic is not exact on SQLite")
+                    .primary(e.span.clone(), "the result might not be the one you are expecting")
+                    .note("SQLite has no exact decimal type and computes this in floating point, e.g. 0.1 + 0.2 = 0.30000000000000004")
+                    .note("constant expressions like `0.1d + 0.2d` are computed exactly by yqlc; only values from columns are affected")
+                    .help("for money, store whole cents in an `i64` column and divide only for display")
+                    .help("compare results with a tolerance, e.g. `.between(x - 0.005d, x + 0.005d)`, instead of `==`")
+                    .help("if small rounding errors are fine here, silence this with `#allow(inexact_decimal, \"<why>\")`"),
+            );
+        }
+        e
+    }
+
+    pub(super) fn unary(&mut self, op: UnOp, inner: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        if op == UnOp::Neg
+            && let ExprKind::Number(text) = &inner.kind {
+                return self.number(text, &sp, true);
+            }
+        let t = self.scalar(inner, row)?;
+        if t.ty.is_error() {
+            return None;
+        }
+        match op {
+            UnOp::Neg => {
+                if !t.ty.base.is_numeric() {
+                    self.emit(Diagnostic::error("E0316", format!("cannot negate `{}`", t.ty)).primary(t.span.clone(), "not a number"));
+                    return None;
+                }
+                if !self.not_null(&t, "in arithmetic") {
+                    return None;
+                }
+            }
+            UnOp::Not => {
+                if !self.expect_bool(&t, "the operand of `!`") {
+                    return None;
+                }
+            }
+        }
+        let ty = t.ty.clone();
+        if let (UnOp::Neg, TKind::Decimal(d)) = (op, &t.kind)
+            && let Some(n) = Dec::parse(d).and_then(Dec::checked_neg) {
+                return Some(texpr(TKind::Decimal(n.to_text()), ty, sp));
+            }
+        if let (UnOp::Neg, TKind::Int(v)) = (op, &t.kind) {
+            let neg = v.checked_neg().filter(|n| ty.base != Base::I32 || i32::try_from(*n).is_ok());
+            return match neg {
+                Some(n) => Some(texpr(TKind::Int(n), ty, sp)),
+                None => {
+                    self.emit(Diagnostic::error("E0313", "integer overflow in constant expression").primary(sp, format!("does not fit in `{}`", ty.base)));
+                    None
+                }
+            };
+        }
+        Some(texpr(TKind::Unary { op, expr: Box::new(t) }, ty, sp))
+    }
+
+    pub(super) fn binary(&mut self, op: BinOp, le: &'p Expr, re: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        if op == BinOp::Coalesce {
+            return self.coalesce(le, re, sp, row);
+        }
+        if op.is_comparison() && matches!(op, BinOp::Eq | BinOp::Neq)
+            && let Some(d) = self.null_comparison(op, le, re, &sp) {
+                self.emit(d);
+                return None;
+            }
+        // only this comparison may use the join-key exception, never comparisons nested inside it
+        let join_row = row.filter(|r| r.on_cond).map(|r| Row { on_cond: false, ..r.clone() });
+        let operand_row = join_row.as_ref().or(row);
+        let l = self.scalar(le, operand_row);
+        let r = self.scalar(re, operand_row);
+        let (l, r) = (l?, r?);
+        if l.ty.is_error() || r.ty.is_error() {
+            return None;
+        }
+        let ty = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
+                for t in [&l, &r] {
+                    if !t.ty.base.is_numeric() {
+                        let mut d = Diagnostic::error("E0316", format!("`{}` cannot be used with `{}`", t.ty, op.symbol())).primary(t.span.clone(), "not a number");
+                        if op == BinOp::Add && l.ty.base.is_str() && r.ty.base.is_str() {
+                            let os = self.op_span(&l, &r, "+");
+                            d = d.suggest("strings are concatenated with `++`", os, "++", Applicability::MachineApplicable);
+                        }
+                        self.emit(d);
+                        return None;
+                    }
+                }
+                if !l.ty.base.same_kind(&r.ty.base) {
+                    self.mismatch(op, &l, &r);
+                    return None;
+                }
+                if matches!(op, BinOp::FloorDiv | BinOp::Mod) && !l.ty.base.is_integer() {
+                    let mut d = Diagnostic::error("E0316", format!("`{}` only works on integers, found `{}`", op.symbol(), l.ty.base)).primary(sp.clone(), "not an integer operation");
+                    if op == BinOp::FloorDiv {
+                        let os = self.op_span(&l, &r, "//");
+                        d = d.suggest("use `/` for fractional division", os, "/", Applicability::MaybeIncorrect);
+                    }
+                    self.emit(d);
+                    return None;
+                }
+                if !self.not_null(&l, "in arithmetic") | !self.not_null(&r, "in arithmetic") {
+                    return None;
+                }
+                let mut nullable = false;
+                if matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod) {
+                    let zero = match &r.kind {
+                        TKind::Float(f) | TKind::Decimal(f) => f.parse::<f64>().is_ok_and(|v| v == 0.0),
+                        _ => r.const_int() == Some(Some(0)),
+                    };
+                    if zero {
+                        self.emit(Diagnostic::error("E0317", "division by zero").primary(r.span.clone(), "this is zero"));
+                        return None;
+                    }
+                    // SQL returns NULL when dividing by zero, so a divisor that is not a known
+                    // nonzero constant makes the result nullable.
+                    nullable = !(is_lit(&r) || r.const_int().is_some());
+                }
+                // Integer constants are computed here, exactly as SQLite would, so every constant
+                // expression is a literal afterwards (and overflow is an error, not a silent
+                // switch to floating point).
+                if let (TKind::Int(a), TKind::Int(b)) = (&l.kind, &r.kind) {
+                    let v = crate::optimizer::fold_int(op, *a, *b).filter(|v| l.ty.base != Base::I32 || i32::try_from(*v).is_ok());
+                    return match v {
+                        Some(v) => Some(texpr(TKind::Int(v), Ty::new(l.ty.base.clone()), sp)),
+                        None => {
+                            self.emit(Diagnostic::error("E0313", "integer overflow in constant expression").primary(sp, format!("does not fit in `{}`", l.ty.base)));
+                            None
+                        }
+                    };
+                }
+                Ty { base: l.ty.base.clone(), nullable }
+            }
+            BinOp::Concat => {
+                for t in [&l, &r] {
+                    if !t.ty.base.is_str() {
+                        self.emit(
+                            Diagnostic::error("E0316", format!("`++` concatenates strings, found `{}`", t.ty))
+                                .primary(t.span.clone(), "not a string")
+                                .help("convert it first with `String(...)`"),
+                        );
+                        return None;
+                    }
+                }
+                if !self.not_null(&l, "in `++`") | !self.not_null(&r, "in `++`") {
+                    return None;
+                }
+                let len = match (&l.ty.base, &r.ty.base) {
+                    (Base::Str(Some(a)), Base::Str(Some(b))) => a.checked_add(*b),
+                    _ => None,
+                };
+                Ty::new(Base::Str(len))
+            }
+            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
+                if !l.ty.base.same_kind(&r.ty.base) {
+                    self.mismatch(op, &l, &r);
+                    return None;
+                }
+                let ordering = !matches!(op, BinOp::Eq | BinOp::Neq);
+                if ordering && !l.ty.base.is_orderable() {
+                    self.emit(
+                        Diagnostic::error("E0316", format!("`{}` cannot be compared with `{}`", l.ty.base, op.symbol()))
+                            .primary(sp.clone(), "not orderable")
+                            .note("only numbers, strings, dates and times can be ordered"),
+                    );
+                    return None;
+                }
+                if l.ty.base == Base::Json {
+                    self.emit(Diagnostic::error("E0316", "`Json` values cannot be compared").primary(sp.clone(), "comparison of Json"));
+                    return None;
+                }
+                let join_key = op == BinOp::Eq && row.is_some_and(|r| r.on_cond) && matches!(l.kind, TKind::Column { .. }) && matches!(r.kind, TKind::Column { .. });
+                if !join_key && (!self.not_null(&l, "in a comparison") | !self.not_null(&r, "in a comparison")) {
+                    return None;
+                }
+                if !ordering && l.ty.base == Base::F64 {
+                    self.emit(
+                        Diagnostic::lint(Lint::FloatEquality, format!("comparing `f64` values with `{}`", op.symbol()))
+                            .primary(sp.clone(), "floating point values are rarely exactly equal")
+                            .help("compare with a tolerance, e.g. `abs(a - b) < 0.000001`, or use `Decimal`"),
+                    );
+                }
+                Ty::bool()
+            }
+            BinOp::And | BinOp::Or => {
+                let what = if op == BinOp::And { "an operand of `&&`" } else { "an operand of `||`" };
+                if !self.expect_bool(&l, what) | !self.expect_bool(&r, what) {
+                    return None;
+                }
+                Ty::bool()
+            }
+            BinOp::Coalesce => unreachable!("handled above"),
+        };
+        let e = texpr(TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, sp);
+        Some(self.decimal_arith(e, row))
+    }
+
+    /// Span of the operator token between two operands (for fix-its).
+    pub(super) fn op_span(&self, l: &TExpr, r: &TExpr, op: &str) -> Span {
+        let between = self.text(&(l.span.end..r.span.start));
+        match between.find(op) {
+            Some(i) => l.span.end + i..l.span.end + i + op.len(),
+            None => l.span.end..r.span.start,
+        }
+    }
+
+    pub(super) fn null_comparison(&self, op: BinOp, le: &Expr, re: &Expr, sp: &Span) -> Option<Diagnostic> {
+        let other = match (&le.kind, &re.kind) {
+            (_, ExprKind::Null) => le,
+            (ExprKind::Null, _) => re,
+            _ => return None,
+        };
+        let txt = self.text(&other.span);
+        let txt = if is_atomic_syntax(other) { txt.to_string() } else { format!("({txt})") };
+        let (method, means) = if op == BinOp::Eq { ("is_null", "is NULL") } else { ("is_some", "is not NULL") };
+        Some(
+            Diagnostic::error("E0302", format!("comparing with `null` using `{}`", op.symbol()))
+                .primary(sp.clone(), "in SQL this is never true")
+                .suggest(format!("to check whether the value {means}, use `.{method}()`"), sp.clone(), format!("{txt}.{method}()"), Applicability::MachineApplicable),
+        )
+    }
+
+    pub(super) fn coalesce(&mut self, le: &'p Expr, re: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        if matches!(re.kind, ExprKind::Null) {
+            self.emit(Diagnostic::error("E0302", "`?? null` has no effect").primary(re.span.clone(), "the default is NULL").help("remove `?? null`"));
+            return None;
+        }
+        let l = self.scalar(le, row);
+        let r = self.scalar(re, row);
+        let (l, r) = (l?, r?);
+        if l.ty.is_error() || r.ty.is_error() {
+            return None;
+        }
+        if !l.ty.base.same_kind(&r.ty.base) {
+            self.mismatch(BinOp::Coalesce, &l, &r);
+            return None;
+        }
+        if !l.ty.nullable {
+            let os = self.op_span(&l, &r, "??");
+            self.emit(
+                Diagnostic::lint(Lint::UselessDefault, format!("`??` on a value that is never NULL (`{}`)", l.ty))
+                    .primary(l.span.clone(), "this can never be NULL")
+                    .suggest("remove the default", os.start..r.span.end, "", Applicability::MachineApplicable),
+            );
+        }
+        let base = match (&l.ty.base, &r.ty.base) {
+            (Base::Str(Some(a)), Base::Str(Some(b))) => Base::Str(Some(*a.max(b))),
+            (Base::Str(_), Base::Str(_)) => Base::Str(None),
+            (b, _) => b.clone(),
+        };
+        let ty = Ty { base, nullable: r.ty.nullable };
+        Some(texpr(TKind::Binary { op: BinOp::Coalesce, lhs: Box::new(l), rhs: Box::new(r) }, ty, sp))
+    }
+
+    pub(super) fn call(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let n = name.name.as_str();
+        if AGGREGATES.contains(&n) {
+            return self.aggregate(name, args, sp, row);
+        }
+        if !FUNCTIONS.contains(&n) {
+            if FUTURE_FUNCTIONS.contains(&n) {
+                self.emit(Diagnostic::error("E0110", format!("`{n}(...)` is not supported yet")).primary(name.span.clone(), "planned for a later milestone"));
+            }
+            else {
+                let mut d = Diagnostic::error("E0203", format!("cannot find function `{n}`")).primary(name.span.clone(), "unknown function");
+                if let Some(s) = did_you_mean(n, FUNCTIONS.iter().copied()) {
+                    d = d.suggest(format!("did you mean `{s}`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
+                }
+                self.emit(d);
+            }
+            return None;
+        }
+        if !self.no_as(name, args) || !self.arg_count(name, args, 1, &sp) {
+            return None;
+        }
+        let t = self.scalar(&args[0].expr, row)?;
+        if t.ty.is_error() {
+            return None;
+        }
+        if n == "abs" {
+            if !t.ty.base.is_numeric() {
+                self.emit(Diagnostic::error("E0316", format!("`abs` needs a number, found `{}`", t.ty)).primary(t.span.clone(), "not a number"));
+                return None;
+            }
+            if !self.not_null(&t, "in `abs`") {
+                return None;
+            }
+            let min = if t.ty.base == Base::I32 { i64::from(i32::MIN) } else { i64::MIN };
+            if t.const_int() == Some(Some(min)) {
+                self.emit(Diagnostic::error("E0313", "integer overflow in constant expression").primary(sp, format!("`abs` of the smallest `{}` does not fit", t.ty.base)));
+                return None;
+            }
+            let ty = t.ty.clone();
+            return Some(texpr(TKind::Func { func: Func::Abs, args: vec![t] }, ty, sp));
+        }
+        let to = match n {
+            "i32" => Base::I32,
+            "i64" => Base::I64,
+            "f64" => Base::F64,
+            "Decimal" => Base::Decimal,
+            _ => Base::Str(None),
+        };
+        if t.ty.base.same_kind(&to) {
+            let inner = self.text(&args[0].expr.span).to_string();
+            let inner = if is_atomic_syntax(&args[0].expr) { inner } else { format!("({inner})") };
+            self.emit(
+                Diagnostic::error("E0319", format!("`{}` is already `{}`", self.text(&args[0].expr.span), t.ty.base))
+                    .primary(sp.clone(), "redundant conversion")
+                    .suggest("remove the conversion", sp, inner, Applicability::MachineApplicable),
+            );
+            return None;
+        }
+        let from = &t.ty.base;
+        let allowed = match &to {
+            Base::Str(_) => !matches!(from, Base::Bytes | Base::Json | Base::Bool),
+            Base::I32 => false,
+            _ => from.is_numeric(),
+        };
+        if !allowed {
+            let why = match (&to, from) {
+                (Base::I32, _) => "narrowing to `i32` is not supported yet: SQLite cannot detect the overflow",
+                (_, Base::Str(_)) => "parsing strings into numbers is not supported: SQLite silently turns invalid text into 0",
+                _ => "these types cannot be converted",
+            };
+            self.emit(Diagnostic::error("E0316", format!("cannot convert `{}` to `{to}`", t.ty)).primary(sp, "unsupported conversion").note(why));
+            return None;
+        }
+        let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
+        Some(texpr(TKind::Cast { expr: Box::new(t), to }, ty, sp))
+    }
+
+    pub(super) fn aggregate(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let n = name.name.as_str();
+        let Some(row) = row else {
+            self.emit(
+                Diagnostic::error("E0325", format!("`{n}(...)` needs rows to aggregate"))
+                    .primary(sp, "aggregate outside of a query")
+                    .help("use aggregates in `.select(...)`, e.g. `.select(count() as n)`"),
+            );
+            return None;
+        };
+        if let AggCtx::Forbidden(why) = row.agg {
+            self.emit(Diagnostic::error("E0325", format!("aggregate `{n}(...)` is not allowed {why}")).primary(sp, "aggregate here").help("aggregates belong in `.select(...)`, in a `.where(...)` after `.group_by(...)`, or in `.order_by(...)` after `.group_by(...)`"));
+            return None;
+        }
+        if !self.no_as(name, args) {
+            return None;
+        }
+        let func = match n {
+            "count" => AggFunc::Count,
+            "sum" => AggFunc::Sum,
+            "avg" => AggFunc::Avg,
+            "min" => AggFunc::Min,
+            _ => AggFunc::Max,
+        };
+        if func == AggFunc::Count && args.is_empty() {
+            return Some(texpr(TKind::Agg { func, arg: None }, Ty::new(Base::I64), sp));
+        }
+        if !self.arg_count(name, args, 1, &sp) {
+            return None;
+        }
+        let mut inner = row.clone();
+        inner.agg = AggCtx::Forbidden("inside another aggregate");
+        let a = self.scalar(&args[0].expr, Some(&inner))?;
+        if a.ty.is_error() || !self.row_dependent(&a, &format!("the argument of `{n}`")) {
+            return None;
+        }
+        // In a group every aggregate sees at least one row; over a whole (possibly empty) table
+        // `sum`, `avg`, `min` and `max` return NULL when there are no rows.
+        let nullable = a.ty.nullable || row.agg == AggCtx::Whole;
+        let base = match func {
+            AggFunc::Count => {
+                if a.ty.nullable {
+                    self.emit(
+                        Diagnostic::lint(Lint::CountNullable, format!("`count({})` skips NULL values", self.text(&args[0].expr.span)))
+                            .primary(a.span.clone(), format!("this is `{}`", a.ty))
+                            .help("to count rows, use `count()`")
+                            .help("if counting the non-NULL values is intended (e.g. matches of a `left_join`), say so with `#allow(count_nullable, \"<why>\")`"),
+                    );
+                }
+                if a.ty.base == Base::Json {
+                    self.emit(Diagnostic::error("E0316", "`Json` values cannot be counted").primary(a.span.clone(), "Json"));
+                    return None;
+                }
+                return Some(texpr(TKind::Agg { func, arg: Some(Box::new(a)) }, Ty::new(Base::I64), sp));
+            }
+            AggFunc::Sum | AggFunc::Avg => {
+                if !a.ty.base.is_numeric() {
+                    self.emit(Diagnostic::error("E0316", format!("`{n}` needs numbers, found `{}`", a.ty)).primary(a.span.clone(), "not a number"));
+                    return None;
+                }
+                if a.ty.base == Base::Decimal && row.sqlite {
+                    self.emit(
+                        Diagnostic::lint(Lint::InexactDecimal, format!("`{n}` of `Decimal` values is not exact on SQLite"))
+                            .primary(sp.clone(), "the result might not be the one you are expecting")
+                            .note("SQLite has no exact decimal type and adds these in floating point")
+                            .help("for money, store whole cents in an `i64` column and divide only for display")
+                            .help("if small rounding errors are fine here, silence this with `#allow(inexact_decimal, \"<why>\")`"),
+                    );
+                }
+                match (func, &a.ty.base) {
+                    (AggFunc::Avg, Base::I32 | Base::I64 | Base::F64) => Base::F64,
+                    (AggFunc::Sum, Base::I32) => Base::I64,
+                    (_, b) => b.clone(),
+                }
+            }
+            _ => {
+                if !a.ty.base.is_orderable() {
+                    self.emit(Diagnostic::error("E0316", format!("`{n}` needs orderable values, found `{}`", a.ty)).primary(a.span.clone(), "not orderable"));
+                    return None;
+                }
+                a.ty.base.clone()
+            }
+        };
+        Some(texpr(TKind::Agg { func, arg: Some(Box::new(a)) }, Ty { base, nullable }, sp))
+    }
+
+    pub(super) fn scalar_method(&mut self, t: TExpr, name: &Ident, args: &'p [Arg], whole: &'p Expr, row: Option<&Row>) -> Val {
+        match self.scalar_method_inner(t, name, args, whole, row) {
+            Some(t) => Val::Scalar(t),
+            None => Val::Error,
+        }
+    }
+
+    pub(super) fn scalar_method_inner(&mut self, t: TExpr, name: &Ident, args: &'p [Arg], whole: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
+        let m = name.name.as_str();
+        let sp = whole.span.clone();
+        if t.ty.is_error() {
+            return None;
+        }
+        if !SCALAR_METHODS.contains(&m) {
+            if m == "desc" || m == "asc" {
+                self.emit(Diagnostic::error("E0312", format!("`.{m}()` can only be used inside `.order_by(...)`")).primary(name.span.clone(), "not in an ordering"));
+            }
+            else if FUTURE_SCALAR_METHODS.contains(&m) {
+                self.emit(Diagnostic::error("E0110", format!("`.{m}()` is not supported yet")).primary(name.span.clone(), "planned for a later milestone"));
+            }
+            else if m == "unwrap" || m == "expect" {
+                self.emit(
+                    Diagnostic::error("E0206", format!("there is no `.{m}()` in YQL"))
+                        .primary(name.span.clone(), "nullable values cannot be unwrapped")
+                        .help("use `x ?? default`, or filter with `.is_some()` first"),
+                );
+            }
+            else {
+                let mut d = Diagnostic::error("E0206", format!("`{}` has no method `{m}`", t.ty)).primary(name.span.clone(), "unknown method");
+                if let Some(s) = did_you_mean(m, SCALAR_METHODS.iter().copied()) {
+                    d = d.suggest(format!("did you mean `.{s}()`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
+                }
+                else if QUERY_METHODS.contains(&m) {
+                    d = d.help(format!("`.{m}()` is a query method, but this is a value"));
+                }
+                self.emit(d);
+            }
+            return None;
+        }
+        if !self.no_as(name, args) {
+            return None;
+        }
+        let call = whole.span.clone();
+        let want_str = |s: &mut Self, t: &TExpr| -> bool {
+            if t.ty.base.is_str() {
+                true
+            }
+            else {
+                s.emit(Diagnostic::error("E0316", format!("`.{m}()` works on strings, found `{}`", t.ty)).primary(t.span.clone(), "not a string"));
+                false
+            }
+        };
+        match m {
+            "is_null" | "is_some" => {
+                if !self.arg_count(name, args, 0, &call) {
+                    return None;
+                }
+                if !t.ty.nullable {
+                    self.emit(
+                        Diagnostic::lint(Lint::UselessNullCheck, format!("`.{m}()` on a value that is never NULL (`{}`)", t.ty))
+                            .primary(t.span.clone(), "this can never be NULL")
+                            .note(format!("the check is always {}", if m == "is_null" { "false" } else { "true" })),
+                    );
+                }
+                Some(texpr(TKind::IsNull { expr: Box::new(t), negated: m == "is_some" }, Ty::bool(), sp))
+            }
+            "len" | "lower" | "upper" | "trim" => {
+                if !self.arg_count(name, args, 0, &call) || !want_str(self, &t) || !self.not_null(&t, &format!("with `.{m}()`")) {
+                    return None;
+                }
+                let ascii_literal = matches!(&t.kind, TKind::Str(v) if v.is_ascii());
+                if matches!(m, "lower" | "upper") && row.is_some_and(|r| r.sqlite) && !ascii_literal {
+                    self.emit(
+                        Diagnostic::lint(Lint::AsciiCaseMapping, format!("`.{m}()` only changes ASCII letters on SQLite"))
+                            .primary(name.span.clone(), "non-ASCII letters are left unchanged")
+                            .note(format!("on SQLite, `\"É\".{m}()` keeps `É` as it is, unlike Postgres and MySQL"))
+                            .help("if the text is ASCII-only, silence this with `#allow(ascii_case_mapping, \"<why>\")`"),
+                    );
+                }
+                let (func, ty) = match m {
+                    "len" => (Func::Length, Ty::new(Base::I64)),
+                    "lower" => (Func::Lower, t.ty.clone()),
+                    "upper" => (Func::Upper, t.ty.clone()),
+                    _ => (Func::Trim, t.ty.clone()),
+                };
+                Some(texpr(TKind::Func { func, args: vec![t] }, ty, sp))
+            }
+            "contains" | "starts_with" | "ends_with" => {
+                if !self.arg_count(name, args, 1, &call) || !want_str(self, &t) || !self.not_null(&t, &format!("with `.{m}()`")) {
+                    return None;
+                }
+                let p = self.scalar(&args[0].expr, row)?;
+                if p.ty.is_error() || !want_str(self, &p) || !self.not_null(&p, &format!("as the argument of `.{m}()`")) {
+                    return None;
+                }
+                let kind = match m {
+                    "contains" => StrMatch::Contains,
+                    "starts_with" => StrMatch::StartsWith,
+                    _ => StrMatch::EndsWith,
+                };
+                Some(texpr(TKind::StrMatch { kind, expr: Box::new(t), pat: Box::new(p) }, Ty::bool(), sp))
+            }
+            "like" => {
+                if !self.arg_count(name, args, 1, &call) || !want_str(self, &t) || !self.not_null(&t, "with `.like()`") {
+                    return None;
+                }
+                let p = self.scalar(&args[0].expr, row)?;
+                let TKind::Str(pattern) = &p.kind else {
+                    if !p.ty.is_error() {
+                        self.emit(
+                            Diagnostic::error("E0110", "`.like()` with a non-literal pattern is not supported yet")
+                                .primary(p.span.clone(), "expected a string literal")
+                                .help("use `.contains(...)`, `.starts_with(...)` or `.ends_with(...)`; they escape their argument"),
+                        );
+                    }
+                    return None;
+                };
+                if let Some(bad) = like_pattern_error(pattern) {
+                    self.emit(Diagnostic::error("E0006", "invalid like pattern").primary(p.span.clone(), bad).note("in patterns `%` matches any text, `_` one character, and `\\` escapes `%`, `_` or `\\`"));
+                    return None;
+                }
+                Some(texpr(TKind::Like { expr: Box::new(t), pattern: pattern.clone() }, Ty::bool(), sp))
+            }
+            "truncate" => {
+                if !self.arg_count(name, args, 1, &call) || !want_str(self, &t) || !self.not_null(&t, "with `.truncate()`") {
+                    return None;
+                }
+                let n = self.count_lit(&args[0].expr, row)?;
+                let len = n as u64;
+                Some(texpr(TKind::Truncate { expr: Box::new(t), len }, Ty::new(Base::Str(Some(len))), sp))
+            }
+            "in" => {
+                if !self.arg_count(name, args, 1, &call) || !self.not_null(&t, "with `.in()`") {
+                    return None;
+                }
+                let ExprKind::List(items) = &args[0].expr.kind else {
+                    self.emit(
+                        Diagnostic::error("E0110", "`.in(...)` only accepts a list literal for now")
+                            .primary(args[0].expr.span.clone(), "expected `[a, b, ...]`")
+                            .note("subqueries are planned for a later milestone"),
+                    );
+                    return None;
+                };
+                if items.is_empty() {
+                    self.emit(Diagnostic::error("E0318", "`.in([])` with an empty list is always false").primary(args[0].expr.span.clone(), "empty list"));
+                    return None;
+                }
+                if t.ty.base == Base::Json {
+                    self.emit(Diagnostic::error("E0316", "`Json` values cannot be compared").primary(t.span.clone(), "Json"));
+                    return None;
+                }
+                let mut out = Vec::new();
+                let mut ok = true;
+                for it in items {
+                    let Some(v) = self.scalar(it, row) else {
+                        ok = false;
+                        continue;
+                    };
+                    if v.ty.is_error() {
+                        ok = false;
+                    }
+                    else if !v.ty.base.same_kind(&t.ty.base) {
+                        self.mismatch(BinOp::Eq, &t, &v);
+                        ok = false;
+                    }
+                    else if !self.not_null(&v, "in an `.in([...])` list") {
+                        ok = false;
+                    }
+                    else {
+                        out.push(v);
+                    }
+                }
+                if !ok {
+                    return None;
+                }
+                if t.ty.base == Base::F64 {
+                    self.emit(
+                        Diagnostic::lint(Lint::FloatEquality, "comparing `f64` values with `.in([...])`")
+                            .primary(sp.clone(), "floating point values are rarely exactly equal")
+                            .help("use `Decimal`, or compare ranges with `.between(lo, hi)`"),
+                    );
+                }
+                Some(texpr(TKind::InList { expr: Box::new(t), items: out }, Ty::bool(), sp))
+            }
+            "between" => {
+                if !self.arg_count(name, args, 2, &call) {
+                    return None;
+                }
+                let lo = self.scalar(&args[0].expr, row);
+                let hi = self.scalar(&args[1].expr, row);
+                let (lo, hi) = (lo?, hi?);
+                if lo.ty.is_error() || hi.ty.is_error() {
+                    return None;
+                }
+                if !t.ty.base.is_orderable() {
+                    self.emit(Diagnostic::error("E0316", format!("`{}` is not orderable", t.ty)).primary(t.span.clone(), "cannot use `.between()`"));
+                    return None;
+                }
+                for b in [&lo, &hi] {
+                    if !b.ty.base.same_kind(&t.ty.base) {
+                        self.mismatch(BinOp::Gte, &t, b);
+                        return None;
+                    }
+                }
+                if !self.not_null(&t, "with `.between()`") | !self.not_null(&lo, "as a bound") | !self.not_null(&hi, "as a bound") {
+                    return None;
+                }
+                Some(texpr(TKind::Between { expr: Box::new(t), lo: Box::new(lo), hi: Box::new(hi) }, Ty::bool(), sp))
+            }
+            _ => unreachable!("checked against SCALAR_METHODS"),
+        }
+    }
+}
+
+/// Syntax that binds tighter than any operator, so it can be used as an operand without parentheses.
+pub(super) fn is_atomic_syntax(e: &Expr) -> bool {
+    !matches!(e.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. })
+}
+
+/// Validates a YQL like pattern: `\` may only escape `%`, `_` or `\`.
+pub fn like_pattern_error(p: &str) -> Option<String> {
+    let mut it = p.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('%' | '_' | '\\') => {}
+                Some(o) => return Some(format!("`\\{o}` is not a valid escape")),
+                None => return Some("pattern ends with a lone `\\`".to_string()),
+            }
+        }
+    }
+    None
+}
+

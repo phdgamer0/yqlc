@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::diag::{Applicability, Diagnostic, Span};
-use crate::tokenizer::{Token, TokenType as T};
+use crate::tokenizer::{DocComment, Token, TokenType as T};
 
 /// Maximum depth of an expression tree (nesting plus operator/method chain length). Later passes
 /// recurse over expressions, so this bounds their stack use.
@@ -13,6 +13,12 @@ pub struct Parser<'a> {
     /// Byte offsets of lexer errors; parse errors in the same statement are follow-on noise.
     lex_errors: Vec<usize>,
     stmt_start: usize,
+    docs: Vec<DocComment>,
+    /// End of the previous item; doc comments between it and a `fn` belong to the `fn`.
+    last_item_end: usize,
+    /// Position of a `>=` token whose `>` closed a generic type, leaving its `=` unconsumed
+    /// (`fn f() -> String<5> = …` lexes as `String < 5 >= …`).
+    split_gte: Option<usize>,
     pub diags: Vec<Diagnostic>,
 }
 
@@ -60,7 +66,7 @@ const PREFIX_BP: u8 = 13;
 
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Token], lex_errors: Vec<usize>) -> Self {
-        Self { toks, pos: 0, depth: 0, lex_errors, stmt_start: 0, diags: Vec::new() }
+        Self { toks, pos: 0, depth: 0, lex_errors, stmt_start: 0, docs: Vec::new(), last_item_end: 0, split_gte: None, diags: Vec::new() }
     }
 
     fn err(&mut self, d: Diagnostic) {
@@ -197,16 +203,20 @@ impl<'a> Parser<'a> {
         while !self.at(T::Eof) {
             let start = self.peek().span.start;
             self.stmt_start = start;
+            self.depth = 0;
+            self.split_gte = None;
             match self.item(&mut pending) {
                 Ok(Some(kind)) => {
                     let span = start..self.prev_end();
                     let attrs = std::mem::take(&mut pending);
                     items.push(Item { attrs, kind, span });
+                    self.last_item_end = self.prev_end();
                 }
                 Ok(None) => {}
                 Err(Reported) => {
                     pending.clear();
                     self.recover();
+                    self.last_item_end = self.prev_end();
                 }
             }
         }
@@ -242,7 +252,8 @@ impl<'a> Parser<'a> {
                 self.expect_semi()?;
                 Ok(Some(ItemKind::Alias { name, value }))
             }
-            T::Fn | T::Let | T::Use | T::Type | T::Tx | T::Create | T::Rec => {
+            T::Fn => self.fn_item().map(Some),
+            T::Let | T::Use | T::Type | T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
                 self.unsupported(span, &format!("`{}`", t.value));
                 self.bump();
@@ -498,9 +509,11 @@ impl<'a> Parser<'a> {
                 Ok(Expr { kind: ExprKind::Column(name), span })
             }
             T::Identifier if self.peek_at(1).token_type == T::FatArrow => {
-                let s = t.span.start..self.peek_at(1).span.end;
-                self.unsupported(s, "lambda syntax (`x => …`)");
-                Err(Reported)
+                let start = t.span.start;
+                let p = Ident { name: v, span: t.span.clone() };
+                self.bump();
+                self.bump();
+                self.lambda(start, vec![p])
             }
             T::Identifier if v == "raw" && self.peek_at(1).token_type == T::Lt => {
                 let s = t.span.clone();
@@ -522,9 +535,17 @@ impl<'a> Parser<'a> {
             }
             T::Lpar => {
                 if self.looks_like_lambda() {
-                    let s = t.span.clone();
-                    self.unsupported(s, "lambda syntax (`(a, b) => …`)");
-                    return Err(Reported);
+                    let start = self.bump().span.start;
+                    let mut params = Vec::new();
+                    while !self.at(T::Rpar) {
+                        params.push(self.ident("a lambda parameter name")?);
+                        if !self.eat(T::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(T::Rpar, "`)`")?;
+                    self.expect(T::FatArrow, "`=>`")?;
+                    return self.lambda(start, params);
                 }
                 let start = self.bump().span.start;
                 let inner = self.expr(0)?;
@@ -560,6 +581,158 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses a lambda body after `=>`. A parenthesized list with several elements (or an `as`)
+    /// is a tuple; a single parenthesized expression continues as a normal expression.
+    fn lambda(&mut self, start: usize, params: Vec<Ident>) -> PResult<Expr> {
+        self.deeper()?;
+        let body = if self.at(T::Lpar) && !self.looks_like_lambda() {
+            let open = self.bump().span.start;
+            let mut items = Vec::new();
+            while !self.at(T::Rpar) {
+                let expr = self.expr(0)?;
+                let alias = if self.eat(T::As) { Some(self.member_name()?) } else { None };
+                items.push(Arg { expr, alias });
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            self.expect(T::Rpar, "`,` or `)`")?;
+            let span = open..self.prev_end();
+            if items.len() == 1 && items[0].alias.is_none() {
+                let inner = items.pop().expect("one item").expr;
+                let paren = Expr { kind: ExprKind::Paren(Box::new(inner)), span };
+                self.chain(paren, 0)?
+            }
+            else {
+                Expr { kind: ExprKind::Tuple(items), span }
+            }
+        }
+        else {
+            self.expr(0)?
+        };
+        let span = start..body.span.end;
+        Ok(Expr { kind: ExprKind::Lambda { params, body: Box::new(body) }, span })
+    }
+
+    /// `fn name(p: T, …) [-> T] = body [!];`  or  `fn name(…) [-> T] { alias a = …; body [!] [;] }`
+    fn fn_item(&mut self) -> PResult<ItemKind> {
+        let fn_start = self.bump().span.start;
+        let doc: Vec<&str> = self.docs.iter().filter(|d| d.span.start >= self.last_item_end && d.span.end <= fn_start).map(|d| d.text.as_str()).collect();
+        let doc = if doc.is_empty() { None } else { Some(doc.join("\n")) };
+        let name = self.ident("a function name")?;
+        self.expect(T::Lpar, "`(`")?;
+        let mut params = Vec::new();
+        while !self.at(T::Rpar) {
+            let pname = self.ident("a parameter name")?;
+            self.expect(T::Colon, "`:` and a type")?;
+            let ty = self.ty()?;
+            params.push(Param { name: pname, ty });
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::Rpar, "`,` or `)`")?;
+        let ret = if self.eat(T::Arrow) { Some(self.ty()?) } else { None };
+        let mut locals = Vec::new();
+        let (body, bang);
+        if self.eat_assign() {
+            body = self.expr(0)?;
+            bang = if self.at(T::Bang) { Some(self.bump().span.clone()) } else { None };
+            self.expect_semi()?;
+        }
+        else if self.eat(T::LBrace) {
+            loop {
+                if self.at(T::Alias) {
+                    self.bump();
+                    let n = self.ident("an alias name")?;
+                    self.expect(T::Assign, "`=`")?;
+                    let v = self.expr(0)?;
+                    self.expect_semi()?;
+                    locals.push((n, v));
+                }
+                else if self.at(T::Let) {
+                    let s = self.peek().span.clone();
+                    self.unsupported(s, "`let` (CTEs)");
+                    return Err(Reported);
+                }
+                else {
+                    break;
+                }
+            }
+            body = self.expr(0)?;
+            bang = if self.at(T::Bang) { Some(self.bump().span.clone()) } else { None };
+            self.eat(T::Semicolon);
+            self.expect(T::RBrace, "`}` closing the function body")?;
+        }
+        else {
+            self.error_expected("`=` or `{` starting the function body");
+            return Err(Reported);
+        }
+        Ok(ItemKind::Fn(FnDef { name, params, ret, locals, body, bang, doc }))
+    }
+
+    /// Accepts `=`, including the `=` half of a `>=` that closed a generic type.
+    fn eat_assign(&mut self) -> bool {
+        if self.split_gte.is_some() && self.split_gte == Some(self.pos.wrapping_sub(1)) {
+            self.split_gte = None;
+            return true;
+        }
+        self.eat(T::Assign)
+    }
+
+    /// A type: `i64`, `String<200>`, `Track?`, `Query<Music.Track>`.
+    fn ty(&mut self) -> PResult<TypeExpr> {
+        let saved = self.depth;
+        let r = self.deeper().and_then(|()| self.ty_inner());
+        self.depth = saved;
+        r
+    }
+
+    fn ty_inner(&mut self) -> PResult<TypeExpr> {
+        let start = self.peek().span.start;
+        let mut path = vec![self.ident("a type name")?];
+        while self.at(T::Dot) {
+            self.bump();
+            path.push(self.member_name()?);
+        }
+        let mut args = Vec::new();
+        if self.eat(T::Lt) {
+            loop {
+                if self.at(T::Number) {
+                    let t = self.bump();
+                    match t.value.parse::<u64>() {
+                        Ok(n) => args.push(TypeArg::Num(n, t.span.clone())),
+                        Err(_) => {
+                            self.err(Diagnostic::error("E0101", "expected a whole number in a type").primary(t.span.clone(), "not a length"));
+                            return Err(Reported);
+                        }
+                    }
+                }
+                else {
+                    args.push(TypeArg::Ty(self.ty()?));
+                }
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            if self.at(T::Gte) {
+                self.split_gte = Some(self.pos);
+                self.bump();
+            }
+            else {
+                self.expect(T::Gt, "`>`")?;
+            }
+        }
+        // after a split `>=`, the type ends at the `>`
+        let end = match self.split_gte {
+            Some(p) if p + 1 == self.pos => self.toks[p].span.start + 1,
+            _ => self.prev_end(),
+        };
+        let nullable = self.split_gte.is_none() && self.eat(T::Question);
+        let end = if nullable { self.prev_end() } else { end };
+        Ok(TypeExpr { path, args, nullable, span: start..end })
+    }
+
     /// `x =>` or `(a, b) =>` / `() =>`
     fn looks_like_lambda(&self) -> bool {
         let mut k = 1;
@@ -575,8 +748,9 @@ impl<'a> Parser<'a> {
 }
 
 /// `lex_errors`: byte offsets of lexer errors, used to suppress follow-on parse errors.
-pub fn parse(toks: &[Token], lex_errors: Vec<usize>) -> (Program, Vec<Diagnostic>) {
+pub fn parse(toks: &[Token], lex_errors: Vec<usize>, docs: Vec<DocComment>) -> (Program, Vec<Diagnostic>) {
     let mut p = Parser::new(toks, lex_errors);
+    p.docs = docs;
     let prog = p.parse_program();
     (prog, p.diags)
 }
@@ -589,14 +763,14 @@ mod tests {
     fn parse_ok(src: &str) -> Program {
         let lx = tokenize_str(src);
         assert!(lx.diags.is_empty());
-        let (p, d) = parse(&lx.tokens, Vec::new());
+        let (p, d) = parse(&lx.tokens, Vec::new(), lx.docs.clone());
         assert!(d.is_empty(), "unexpected: {d:?}");
         p
     }
 
     fn parse_codes(src: &str) -> Vec<String> {
         let lx = tokenize_str(src);
-        let (_, d) = parse(&lx.tokens, Vec::new());
+        let (_, d) = parse(&lx.tokens, Vec::new(), lx.docs.clone());
         d.iter().map(|d| d.code_str()).collect()
     }
 
@@ -683,7 +857,7 @@ mod tests {
     #[test]
     fn missing_semicolon_gets_fix() {
         let lx = tokenize_str("a!\nb!;");
-        let (_, d) = parse(&lx.tokens, Vec::new());
+        let (_, d) = parse(&lx.tokens, Vec::new(), lx.docs.clone());
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].helps[0].suggestion.as_ref().unwrap().replacement, ";");
     }
@@ -697,9 +871,38 @@ mod tests {
 
     #[test]
     fn unsupported_features() {
-        assert_eq!(parse_codes("fn f() = 1;"), vec!["E0110"]);
-        assert_eq!(parse_codes("q.where((t) => t.x)!;"), vec!["E0110"]);
+        assert_eq!(parse_codes("let x = 1;"), vec!["E0110"]);
         assert_eq!(parse_codes("#impact on;"), vec!["E0110"]);
+    }
+
+    #[test]
+    fn fn_items() {
+        let p = parse_ok("--- Finds a track.\nfn track_by_id(id: i64) -> Track? = M.Track.where(.TrackId == id).all_cols().first()!;");
+        let ItemKind::Fn(f) = &p.items[0].kind else { panic!() };
+        assert_eq!(f.name.name, "track_by_id");
+        assert_eq!(f.doc.as_deref(), Some("Finds a track."));
+        assert!(f.bang.is_some());
+        assert!(f.ret.as_ref().unwrap().nullable);
+        let p = parse_ok("fn f(q: Query<M.Customer>, n: String<50>?) -> String<5> = q;");
+        let ItemKind::Fn(f) = &p.items[0].kind else { panic!() };
+        assert!(matches!(&f.params[0].ty.args[0], TypeArg::Ty(t) if t.path.len() == 2));
+        assert!(f.params[1].ty.nullable);
+        assert!(matches!(f.params[1].ty.args[0], TypeArg::Num(50, _)));
+        // `> =` closing a generic before the body
+        assert!(f.bang.is_none() && f.ret.is_some());
+        let p = parse_ok("fn g(x: i64) {\n  alias big = .A > x;\n  M.T.where(big).select(.A)!\n}");
+        let ItemKind::Fn(f) = &p.items[0].kind else { panic!() };
+        assert_eq!(f.locals.len(), 1);
+        assert!(f.bang.is_some());
+    }
+
+    #[test]
+    fn lambdas_and_tuples() {
+        let p = parse_ok("q.select((t, a) => (t.Name, a.Title as album)).where(x => x.A > 1).order_by((t) => (t.A).desc())!;");
+        let ItemKind::Fire { expr, .. } = &p.items[0].kind else { panic!() };
+        let s = format!("{expr:?}");
+        assert!(s.contains("Tuple"), "{s}");
+        assert!(s.contains("Lambda"));
     }
 
     #[test]

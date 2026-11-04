@@ -27,6 +27,27 @@ pub enum Func {
     Abs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+impl AggFunc {
+    pub fn name(self) -> &'static str {
+        match self {
+            AggFunc::Count => "count",
+            AggFunc::Sum => "sum",
+            AggFunc::Avg => "avg",
+            AggFunc::Min => "min",
+            AggFunc::Max => "max",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TKind {
     Int(i64),
@@ -55,6 +76,12 @@ pub enum TKind {
     Between { expr: Box<TExpr>, lo: Box<TExpr>, hi: Box<TExpr> },
     /// `.truncate(n)`: first `n` characters.
     Truncate { expr: Box<TExpr>, len: u64 },
+    /// `count()` (arg None), `count(x)`, `sum(x)`, …
+    Agg { func: AggFunc, arg: Option<Box<TExpr>> },
+    /// The `null` literal, where a nullable value is expected (e.g. a `T?` fn argument).
+    Null,
+    /// A parameter of an exported fn, bound at run time. `index` is 0-based.
+    Param { index: usize, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,17 +96,59 @@ pub struct OrderKey {
     pub desc: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// A table in the FROM clause. `alias` differs from `table` when a table is joined twice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct From {
+    pub table: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub source: From,
+    /// None only for cross joins.
+    pub on: Option<TExpr>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Select {
-    pub table: String,
+    pub from: From,
+    pub joins: Vec<Join>,
     pub distinct: bool,
     pub cols: Vec<OutCol>,
     pub wheres: Vec<TExpr>,
+    pub group_by: Vec<TExpr>,
+    pub having: Vec<TExpr>,
     pub order: Vec<OrderKey>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
+    /// An `i64` literal or parameter.
+    pub limit: Option<TExpr>,
+    pub offset: Option<TExpr>,
     /// Result is at most one row (`.first()`).
     pub one: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportParam {
+    pub name: String,
+    pub ty: Ty,
+}
+
+/// A fired fn: a named prepared statement for host applications.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Export {
+    pub name: String,
+    pub doc: Option<String>,
+    pub params: Vec<ExportParam>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +157,7 @@ pub struct Stmt {
     pub select: Select,
     /// Index of the source item, for ordering and numbering.
     pub item: usize,
+    pub export: Option<Export>,
 }
 
 impl TExpr {
@@ -99,8 +169,13 @@ impl TExpr {
             TKind::Func { args, .. } => args.iter().collect(),
             TKind::InList { expr, items } => std::iter::once(&**expr).chain(items.iter()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
+            TKind::Agg { arg: Some(a), .. } => vec![a],
             _ => Vec::new(),
         }
+    }
+
+    pub fn has_agg(&self) -> bool {
+        matches!(self.kind, TKind::Agg { .. }) || self.children().iter().any(|c| c.has_agg())
     }
 
     /// Whether the value depends on the current row.
@@ -124,6 +199,7 @@ impl TExpr {
             (TKind::Truncate { len: a, .. }, TKind::Truncate { len: b, .. }) => a == b,
             (TKind::InList { items: a, .. }, TKind::InList { items: b, .. }) => a.len() == b.len(),
             (TKind::Between { .. }, TKind::Between { .. }) => true,
+            (TKind::Agg { func: a, arg: x }, TKind::Agg { func: b, arg: y }) => a == b && x.is_some() == y.is_some(),
             (a, b) if self.children().is_empty() && other.children().is_empty() => a == b,
             _ => false,
         };
@@ -133,15 +209,12 @@ impl TExpr {
         }
     }
 
-    /// Value of a constant integer expression. `Some(None)` means it overflows (or divides by zero).
+    /// Value of a constant integer expression. The checker folds integer constants as it goes,
+    /// so a constant is always a literal here. (`Option<Option<_>>` is kept for callers that
+    /// distinguish "not constant" from "overflows".)
     pub fn const_int(&self) -> Option<Option<i64>> {
-        match &self.kind {
-            TKind::Int(v) => Some(Some(*v)),
-            TKind::Unary { op: UnOp::Neg, expr } => expr.const_int().map(|v| v.and_then(i64::checked_neg)),
-            TKind::Binary { op, lhs, rhs } if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod) => {
-                let (a, b) = (lhs.const_int()?, rhs.const_int()?);
-                Some(a.zip(b).and_then(|(a, b)| crate::optimizer::fold_int(*op, a, b)))
-            }
+        match self.kind {
+            TKind::Int(v) => Some(Some(v)),
             _ => None,
         }
     }
@@ -175,6 +248,11 @@ impl TExpr {
             TKind::Like { pattern, .. } if pattern.chars().all(|c| c == '%') && !pattern.is_empty() => Some(true),
             _ => None,
         }
+    }
+
+    /// Number of nodes in the tree.
+    pub fn size(&self) -> usize {
+        1 + self.children().iter().map(|c| c.size()).sum::<usize>()
     }
 
     pub fn depth(&self) -> usize {

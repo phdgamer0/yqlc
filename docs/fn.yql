@@ -1,0 +1,16 @@
+#DB = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- A fn without `!` is a template: it is type-checked and inlined where it is called.
+fn long(ms: i64) = .Milliseconds > ms;
+fn gmail(q: Query<Customer>) = q.where(.Email.ends_with("@gmail.com"));
+
+--- One track by id.
+fn track_by_id(id: i64) -> Track? = DB.Track.where(.TrackId == id).all_cols().first()!;
+
+--- The longest tracks of an album.
+fn album_tracks(album: i64, n: i64) {
+  alias of_album = (.AlbumId ?? 0) == album;
+  DB.Track.where(of_album && long(300000)).order_by(.Milliseconds.desc()).limit(n).select(.Name, .Milliseconds)!
+}
+
+gmail(DB.Customer).select(.FirstName, .Email)!;

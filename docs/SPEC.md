@@ -143,7 +143,8 @@ fn long_tracks(min: i64) {
 
 - Parameters are typed. The return type is inferred, and an annotation is optional.
 - A **fired** fn (its body ends with `!`) is **exported** as a named prepared statement.
-  Parameters become placeholders: `$1, $2` (PG), `?` (SQLite, MySQL), `@p1, @p2` (T-SQL).
+  Parameters become placeholders: `$1, $2` (PG), `?1, ?2` (SQLite, numbered so a parameter used twice
+  is bound once), `?` (MySQL), `@p1, @p2` (T-SQL).
 - An **unfired** fn returns a `Query<T>`. It is inlined at compile time, composable, and not exported:
 
 ```
@@ -622,7 +623,8 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 **Style / hygiene**
 | Lint | Default | Fires on |
 |---|---|---|
-| `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` | warn | unused bindings and databases |
+| `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` / `unused_fn` | warn | unused bindings, databases and fns |
+| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `magic_number` | pedantic | numeric literals other than 0/1 in `where`; suggests an `alias` |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
@@ -724,11 +726,12 @@ Rules:
 |---|---|---|
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
-| E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply |
+| E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key |
 | E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
+| E09xx | internal | E0999 a statement produced neither SQL nor an error (a compiler bug) |
 | E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name, E0703 item attribute with nothing after it |
 
 ## 15. Optimizer
@@ -833,11 +836,86 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `unused_db` (warn) for a declared database that is never used. "Unused" lints are suppressed when the file has
   syntax errors, because skipped statements could be the ones that use the binding.
 
-## 17. Open questions
+## 17. Semantics decided during implementation (milestone 2)
+
+**Joins**
+- Joins must come directly after the table (and `.all_rows()`), before `.where`, `.group_by` and every
+  other clause (E0310).
+- `.join(T)` without a condition uses the single foreign key between `T` and any table already in the
+  query. If there is none, or more than one (e.g. a self-join), the condition must be given (E0503).
+- With several tables, `.Col` is ambiguous (E0323). Write `.Table.Col`, or use a lambda with one
+  parameter per table in order: `(t, a) => …` (E0329 for a wrong count). A table joined twice can
+  only be told apart with a lambda. In SQL the second occurrence is aliased `Table_2`.
+- In a join condition, `==` between two bare columns accepts nullable columns (SQL never matches NULL
+  keys), but only for comparisons at the top level of the condition or joined by `&&`. Under `!`, `||`,
+  inside another comparison or a method call, and everywhere else, the strict null rules apply.
+- Foreign keys are matched case-insensitively, as SQLite does (`REFERENCES person(ID)` refers to
+  `Person.id`). Generated aliases for repeated tables never collide with another table, case-insensitively.
+- `left_join` makes the joined table's columns nullable, `right_join` the existing ones, and `full_join` both.
+- `cross_join` raises the `cross_join` lint (deny by default).
+- `.all_cols()` over a join is an error when two tables share a column name (E0315).
+- Tables from two databases cannot be combined (E0204). Joining a subquery is not supported yet.
+
+**Grouping and aggregates**
+- `count()`, `count(x)`, `sum`, `avg`, `min`, `max`. `count` is `i64`. `avg` of integers or `f64` is `f64`,
+  and `sum` of `i32` is `i64`.
+- With `.group_by`, `sum/avg/min/max` are nullable only if their argument is. Without it (an aggregate
+  over the whole, possibly empty, table) they are always nullable.
+- Order: table → joins → `.where` → `.group_by` → `.select` / `.where` (HAVING) → `.order_by` → limits.
+  An aggregating `.select` cannot follow `.limit` / `.offset` / `.first` / `.distinct` (E0310), because SQL
+  aggregates first.
+- An aggregate output column used inside another aggregate (e.g. `max(.total)` in HAVING) is a nested
+  aggregate (E0325).
+- With `.distinct()`, every ordering key must be selected (E0331). Output column names must be unique
+  case-insensitively.
+- After `.group_by`, every selected column, ordering key and group filter must be a grouping key
+  (structurally the same expression) or inside an aggregate (E0307). A select with aggregates and no
+  `.group_by` is a one-row query with the same rule.
+- Aggregates are only allowed in `.select`, in a `.where` after `.group_by` (HAVING), and in `.order_by`
+  after `.group_by`. They cannot be nested (E0325).
+- A `.where` after `.group_by` may refer to selected columns by name (they are inlined into HAVING).
+  A name that is both an output column and a different table column is an error (E0324).
+- `count(x)` on a nullable `x` raises `count_nullable`.
+
+**Functions**
+- `fn` with `!` (exported): checked once at its definition. Parameters must be values (E0328), and they
+  become `?N`. The SQL output gets `-- name: f :one|:many` and `-- params:` headers. `-o` also writes
+  `<Db>.json` next to each `<Db>.sql` with every exported query (name, doc, kind, SQL, parameters and
+  result columns with type, nullability and `max_len`) and every `#allow` reason.
+- `fn` without `!` (template): inlined and checked at every call, like an alias with arguments.
+  Arguments are strictly typed. A shorter `String<N>` fits a longer one, and `T` fits `T?`. Inside the body a
+  parameter has its **declared** type, whatever the argument, so `x: i64?` must be handled as nullable.
+  `null` may be passed for a `T?` parameter.
+  `Query<Track>` / `Query<Music.Track>` parameters accept a query over exactly that table.
+- Bodies are `= expr;` or `{ alias a = …; … expr }`. Local aliases can only use earlier local aliases.
+  Bodies are hygienic: they see their parameters and the caller's row, but not the caller's locals
+  or lambda parameters.
+- Exported fns cannot be called (E0326). fns see only items defined above them, so recursion is
+  impossible.
+- `-> T` annotations are checked (E0327). For an exported fn, `-> Track?` means `.first()` returning
+  exactly the columns of `Track`, and `-> Track` means many such rows. For one value column, `?` means
+  "the value may be missing": `-> String<220>?` is right for `.first()` and/or a nullable column, and
+  `-> String<200>` is right for many rows of a non-null column.
+- `.limit(n)` / `.offset(n)` accept `i64` parameters. They are emitted as `max(?N, 0)` because a negative
+  LIMIT means "no limit" in SQLite.
+- Inlining is bounded: each statement may copy at most 100,000 expression nodes through aliases and fns
+  (E0330), so definitions that double in size per nesting level cannot exhaust memory. After an
+  expansion limit is hit, nothing else in that statement is expanded and "unused" lints are skipped.
+- Integer constants are folded by the checker at every optimizer level (overflow is E0313), so constant
+  expressions are always literals in the output.
+- Suggested fixes whose edit lies outside the current statement (in a shared alias or fn body) are never
+  machine-applicable.
+- A statement that produces neither SQL nor an error triggers E0999, an internal compiler error, rather
+  than being dropped silently.
+- Lints: `unused_fn`, `unused_param`, `shadowed_binding`, `missing_doc` (pedantic), and
+  `unguarded_length` (warn), because SQLite cannot reject a `String<N>` parameter that is too long. The limit is in
+  the manifest.
+
+## 18. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 18. Implementation notes
+## 19. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split
@@ -845,4 +923,9 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - Milestone 1 (done): SQLite only. Directives, `alias`, fired SELECT queries with
   `where/select/all_rows/all_cols/order_by/limit/offset/distinct/first`, the scalar operators and methods listed in §8,
   casts, `abs`, all literals, lint attributes, rustc-style and JSON diagnostics, `yqlc explain`, -O0/-O1.
-- Everything else in this spec currently reports E0110 "not supported yet".
+- Milestone 2 (done): joins (FK-inferred and explicit, all join kinds, lambdas, `.Table.Col`), `group_by`,
+  aggregates and HAVING, `fn` (exported with bound parameters and a JSON manifest, and templates),
+  `Query<T>` / scalar parameter types, and return annotations.
+- Everything else in this spec currently reports E0110 "not supported yet". In particular: `let`
+  (CTEs), `type`, `if`/`match`, subqueries, set operations, window functions, `raw`, date functions,
+  DML/DDL, `tx`, `use`, and the other dialects.

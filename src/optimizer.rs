@@ -45,6 +45,14 @@ pub fn optimize(stmts: &mut [Stmt], level: u8) {
         for c in &mut sel.cols {
             expr(&mut c.expr);
         }
+        for j in &mut sel.joins {
+            if let Some(on) = &mut j.on {
+                expr(on);
+            }
+        }
+        sel.group_by.iter_mut().for_each(expr);
+        sel.having.iter_mut().for_each(expr);
+        sel.having.retain(|h| !matches!(h.kind, TKind::Bool(true)));
         for k in &mut sel.order {
             expr(&mut k.expr);
         }
@@ -81,6 +89,7 @@ pub fn expr(e: &mut TExpr) {
             expr(lo);
             expr(hi);
         }
+        TKind::Agg { arg: Some(a), .. } => expr(a),
         _ => {}
     }
     let replacement: Option<TKind> = match &e.kind {

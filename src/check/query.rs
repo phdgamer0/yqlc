@@ -1,0 +1,986 @@
+//! Query methods: safety markers, clause order, joins, grouping, and firing (docs/SPEC.md §4, §9, §16).
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct QState {
+    pub(super) db: String,
+    /// The FROM table first, then one entry per join.
+    pub(super) sources: Vec<Source>,
+    /// One per joined source (`sources[i + 1]`).
+    joins: Vec<(JoinKind, Option<TExpr>, Span)>,
+    pub(super) source_span: Span,
+    /// Set when the query comes from an alias or fn whose body already applied methods.
+    pub(super) via_alias: Option<String>,
+    all_rows: Option<Span>,
+    first_where: Option<Span>,
+    wheres: Vec<TExpr>,
+    group: Option<(Vec<TExpr>, Span)>,
+    having: Vec<(TExpr, Span)>,
+    select: Option<(Vec<OutCol>, Span)>,
+    all_cols: Option<Span>,
+    order: Option<(Vec<OrderKey>, Span)>,
+    limit: Option<(TExpr, Span)>,
+    offset: Option<(TExpr, Span)>,
+    distinct: Option<Span>,
+    first: Option<Span>,
+}
+
+impl QState {
+    pub(super) fn new(db: String, table: Rc<Table>, source_span: Span) -> Self {
+        let name = table.name.clone();
+        Self {
+            db,
+            sources: vec![Source { name: name.clone(), alias: name, table, nullable: false }],
+            joins: Vec::new(),
+            source_span,
+            via_alias: None,
+            all_rows: None,
+            first_where: None,
+            wheres: Vec::new(),
+            group: None,
+            having: Vec::new(),
+            select: None,
+            all_cols: None,
+            order: None,
+            limit: None,
+            offset: None,
+            distinct: None,
+            first: None,
+        }
+    }
+
+    pub(super) fn table_name(&self) -> &str {
+        &self.sources[0].table.name
+    }
+
+    pub(super) fn has_any_method(&self) -> bool {
+        !self.joins.is_empty()
+            || self.first_where.is_some()
+            || self.group.is_some()
+            || self.select.is_some()
+            || self.all_cols.is_some()
+            || self.order.is_some()
+            || self.limit.is_some()
+            || self.offset.is_some()
+            || self.distinct.is_some()
+            || self.first.is_some()
+    }
+
+    pub(super) fn earliest(cands: Vec<(&'static str, Option<Span>)>) -> Option<(&'static str, Span)> {
+        cands.into_iter().filter_map(|(n, s)| s.map(|s| (n, s))).min_by_key(|(_, s)| s.start)
+    }
+
+    /// The first already-applied clause that must come after a row filter, if any.
+    pub(super) fn after_filter_clause(&self) -> Option<(&'static str, Span)> {
+        Self::earliest(vec![
+            ("group_by", self.group.as_ref().map(|g| g.1.clone())),
+            ("select", self.select.as_ref().map(|s| s.1.clone())),
+            ("all_cols", self.all_cols.clone()),
+            ("order_by", self.order.as_ref().map(|o| o.1.clone())),
+            ("limit", self.limit.as_ref().map(|l| l.1.clone())),
+            ("offset", self.offset.as_ref().map(|o| o.1.clone())),
+            ("distinct", self.distinct.clone()),
+            ("first", self.first.clone()),
+        ])
+    }
+
+    /// Clauses that must come after a group filter (HAVING).
+    pub(super) fn after_having_clause(&self) -> Option<(&'static str, Span)> {
+        Self::earliest(vec![
+            ("order_by", self.order.as_ref().map(|o| o.1.clone())),
+            ("limit", self.limit.as_ref().map(|l| l.1.clone())),
+            ("offset", self.offset.as_ref().map(|o| o.1.clone())),
+            ("distinct", self.distinct.clone()),
+            ("first", self.first.clone()),
+        ])
+    }
+
+    pub(super) fn row_limiting_clause(&self) -> Option<(&'static str, Span)> {
+        Self::earliest(vec![("limit", self.limit.as_ref().map(|l| l.1.clone())), ("offset", self.offset.as_ref().map(|o| o.1.clone())), ("first", self.first.clone())])
+    }
+
+    pub(super) fn select_has_agg(&self) -> bool {
+        self.select.as_ref().is_some_and(|(cols, _)| cols.iter().any(|c| c.expr.has_agg()))
+    }
+}
+
+/// The name a selected expression gets without `as`: `.Name`, `.Track.Name` and `t.Name` are
+/// all called `Name`.
+fn natural_name(e: &Expr) -> Option<(String, Span)> {
+    match &e.kind {
+        ExprKind::Paren(inner) => natural_name(inner),
+        ExprKind::Column(c) => Some((c.name.clone(), e.span.clone())),
+        ExprKind::Member { recv, name } if matches!(recv.kind, ExprKind::Column(_) | ExprKind::Name(_)) => Some((name.name.clone(), e.span.clone())),
+        _ => None,
+    }
+}
+
+/// The first column reference in `e` that is neither a grouping key nor inside an aggregate.
+fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
+    if keys.iter().any(|k| k.same(e)) || matches!(e.kind, TKind::Agg { .. }) {
+        return None;
+    }
+    if let TKind::Column { .. } = e.kind {
+        return Some(e.span.clone());
+    }
+    e.children().into_iter().find_map(|c| ungrouped(c, keys))
+}
+
+impl<'p> Checker<'p, '_> {
+    pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, outputs: Vec::new() }
+    }
+
+    /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
+    pub(super) fn lambda_body(&mut self, e: &'p Expr, row: &Row) -> Option<(&'p Expr, Row)> {
+        let ExprKind::Lambda { params, body } = &e.kind else { return Some((e, row.clone())) };
+        if params.len() != row.sources.len() {
+            let names = row.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+            self.emit(
+                Diagnostic::error("E0329", format!("this lambda takes {} parameter{} but the query has {} table{}", params.len(), if params.len() == 1 { "" } else { "s" }, row.sources.len(), if row.sources.len() == 1 { "" } else { "s" }))
+                    .primary(e.span.clone(), format!("expected one parameter per table: {names}")),
+            );
+            return None;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for p in params {
+            if seen.contains(&p.name.as_str()) {
+                self.emit(Diagnostic::error("E0205", format!("lambda parameter `{}` is declared twice", p.name)).primary(p.span.clone(), "duplicate"));
+                return None;
+            }
+            seen.push(&p.name);
+            self.check_shadow(p);
+        }
+        let mut r = row.clone();
+        r.lambda = params.iter().enumerate().map(|(i, p)| (p.name.clone(), i)).collect();
+        Some((body, r))
+    }
+
+    /// The elements of a method argument: a tuple body yields several.
+    pub(super) fn elements(&mut self, args: &'p [Arg], row: &Row, tuples: bool) -> Option<Vec<(&'p Expr, Option<&'p Ident>, Row)>> {
+        let mut out = Vec::new();
+        for a in args {
+            let (body, r) = self.lambda_body(&a.expr, row)?;
+            match &body.kind {
+                ExprKind::Tuple(items) if tuples => {
+                    if a.alias.is_some() {
+                        self.emit(Diagnostic::error("E0106", "`as` belongs inside the tuple").primary(a.expr.span.clone(), "name each element instead"));
+                        return None;
+                    }
+                    for it in items {
+                        out.push((&it.expr, it.alias.as_ref(), r.clone()));
+                    }
+                }
+                _ => out.push((body, a.alias.as_ref(), r)),
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn clause_order(&mut self, name: &Ident, call: &Span, earlier: (&'static str, Span), why: &str) {
+        self.emit(
+            Diagnostic::error("E0310", format!("`.{}()` must come before `.{}()`", name.name, earlier.0))
+                .primary(call.clone(), format!("`.{}()` here", name.name))
+                .secondary(earlier.1, format!("`.{}()` was applied first", earlier.0))
+                .note(why.to_string())
+                .help(format!("move `.{}(...)` before `.{}(...)`", name.name, earlier.0)),
+        );
+    }
+
+    pub(super) fn duplicate_clause(&mut self, name: &Ident, call: &Span, prev: Span, help: &str) {
+        self.emit(
+            Diagnostic::error("E0311", format!("`.{}()` is applied twice", name.name))
+                .primary(call.clone(), "second call")
+                .secondary(prev, "first call")
+                .help(help.to_string()),
+        );
+    }
+
+    pub(super) fn redundant(&mut self, marker: &str, marker_span: Span, because: Span, because_msg: &str) {
+        self.emit(
+            Diagnostic::error("E0306", format!("redundant `.{marker}()`"))
+                .primary(marker_span.clone(), format!("`.{marker}()` is not needed"))
+                .secondary(because, because_msg.to_string())
+                .note("safety markers are only allowed where they acknowledge something; a redundant one is an error")
+                .suggest(format!("remove `.{marker}()`"), marker_span, "", Applicability::MachineApplicable),
+        );
+    }
+
+    pub(super) fn query_method(&mut self, mut q: QState, name: &Ident, args: &'p [Arg], call: &Span) -> Val {
+        let m = name.name.as_str();
+        if !QUERY_METHODS.contains(&m) {
+            if FUTURE_QUERY_METHODS.contains(&m) {
+                self.emit(Diagnostic::error("E0110", format!("`.{m}()` is not supported yet")).primary(name.span.clone(), "planned for a later milestone"));
+            }
+            else {
+                let mut d = Diagnostic::error("E0206", format!("queries have no method `{m}`")).primary(name.span.clone(), "unknown method");
+                if let Some(s) = did_you_mean(m, QUERY_METHODS.iter().copied()) {
+                    d = d.suggest(format!("did you mean `.{s}()`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
+                }
+                else if SCALAR_METHODS.contains(&m) {
+                    d = d.help(format!("`.{m}()` works on values; use it on a column, e.g. `.where(.Name.{m}(...))`"));
+                }
+                self.emit(d);
+            }
+            return Val::Error;
+        }
+        if m != "select" && !self.no_as(name, args) {
+            return Val::Error;
+        }
+        if let Some(first) = q.first.clone()
+            && !matches!(m, "select" | "all_cols")
+        {
+            self.emit(
+                Diagnostic::error("E0310", format!("`.{m}()` cannot follow `.first()`"))
+                    .primary(call.clone(), "applied after `.first()`")
+                    .secondary(first, "`.first()` must be the last row operation")
+                    .help("only `.select(...)` / `.all_cols()` may come after `.first()`"),
+            );
+            return Val::Error;
+        }
+        let ok = match m {
+            "all_rows" => self.m_all_rows(&mut q, name, args, call),
+            "where" if q.group.is_some() => self.m_having(&mut q, name, args, call),
+            "where" => self.m_where(&mut q, name, args, call),
+            "select" => self.m_select(&mut q, name, args, call),
+            "all_cols" => self.m_all_cols(&mut q, name, args, call),
+            "order_by" => self.m_order_by(&mut q, name, args, call),
+            "limit" | "offset" => self.m_limit(&mut q, name, args, call),
+            "distinct" => self.m_distinct(&mut q, name, args, call),
+            "first" => self.m_first(&mut q, name, args, call),
+            "group_by" => self.m_group_by(&mut q, name, args, call),
+            "join" | "left_join" | "right_join" | "full_join" | "cross_join" => self.m_join(&mut q, name, args, call),
+            _ => unreachable!("checked against QUERY_METHODS"),
+        };
+        if ok { Val::Query(Box::new(q)) } else { Val::Error }
+    }
+
+    pub(super) fn m_all_rows(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 0, call) {
+            return false;
+        }
+        if let Some(prev) = q.all_rows.clone() {
+            self.duplicate_clause(name, call, prev, "remove the second `.all_rows()`");
+            return false;
+        }
+        if let Some(w) = q.first_where.clone() {
+            self.redundant("all_rows", call.clone(), w, "the query is filtered here");
+            return false;
+        }
+        if q.has_any_method() {
+            self.emit(
+                Diagnostic::error("E0309", "`.all_rows()` must be called directly on the table")
+                    .primary(call.clone(), "called after other methods")
+                    .secondary(q.source_span.clone(), "the table")
+                    .help(format!("write `{}.all_rows()` and chain the other methods after it", self.text(&q.source_span))),
+            );
+            return false;
+        }
+        q.all_rows = Some(call.clone());
+        true
+    }
+
+    pub(super) fn m_where(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        if let Some(c) = q.after_filter_clause() {
+            self.clause_order(name, call, c, "filters run before grouping, projection, ordering and limits; YQL requires them first so the code reads in execution order");
+            return false;
+        }
+        if let Some(ar) = q.all_rows.clone() {
+            self.redundant("all_rows", ar, call.clone(), "the query is filtered here");
+            return false;
+        }
+        let row = self.row_of(q, AggCtx::Forbidden("in a `.where(...)` before `.group_by(...)`"));
+        let Some((body, row)) = self.lambda_body(&args[0].expr, &row) else { return false };
+        let Some(p) = self.scalar(body, Some(&row)) else { return false };
+        if !self.expect_bool(&p, "a `.where(...)` condition") || !self.row_dependent(&p, "a `.where(...)` condition") {
+            return false;
+        }
+        let mut folded = p.clone();
+        crate::optimizer::expr(&mut folded);
+        match folded.always() {
+            Some(true) => {
+                self.emit(
+                    Diagnostic::error("E0321", "this condition is always true, so the query reads every row")
+                        .primary(p.span.clone(), "true for every row")
+                        .note("a filter that filters nothing would bypass the `.all_rows()` safety rule")
+                        .help("if you mean every row, remove the `.where(...)` and call `.all_rows()` on the table"),
+                );
+                return false;
+            }
+            Some(false) => self.emit(Diagnostic::lint(Lint::Contradiction, "this condition is never true").primary(p.span.clone(), "false for every row").note("the query always returns no rows")),
+            None => {}
+        }
+        q.first_where.get_or_insert(call.clone());
+        q.wheres.push(p);
+        true
+    }
+
+    /// `.where` after `.group_by`: filters groups (HAVING).
+    pub(super) fn m_having(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        if let Some(c) = q.after_having_clause() {
+            self.clause_order(name, call, c, "group filters run before ordering, de-duplication and limits");
+            return false;
+        }
+        let mut row = self.row_of(q, AggCtx::Grouped);
+        row.outputs = q.select.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let Some((body, row)) = self.lambda_body(&args[0].expr, &row) else { return false };
+        let Some(p) = self.scalar(body, Some(&row)) else { return false };
+        if !self.expect_bool(&p, "a `.where(...)` condition") || !self.row_dependent(&p, "a `.where(...)` condition") {
+            return false;
+        }
+        let keys = q.group.as_ref().map(|g| g.0.clone()).unwrap_or_default();
+        if let Some(s) = ungrouped(&p, &keys) {
+            self.not_grouped(s, "after `.group_by(...)`, a `.where(...)` filters groups");
+            return false;
+        }
+        q.having.push((p, call.clone()));
+        true
+    }
+
+    pub(super) fn not_grouped(&mut self, span: Span, why: &str) {
+        self.emit(
+            Diagnostic::error("E0307", format!("`{}` is not grouped", self.text(&span)))
+                .primary(span, "neither a `.group_by(...)` key nor inside an aggregate")
+                .note(why.to_string())
+                .help("add it to `.group_by(...)`, or aggregate it, e.g. `max(...)`"),
+        );
+    }
+
+    pub(super) fn m_group_by(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if args.is_empty() {
+            self.emit(Diagnostic::error("E0308", "`.group_by()` needs at least one key").primary(call.clone(), "nothing to group by"));
+            return false;
+        }
+        if let Some((_, prev)) = q.group.clone() {
+            self.duplicate_clause(name, call, prev, "pass every key to one call: `.group_by(.A, .B)`");
+            return false;
+        }
+        if let Some(c) = q.after_filter_clause() {
+            self.clause_order(name, call, c, "grouping runs before projection, ordering and limits");
+            return false;
+        }
+        let row = self.row_of(q, AggCtx::Forbidden("in `.group_by(...)`"));
+        let Some(elems) = self.elements(args, &row, true) else { return false };
+        let mut keys = Vec::new();
+        let mut ok = true;
+        for (e, _, r) in elems {
+            match self.scalar(e, Some(&r)) {
+                Some(k) if !k.ty.is_error() && self.row_dependent(&k, "a grouping key") => {
+                    if k.ty.base == Base::Json {
+                        self.emit(Diagnostic::error("E0316", "`Json` values cannot be grouped").primary(k.span.clone(), "Json"));
+                        ok = false;
+                    }
+                    keys.push(k);
+                }
+                _ => ok = false,
+            }
+        }
+        if !ok {
+            return false;
+        }
+        q.group = Some((keys, call.clone()));
+        true
+    }
+
+    pub(super) fn m_select(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if args.is_empty() {
+            self.emit(Diagnostic::error("E0308", "`.select()` needs at least one column").primary(call.clone(), "nothing selected"));
+            return false;
+        }
+        if let Some(ac) = q.all_cols.clone() {
+            self.redundant("all_cols", ac, call.clone(), "columns are selected here");
+            return false;
+        }
+        if let Some((_, prev)) = q.select.clone() {
+            self.duplicate_clause(name, call, prev, "list all columns in a single `.select(...)`");
+            return false;
+        }
+        let agg = if q.group.is_some() { AggCtx::Grouped } else { AggCtx::Whole };
+        let row = self.row_of(q, agg);
+        let Some(elems) = self.elements(args, &row, true) else { return false };
+        let mut cols: Vec<OutCol> = Vec::new();
+        let mut ok = true;
+        for (e, alias, r) in elems {
+            let Some(t) = self.scalar(e, Some(&r)) else {
+                ok = false;
+                continue;
+            };
+            let out_name = match alias {
+                Some(al) => Some((al.name.clone(), al.span.clone())),
+                None => natural_name(e),
+            };
+            let Some((n, nspan)) = out_name else {
+                let at = e.span.end;
+                self.emit(
+                    Diagnostic::error("E0315", "computed columns need a name")
+                        .primary(e.span.clone(), "this column has no name")
+                        .suggest("name it with `as`", at..at, " as <name>", Applicability::HasPlaceholders),
+                );
+                ok = false;
+                continue;
+            };
+            if let Some(prev) = cols.iter().find(|c| c.name.eq_ignore_ascii_case(&n)) {
+                let prev_span = prev.expr.span.clone();
+                self.emit(
+                    Diagnostic::error("E0315", format!("the column name `{n}` is used twice"))
+                        .primary(nspan, "second column with this name")
+                        .secondary(prev_span, "first one")
+                        .help("rename one of them with `as`"),
+                );
+                ok = false;
+                continue;
+            }
+            cols.push(OutCol { expr: t, name: n });
+        }
+        if !ok {
+            return false;
+        }
+        if cols.iter().any(|c| c.expr.has_agg())
+            && let Some(c) = QState::earliest(vec![
+                ("limit", q.limit.as_ref().map(|l| l.1.clone())),
+                ("offset", q.offset.as_ref().map(|o| o.1.clone())),
+                ("first", q.first.clone()),
+                ("distinct", q.distinct.clone()),
+            ])
+        {
+            self.clause_order(name, call, c, "an aggregating `.select(...)` combines all rows; in SQL that happens before limits and de-duplication, so it must be written first");
+            return false;
+        }
+        q.select = Some((cols, call.clone()));
+        true
+    }
+
+    pub(super) fn m_all_cols(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 0, call) {
+            return false;
+        }
+        if let Some(prev) = q.all_cols.clone() {
+            self.duplicate_clause(name, call, prev, "remove the second `.all_cols()`");
+            return false;
+        }
+        if let Some((_, s)) = q.select.clone() {
+            self.redundant("all_cols", call.clone(), s, "columns are already selected here");
+            return false;
+        }
+        if let Some((_, g)) = q.group.clone() {
+            self.emit(
+                Diagnostic::error("E0307", "`.all_cols()` cannot be used on a grouped query")
+                    .primary(call.clone(), "not every column is grouped")
+                    .secondary(g, "grouped here")
+                    .help("select the grouping keys and aggregates with `.select(...)`"),
+            );
+            return false;
+        }
+        q.all_cols = Some(call.clone());
+        true
+    }
+
+    pub(super) fn m_order_by(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if args.is_empty() {
+            self.emit(Diagnostic::error("E0308", "`.order_by()` needs at least one key").primary(call.clone(), "nothing to order by"));
+            return false;
+        }
+        if let Some((_, prev)) = q.order.clone() {
+            self.duplicate_clause(name, call, prev, "pass every key to one call: `.order_by(.A, .B.desc())`");
+            return false;
+        }
+        if let Some(c) = q.row_limiting_clause() {
+            self.clause_order(name, call, c, "ordering after limiting would sort an arbitrary subset of rows");
+            return false;
+        }
+        let agg = if q.group.is_some() { AggCtx::Grouped } else { AggCtx::Forbidden("in `.order_by(...)` without `.group_by(...)`") };
+        let row = self.row_of(q, agg);
+        let Some(elems) = self.elements(args, &row, true) else { return false };
+        let mut keys = Vec::new();
+        let mut ok = true;
+        for (e, _, r) in elems {
+            match self.order_key(e, &r) {
+                Some(k) => keys.push(k),
+                None => ok = false,
+            }
+        }
+        if !ok {
+            return false;
+        }
+        if let Some((gkeys, _)) = &q.group {
+            for k in &keys {
+                if let Some(s) = ungrouped(&k.expr, gkeys) {
+                    self.not_grouped(s, "after `.group_by(...)`, ordering keys must be grouped or aggregated");
+                    return false;
+                }
+            }
+        }
+        q.order = Some((keys, call.clone()));
+        true
+    }
+
+    pub(super) fn order_key(&mut self, e: &'p Expr, row: &Row) -> Option<OrderKey> {
+        let (inner, desc) = match &e.kind {
+            ExprKind::Method { recv, name, args, .. } if (name.name == "desc" || name.name == "asc") && args.is_empty() => (&**recv, name.name == "desc"),
+            _ => (e, false),
+        };
+        let t = self.scalar(inner, Some(row))?;
+        if t.ty.is_error() || !self.row_dependent(&t, "an ordering key") {
+            return None;
+        }
+        if !t.ty.base.is_orderable() {
+            self.emit(
+                Diagnostic::error("E0316", format!("cannot order by a value of type `{}`", t.ty))
+                    .primary(t.span.clone(), "not orderable")
+                    .note("orderable types are numbers, strings, dates and times"),
+            );
+            return None;
+        }
+        Some(OrderKey { expr: t, desc })
+    }
+
+    pub(super) fn m_limit(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        let m = name.name.as_str();
+        if !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        let prev = if m == "limit" { q.limit.as_ref().map(|l| l.1.clone()) } else { q.offset.as_ref().map(|o| o.1.clone()) };
+        if let Some(prev) = prev {
+            self.duplicate_clause(name, call, prev, &format!("keep a single `.{m}(...)`"));
+            return false;
+        }
+        let row = self.row_of(q, AggCtx::Forbidden("in a row count"));
+        let Some(n) = self.count_arg(&args[0].expr, Some(&row)) else { return false };
+        if m == "limit" {
+            q.limit = Some((n, call.clone()));
+        }
+        else {
+            q.offset = Some((n, call.clone()));
+        }
+        true
+    }
+
+    /// A row count: a non-negative `i64` literal or an `i64` parameter.
+    pub(super) fn count_arg(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
+        let t = self.scalar(e, row)?;
+        if t.ty.is_error() {
+            return None;
+        }
+        if t.ty.base != Base::I64 {
+            self.emit(Diagnostic::error("E0301", format!("expected `i64`, found `{}`", t.ty)).primary(t.span, "row counts are `i64`"));
+            return None;
+        }
+        match t.kind {
+            TKind::Int(n) if n < 0 => {
+                self.emit(Diagnostic::error("E0313", "row counts cannot be negative").primary(t.span, "negative"));
+                None
+            }
+            TKind::Int(_) => Some(t),
+            TKind::Param { .. } if !t.ty.nullable => Some(t),
+            TKind::Param { .. } => {
+                self.not_null(&t, "as a row count");
+                None
+            }
+            _ => {
+                self.emit(
+                    Diagnostic::error("E0110", "computed row counts are not supported yet")
+                        .primary(t.span, "expected an integer literal or a parameter")
+                        .note("pass the value as a parameter of an exported fn instead"),
+                );
+                None
+            }
+        }
+    }
+
+    /// A length: a non-negative `i64` literal.
+    pub(super) fn count_lit(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<i64> {
+        let t = self.count_arg(e, row)?;
+        match t.kind {
+            TKind::Int(n) => Some(n),
+            _ => {
+                self.emit(Diagnostic::error("E0110", "only integer literals are supported here for now").primary(t.span, "expected an integer literal").note("the result type `String<N>` needs N at compile time"));
+                None
+            }
+        }
+    }
+
+    pub(super) fn m_distinct(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 0, call) {
+            return false;
+        }
+        if let Some(prev) = q.distinct.clone() {
+            self.duplicate_clause(name, call, prev, "remove the second `.distinct()`");
+            return false;
+        }
+        if let Some(c) = q.row_limiting_clause() {
+            self.clause_order(name, call, c, "removing duplicates after limiting would return fewer rows than the limit");
+            return false;
+        }
+        q.distinct = Some(call.clone());
+        true
+    }
+
+    pub(super) fn m_first(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.arg_count(name, args, 0, call) {
+            return false;
+        }
+        if let Some((_, l)) = q.limit.clone() {
+            self.emit(
+                Diagnostic::error("E0311", "`.first()` cannot be combined with `.limit(...)`")
+                    .primary(call.clone(), "`.first()` already limits to one row")
+                    .secondary(l.clone(), "limit set here")
+                    .suggest("remove the `.limit(...)`", l, "", Applicability::MachineApplicable),
+            );
+            return false;
+        }
+        q.first = Some(call.clone());
+        true
+    }
+
+    // ----- joins ------------------------------------------------------------------------------
+
+    pub(super) fn m_join(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        let kind = match name.name.as_str() {
+            "join" => JoinKind::Inner,
+            "left_join" => JoinKind::Left,
+            "right_join" => JoinKind::Right,
+            "full_join" => JoinKind::Full,
+            _ => JoinKind::Cross,
+        };
+        let later = QState::earliest(vec![
+            ("where", q.first_where.clone()),
+            ("group_by", q.group.as_ref().map(|g| g.1.clone())),
+            ("select", q.select.as_ref().map(|s| s.1.clone())),
+            ("all_cols", q.all_cols.clone()),
+            ("order_by", q.order.as_ref().map(|o| o.1.clone())),
+            ("limit", q.limit.as_ref().map(|l| l.1.clone())),
+            ("offset", q.offset.as_ref().map(|o| o.1.clone())),
+            ("distinct", q.distinct.clone()),
+        ]);
+        if let Some(c) = later {
+            self.clause_order(name, call, c, "joins build the rows that every other clause works on, so they come first");
+            return false;
+        }
+        let max_args = if kind == JoinKind::Cross { 1 } else { 2 };
+        if args.is_empty() || args.len() > max_args {
+            let what = if kind == JoinKind::Cross { "a table" } else { "a table and optionally a join condition" };
+            self.emit(Diagnostic::error("E0308", format!("`.{}()` takes {what}", name.name)).primary(call.clone(), format!("{} arguments given", args.len())));
+            return false;
+        }
+        let (db, table, tspan) = match self.expr(&args[0].expr, None) {
+            Val::Table { db, table, span } => (db, table, span),
+            Val::Error => return false,
+            Val::Query(_) => {
+                self.emit(Diagnostic::error("E0110", "joining a query (subquery) is not supported yet").primary(args[0].expr.span.clone(), "expected a table such as `Music.Album`"));
+                return false;
+            }
+            _ => {
+                self.emit(Diagnostic::error("E0312", "expected a table to join").primary(args[0].expr.span.clone(), "not a table").help("e.g. `.join(Music.Album)`"));
+                return false;
+            }
+        };
+        if db != q.db {
+            self.emit(
+                Diagnostic::error("E0204", format!("cannot join `{db}.{}` into a query on `{}`", table.name, q.db))
+                    .primary(tspan, format!("this table is in `{db}`"))
+                    .secondary(q.source_span.clone(), format!("this query runs on `{}`", q.db))
+                    .note("a query runs on one database; tables from different databases cannot be combined"),
+            );
+            return false;
+        }
+        let mut alias = table.name.clone();
+        let mut n = 2;
+        while q.sources.iter().any(|s| s.alias.eq_ignore_ascii_case(&alias)) {
+            alias = format!("{}_{n}", table.name);
+            n += 1;
+        }
+        let new = Source { name: table.name.clone(), alias, table: table.clone(), nullable: false };
+        let mut row = self.row_of(q, AggCtx::Forbidden("in a join condition"));
+        row.sources.push(new.clone());
+        let on = if kind == JoinKind::Cross {
+            self.emit(
+                Diagnostic::lint(Lint::CrossJoin, format!("cross join pairs every row of `{}` with every row of `{}`", q.table_name(), table.name))
+                    .primary(call.clone(), "this can produce a huge result")
+                    .help("join on a condition with `.join(T, (a, b) => …)`, or silence this with `#allow(cross_join, \"<why>\")`"),
+            );
+            None
+        }
+        else if args.len() == 2 {
+            let Some((body, r)) = self.lambda_body(&args[1].expr, &row) else { return false };
+            let Some(c) = self.join_cond(body, &r) else { return false };
+            if !self.row_dependent(&c, "a join condition") {
+                return false;
+            }
+            Some(c)
+        }
+        else {
+            match self.infer_join(q, &new, &tspan) {
+                Some(c) => Some(c),
+                None => return false,
+            }
+        };
+        // outer joins make the side without a match nullable
+        if matches!(kind, JoinKind::Right | JoinKind::Full) {
+            for s in &mut q.sources {
+                s.nullable = true;
+            }
+        }
+        let mut new = new;
+        new.nullable = matches!(kind, JoinKind::Left | JoinKind::Full);
+        q.sources.push(new);
+        q.joins.push((kind, on, call.clone()));
+        true
+    }
+
+    /// A join condition. Only the `==` comparisons joined by `&&` at its top level may compare
+    /// nullable columns (SQL never matches NULL keys, which is what a join wants). Anywhere else,
+    /// e.g. under `!` or `||`, NULL would change the meaning, so the strict rules apply.
+    fn join_cond(&mut self, e: &'p Expr, row: &Row) -> Option<TExpr> {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.join_cond(inner, row),
+            ExprKind::Binary { op: BinOp::And, lhs, rhs } => {
+                let l = self.join_cond(lhs, row);
+                let r = self.join_cond(rhs, row);
+                let (l, r) = (l?, r?);
+                Some(texpr(TKind::Binary { op: BinOp::And, lhs: Box::new(l), rhs: Box::new(r) }, Ty::bool(), e.span.clone()))
+            }
+            _ => {
+                let mut r = row.clone();
+                r.on_cond = matches!(e.kind, ExprKind::Binary { op: BinOp::Eq, .. });
+                let c = self.scalar(e, Some(&r))?;
+                self.expect_bool(&c, "a join condition").then_some(c)
+            }
+        }
+    }
+
+    /// Builds the ON condition from the single foreign key between the new table and the query.
+    pub(super) fn infer_join(&mut self, q: &QState, new: &Source, tspan: &Span) -> Option<TExpr> {
+        // (existing source, columns on it, columns on the new table)
+        let mut cands: Vec<(usize, Vec<String>, Vec<String>)> = Vec::new();
+        // SQLite matches table and column names case-insensitively, also inside REFERENCES
+        let col = |t: &Table, name: &str| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).map(|c| c.name.clone());
+        let resolve = |target: &Table, to: &[String]| -> Option<Vec<String>> {
+            if to.iter().all(|c| !c.is_empty()) {
+                return to.iter().map(|c| col(target, c)).collect();
+            }
+            // a foreign key without target columns references the primary key
+            let pk: Vec<String> = target.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect();
+            (pk.len() == to.len()).then_some(pk)
+        };
+        let own = |t: &Table, from: &[String]| -> Option<Vec<String>> { from.iter().map(|c| col(t, c)).collect() };
+        for (i, s) in q.sources.iter().enumerate() {
+            for fk in &s.table.fks {
+                if fk.table.eq_ignore_ascii_case(&new.table.name)
+                    && let (Some(from), Some(to)) = (own(&s.table, &fk.from), resolve(&new.table, &fk.to))
+                {
+                    cands.push((i, from, to));
+                }
+            }
+            for fk in &new.table.fks {
+                if fk.table.eq_ignore_ascii_case(&s.table.name)
+                    && let (Some(from), Some(to)) = (own(&new.table, &fk.from), resolve(&s.table, &fk.to))
+                {
+                    cands.push((i, to, from));
+                }
+            }
+        }
+        cands.sort();
+        cands.dedup();
+        if cands.len() != 1 {
+            let (what, note) = if cands.is_empty() {
+                (format!("no foreign key connects `{}` with the tables in this query", new.table.name), None)
+            }
+            else {
+                let list = cands
+                    .iter()
+                    .map(|(i, a, b)| format!("`{}.{}` = `{}.{}`", q.sources[*i].name, a.join(","), new.name, b.join(",")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (format!("several foreign keys connect `{}` with this query", new.table.name), Some(format!("candidates: {list}")))
+            };
+            // one distinct lambda parameter per table, e.g. (t, a, x) or (e, e2, x)
+            let mut params: Vec<String> = Vec::new();
+            for s in q.sources.iter().chain(std::iter::once(new)) {
+                let base = s.name.to_lowercase().chars().find(|c| c.is_alphabetic()).unwrap_or('t').to_string();
+                let mut p = base.clone();
+                let mut n = 2;
+                while params.contains(&p) {
+                    p = format!("{base}{n}");
+                    n += 1;
+                }
+                params.push(p);
+            }
+            let last = params.pop().unwrap_or_else(|| "x".to_string());
+            let mut d = Diagnostic::error("E0503", what)
+                .primary(tspan.clone(), "cannot infer the join condition")
+                .help(format!("give the condition explicitly, e.g. `.join({}, ({}, {last}) => … == {last}.…)`", self.text(tspan), params.join(", ")));
+            if let Some(n) = note {
+                d = d.note(n);
+            }
+            self.emit(d);
+            return None;
+        }
+        let (i, left, right) = cands.pop().expect("one candidate");
+        let src = &q.sources[i];
+        let mut cond: Option<TExpr> = None;
+        for (a, b) in left.iter().zip(&right) {
+            // both names were resolved against the tables above
+            let (Some(ca), Some(cb)) = (src.table.column(a), new.table.column(b)) else {
+                self.emit(Diagnostic::error("E0503", "the foreign key refers to a column that does not exist").primary(tspan.clone(), "cannot build the join condition"));
+                return None;
+            };
+            let l = texpr(TKind::Column { table: src.alias.clone(), name: a.clone() }, ca.ty.clone(), tspan.clone());
+            let r = texpr(TKind::Column { table: new.alias.clone(), name: b.clone() }, cb.ty.clone(), tspan.clone());
+            let eq = texpr(TKind::Binary { op: BinOp::Eq, lhs: Box::new(l), rhs: Box::new(r) }, Ty::bool(), tspan.clone());
+            cond = Some(match cond {
+                None => eq,
+                Some(prev) => texpr(TKind::Binary { op: BinOp::And, lhs: Box::new(prev), rhs: Box::new(eq) }, Ty::bool(), tspan.clone()),
+            });
+        }
+        cond
+    }
+
+    // ----- firing -----------------------------------------------------------------------------
+
+    pub(super) fn fire(&mut self, expr: &'p Expr, bang: &Span) -> Option<(String, Select)> {
+        let v = self.expr(expr, None);
+        let q = match v {
+            Val::Query(q) => *q,
+            Val::Table { db, table, span } => QState::new(db, table, span),
+            Val::Error => return None,
+            Val::Scalar(_) | Val::Db(_) | Val::RowRef(_) => {
+                self.emit(Diagnostic::error("E0312", "only queries can be fired").primary(expr.span.clone(), "this is not a query").secondary(bang.clone(), "fired here"));
+                return None;
+            }
+        };
+        let mut ok = true;
+        if q.first_where.is_none() && q.all_rows.is_none() {
+            ok = false;
+            let at = q.source_span.end;
+            let mut d = Diagnostic::error("E0304", "a query without a filter needs `.all_rows()`")
+                .primary(q.source_span.clone(), format!("this reads every row of `{}`", q.table_name()))
+                .note("reading, updating or deleting a whole table must be explicit");
+            d = match &q.via_alias {
+                None => d
+                    .suggest("if you really mean every row, say so", at..at, ".all_rows()", Applicability::MachineApplicable)
+                    .suggest("or add a filter", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
+                Some(a) => d
+                    .help(format!("`{a}` already applies methods, so `.all_rows()` must go directly after the table inside it"))
+                    .suggest("or add a filter here", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
+            };
+            self.emit(d);
+        }
+        if q.select.is_none() && q.all_cols.is_none() {
+            ok = false;
+            let at = bang.start;
+            let mut d = Diagnostic::error("E0305", "a query without `.select(...)` needs `.all_cols()`")
+                .primary(expr.span.clone(), format!("this returns every column of `{}`", q.table_name()))
+                .note("selecting all columns must be explicit");
+            if q.group.is_none() {
+                d = d.suggest("if you really want every column, say so", at..at, ".all_cols()", Applicability::MachineApplicable);
+            }
+            let some: Vec<String> = q.sources[0].table.columns.iter().take(2).map(|c| format!(".{}", c.name)).collect();
+            if !some.is_empty() && q.sources.len() == 1 {
+                d = d.suggest("or pick the columns you need", at..at, format!(".select({})", some.join(", ")), Applicability::HasPlaceholders);
+            }
+            self.emit(d);
+        }
+        if !ok {
+            return None;
+        }
+        let cols = match q.select.clone() {
+            Some((cols, _)) => cols,
+            None => self.all_columns(&q)?,
+        };
+        // grouped (or whole-table aggregate) queries: every column must be grouped or aggregated
+        if q.group.is_some() || q.select_has_agg() {
+            let keys = q.group.as_ref().map(|g| g.0.clone()).unwrap_or_default();
+            let why = if q.group.is_some() { "after `.group_by(...)` each output row is a group" } else { "a query that aggregates without `.group_by(...)` returns a single row" };
+            for c in &cols {
+                if let Some(s) = ungrouped(&c.expr, &keys) {
+                    self.not_grouped(s, why);
+                    return None;
+                }
+            }
+            if q.group.is_none()
+                && let Some((ks, _)) = &q.order
+                    && let Some(k) = ks.iter().find(|k| !k.expr.has_agg())
+                {
+                    self.not_grouped(k.expr.span.clone(), why);
+                    return None;
+                }
+        }
+        if q.distinct.is_some()
+            && let Some((keys, _)) = &q.order
+            && let Some(k) = keys.iter().find(|k| !cols.iter().any(|c| c.expr.same(&k.expr)))
+        {
+            self.emit(
+                Diagnostic::error("E0331", "with `.distinct()`, every ordering key must be selected")
+                    .primary(k.expr.span.clone(), "not in `.select(...)`")
+                    .note("after removing duplicates, several rows with different values of this key may have become one, so the order is not defined")
+                    .help("select the key too, or drop `.distinct()`"),
+            );
+            return None;
+        }
+        let limit = q.limit.map(|l| l.0).or_else(|| q.first.as_ref().map(|s| texpr(TKind::Int(1), Ty::new(Base::I64), s.clone())));
+        let from = From { table: q.sources[0].table.name.clone(), alias: q.sources[0].alias.clone() };
+        let joins = q.joins.into_iter().zip(&q.sources[1..]).map(|((kind, on, _), s)| Join { kind, source: From { table: s.table.name.clone(), alias: s.alias.clone() }, on }).collect();
+        Some((
+            q.db,
+            Select {
+                from,
+                joins,
+                distinct: q.distinct.is_some(),
+                cols,
+                wheres: q.wheres,
+                group_by: q.group.map(|g| g.0).unwrap_or_default(),
+                having: q.having.into_iter().map(|h| h.0).collect(),
+                order: q.order.map(|o| o.0).unwrap_or_default(),
+                limit,
+                offset: q.offset.map(|o| o.0),
+                one: q.first.is_some(),
+            },
+        ))
+    }
+
+    /// `.all_cols()`: every column of every table, which must have distinct names and mappable types.
+    pub(super) fn all_columns(&mut self, q: &QState) -> Option<Vec<OutCol>> {
+        let span = q.all_cols.clone().unwrap_or(q.source_span.clone());
+        let bad: Vec<String> = q
+            .sources
+            .iter()
+            .flat_map(|s| s.table.columns.iter().filter(|c| matches!(c.ty.base, Base::Unmappable(_))).map(move |c| format!("`{}.{}` ({})", s.name, c.name, if c.decl.is_empty() { "no declared type" } else { &c.decl })))
+            .collect();
+        if !bad.is_empty() {
+            self.emit(
+                Diagnostic::error("E0502", format!("`{}` has columns whose type yqlc cannot map", q.table_name()))
+                    .primary(span, format!("includes {}", bad.join(", ")))
+                    .help("list the columns you need with `.select(...)` instead"),
+            );
+            return None;
+        }
+        let mut cols: Vec<OutCol> = Vec::new();
+        let mut dups: Vec<String> = Vec::new();
+        for s in &q.sources {
+            for c in &s.table.columns {
+                if cols.iter().any(|o| o.name.eq_ignore_ascii_case(&c.name)) {
+                    dups.push(c.name.clone());
+                    continue;
+                }
+                let ty = c.ty.with_nullable(c.ty.nullable || s.nullable);
+                cols.push(OutCol { expr: texpr(TKind::Column { table: s.alias.clone(), name: c.name.clone() }, ty, span.clone()), name: c.name.clone() });
+            }
+        }
+        if !dups.is_empty() {
+            dups.dedup();
+            self.emit(
+                Diagnostic::error("E0315", "`.all_cols()` would return several columns with the same name")
+                    .primary(span, format!("duplicate names: {}", dups.join(", ")))
+                    .help("pick the columns you need with `.select(...)`, renaming with `as` where needed"),
+            );
+            return None;
+        }
+        Some(cols)
+    }
+}
