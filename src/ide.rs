@@ -1,0 +1,590 @@
+//! Editor features for the language server: completion and hover. They work on the tokens of
+//! the (possibly unfinished) source text plus the introspected schemas, so they keep working
+//! while the code does not compile.
+use crate::ast::ItemKind;
+use crate::diag::Span;
+use crate::schema::{Schema, Table};
+use crate::tokenizer::{Token, TokenType as T, tokenize_str};
+
+/// What the file declares: databases (with their schemas, when they could be read), aliases,
+/// fns and lets.
+#[derive(Default)]
+pub struct Ctx {
+    pub dbs: Vec<DbInfo>,
+    pub aliases: Vec<(String, String)>,
+    /// name, signature text, doc comment
+    pub fns: Vec<(String, String, Option<String>)>,
+    pub lets: Vec<(String, String)>,
+}
+
+pub struct DbInfo {
+    pub name: String,
+    pub dialect: String,
+    pub conn: String,
+    pub schema: Option<Schema>,
+}
+
+impl Ctx {
+    /// Reads the declarations of `src`; `load` gives the schema of a `(dialect, conn)`.
+    pub fn new(src: &str, load: &mut dyn FnMut(&str, &str) -> Option<Schema>) -> Ctx {
+        let lexed = tokenize_str(src);
+        let (prog, _) = crate::parser::parse(&lexed.tokens, Vec::new(), lexed.docs.clone());
+        let text = |s: &Span| src.get(s.clone()).unwrap_or("").to_string();
+        let mut ctx = Ctx::default();
+        for item in &prog.items {
+            match &item.kind {
+                ItemKind::Db { name, dialect, conn, .. } => {
+                    let schema = load(&dialect.name, conn);
+                    ctx.dbs.push(DbInfo { name: name.name.clone(), dialect: dialect.name.clone(), conn: conn.clone(), schema });
+                }
+                ItemKind::Alias { name, value } => ctx.aliases.push((name.name.clone(), text(&value.span))),
+                ItemKind::Let { name, value, rec } => ctx.lets.push((name.name.clone(), format!("let {}{} = {}", if *rec { "rec " } else { "" }, name.name, text(&value.span)))),
+                ItemKind::Fn(def) => {
+                    let sig_end = def.ret.as_ref().map_or_else(|| def.params.last().map_or(def.name.span.end, |p| p.ty.span.end + 1), |r| r.span.end);
+                    let sig = format!("fn {}", src.get(def.name.span.start..sig_end).unwrap_or(&def.name.name));
+                    ctx.fns.push((def.name.name.clone(), sig, def.doc.clone()));
+                }
+                _ => {}
+            }
+        }
+        ctx
+    }
+
+    fn db(&self, name: &str) -> Option<&DbInfo> {
+        self.dbs.iter().find(|d| d.name == name)
+    }
+
+    fn table(&self, db: &str, table: &str) -> Option<&Table> {
+        self.db(db)?.schema.as_ref()?.table(table)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Keyword,
+    Database,
+    Table,
+    Column,
+    Method,
+    Function,
+    Type,
+    Alias,
+    Lint,
+    Directive,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub label: String,
+    pub kind: Kind,
+    pub detail: String,
+    pub doc: Option<String>,
+    /// A snippet with `$1` placeholders, when the item takes arguments.
+    pub snippet: Option<String>,
+}
+
+fn item(label: &str, kind: Kind, detail: impl Into<String>) -> Item {
+    Item { label: label.to_string(), kind, detail: detail.into(), doc: None, snippet: None }
+}
+
+/// (name, signature, what it does, snippet)
+const QUERY_METHODS: &[(&str, &str, &str, &str)] = &[
+    ("where", "where(condition)", "Keeps the rows where the condition is true. After `group_by` it filters groups (HAVING) and may use select aliases.", "where(${1})"),
+    ("select", "select(expr [as name], …)", "Chooses the output columns. Name computed columns with `as`.", "select(${1})"),
+    ("all_rows", "all_rows()", "Safety marker: this statement reads or changes **every row** (no `where`). Must come right after the table.", "all_rows()"),
+    ("all_cols", "all_cols()", "Safety marker: return **every column** (SELECT *), instead of `.select(...)`.", "all_cols()"),
+    ("order_by", "order_by(key, …)", "Sorts the rows. Use `.Col.desc()` for descending order.", "order_by(${1})"),
+    ("limit", "limit(n)", "Returns at most n rows. Does not count as a filter for `.all_rows()`.", "limit(${1})"),
+    ("offset", "offset(n)", "Skips the first n rows.", "offset(${1})"),
+    ("distinct", "distinct()", "Removes duplicate rows.", "distinct()"),
+    ("first", "first()", "At most one row (LIMIT 1). Exported, the result type ends in `?`.", "first()"),
+    ("group_by", "group_by(key, …)", "One output row per group; the select may only use grouped keys and aggregates.", "group_by(${1})"),
+    ("join", "join(Db.Table [, (a, b) => condition])", "Inner join. Without a condition the foreign key is used.", "join(${1})"),
+    ("left_join", "left_join(Db.Table [, (a, b) => condition])", "Left join: the columns of the joined table become nullable.", "left_join(${1})"),
+    ("right_join", "right_join(Db.Table [, (a, b) => condition])", "Right join: the columns of the left side become nullable.", "right_join(${1})"),
+    ("full_join", "full_join(Db.Table [, (a, b) => condition])", "Full join: the columns of both sides become nullable.", "full_join(${1})"),
+    ("cross_join", "cross_join(Db.Table)", "Every pair of rows. Denied by default (`cross_join` lint).", "cross_join(${1})"),
+    ("insert", "insert({ Col: value, … } | [records] | query)", "Inserts one record, a list of records, or the rows of a query.", "insert({ ${1} })"),
+    ("update", "update({ Col: value, … })", "Updates the matching rows. Values may use the row's columns.", "update({ ${1} })"),
+    ("delete", "delete()", "Deletes the matching rows.", "delete()"),
+    ("returning", "returning(expr, …)", "Returns columns of the written rows.", "returning(${1})"),
+    ("on_conflict", "on_conflict(.Col, …)", "Upsert: what to do when the insert hits a unique key. Follow it with `.update({...})` or `.ignore()`.", "on_conflict(${1})"),
+    ("ignore", "ignore()", "On a conflict, skip the row.", "ignore()"),
+    ("union", "union(query)", "Rows of both queries, without duplicates.", "union(${1})"),
+    ("union_all", "union_all(query)", "Rows of both queries, with duplicates.", "union_all(${1})"),
+    ("intersect", "intersect(query)", "Rows in both queries.", "intersect(${1})"),
+    ("except", "except(query)", "Rows of this query that are not in the other.", "except(${1})"),
+    ("exists", "exists()", "`true` if the query has any row. Use it inside a condition.", "exists()"),
+];
+
+const SCALAR_METHODS: &[(&str, &str, &str, &str)] = &[
+    ("is_null", "is_null() -> bool", "`true` if the value is NULL.", "is_null()"),
+    ("is_some", "is_some() -> bool", "`true` if the value is not NULL.", "is_some()"),
+    ("len", "len() -> i64", "The number of characters.", "len()"),
+    ("lower", "lower() -> String", "Lowercase. On SQLite only ASCII letters change (`ascii_case_mapping`).", "lower()"),
+    ("upper", "upper() -> String", "Uppercase. On SQLite only ASCII letters change (`ascii_case_mapping`).", "upper()"),
+    ("trim", "trim() -> String", "Removes leading and trailing spaces.", "trim()"),
+    ("contains", "contains(s) -> bool", "`true` if the text contains `s`. Wildcards in `s` are matched literally.", "contains(${1})"),
+    ("starts_with", "starts_with(s) -> bool", "`true` if the text starts with `s`.", "starts_with(${1})"),
+    ("ends_with", "ends_with(s) -> bool", "`true` if the text ends with `s`.", "ends_with(${1})"),
+    ("like", "like(\"pattern\") -> bool", "SQL LIKE with a literal pattern: `%` any text, `_` one character.", "like(\"${1}\")"),
+    ("truncate", "truncate(n) -> String<n>", "Cuts the text to at most n characters.", "truncate(${1})"),
+    ("in", "in([a, b, …] | query) -> bool", "`true` if the value is in the list, or in the one-column query.", "in([${1}])"),
+    ("between", "between(lo, hi) -> bool", "`lo <= x && x <= hi`.", "between(${1}, ${2})"),
+    ("desc", "desc()", "In `order_by`: descending order.", "desc()"),
+    ("asc", "asc()", "In `order_by`: ascending order (the default).", "asc()"),
+];
+
+const FUNCTIONS: &[(&str, &str, &str, &str)] = &[
+    ("count", "count() | count(x) -> i64", "`count()` counts rows; `count(x)` counts non-NULL values of x.", "count(${1})"),
+    ("sum", "sum(x)", "Sum of a number column.", "sum(${1})"),
+    ("avg", "avg(x)", "Average; `f64` for integer and float columns.", "avg(${1})"),
+    ("min", "min(x)", "Smallest value.", "min(${1})"),
+    ("max", "max(x)", "Largest value.", "max(${1})"),
+    ("abs", "abs(x)", "Absolute value.", "abs(${1})"),
+    ("i32", "i32(x) -> i32", "Converts to `i32`.", "i32(${1})"),
+    ("i64", "i64(x) -> i64", "Converts to `i64` (rounds toward zero).", "i64(${1})"),
+    ("f64", "f64(x) -> f64", "Converts to `f64`.", "f64(${1})"),
+    ("Decimal", "Decimal(x) -> Decimal", "Converts to `Decimal`.", "Decimal(${1})"),
+    ("String", "String(x) -> String", "Converts to text.", "String(${1})"),
+];
+
+const KEYWORDS: &[(&str, &str)] = &[
+    ("fn", "a function: `fn name(p: T) = body;` (fire the body with `!` to export it)"),
+    ("alias", "an inline name for an expression or query: `alias long = .Milliseconds > 300000;`"),
+    ("let", "a named query, emitted as a CTE: `let name = query;`"),
+    ("rec", "`let rec name = base.union_all(step);`: a recursive CTE"),
+    ("if", "`if c { a } else { b }`, a CASE expression"),
+    ("else", "the other branch of an `if`"),
+    ("match", "`match x { 1 => \"a\", _ => \"b\" }`, a CASE expression"),
+    ("tx", "`Db.tx { stmt!; stmt!; }`: statements in one transaction"),
+    ("true", "bool"),
+    ("false", "bool"),
+    ("null", "the missing value of a `T?`"),
+    ("and", "logical and (also `&&`)"),
+    ("or", "logical or (also `||`)"),
+    ("not", "logical not (also `!`)"),
+    ("as", "names an output column: `.Milliseconds // 1000 as secs`"),
+];
+
+const TYPES: &[(&str, &str)] = &[
+    ("i32", "32-bit integer"),
+    ("i64", "64-bit integer"),
+    ("f64", "64-bit floating point"),
+    ("bool", "true or false"),
+    ("String", "text; `String<N>` has at most N characters"),
+    ("Decimal", "exact decimal number (money)"),
+    ("Date", "a calendar date"),
+    ("Time", "a time of day"),
+    ("DateTime", "a date and a time"),
+    ("Bytes", "binary data"),
+    ("Uuid", "a UUID"),
+    ("Json", "a JSON document"),
+    ("Query", "`Query<Table>`: a query of a table, for template parameters"),
+];
+
+const DIRECTIVES: &[(&str, &str, &str)] = &[
+    ("allow", "allow(lint, \"reason\")", "allow(${1}, \"${2}\")"),
+    ("warn", "warn(lint) | warn rows > N", "warn(${1})"),
+    ("deny", "deny(lint) | deny rows > N", "deny(${1})"),
+    ("impact", "impact on | off", "impact ${1:on};"),
+    ("pedantic", "pedantic;", "pedantic;"),
+];
+
+fn catalog_items(list: &[(&str, &str, &str, &str)], kind: Kind) -> Vec<Item> {
+    list.iter().map(|(n, sig, doc, snip)| Item { label: n.to_string(), kind, detail: sig.to_string(), doc: Some(doc.to_string()), snippet: Some(snip.to_string()) }).collect()
+}
+
+fn catalog_doc(name: &str) -> Option<(&'static str, &'static str)> {
+    QUERY_METHODS.iter().chain(SCALAR_METHODS).chain(FUNCTIONS).find(|e| e.0 == name).map(|e| (e.1, e.2))
+}
+
+/// The tokens of `src`, without the end-of-file token.
+fn tokens(src: &str) -> Vec<Token> {
+    let mut t = tokenize_str(src).tokens;
+    t.retain(|t| t.token_type != T::Eof);
+    t
+}
+
+/// The index range of the statement around token `i`: from after the previous `;` (or the
+/// start) to the next `;`, at bracket depth 0.
+fn statement(toks: &[Token], i: usize) -> std::ops::Range<usize> {
+    let mut start = i.min(toks.len());
+    let mut depth = 0i32;
+    while start > 0 {
+        match toks[start - 1].token_type {
+            T::Rpar | T::RBracket | T::RBrace => depth += 1,
+            T::Lpar | T::LBracket | T::LBrace if depth > 0 => depth -= 1,
+            T::Semicolon if depth == 0 => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    let mut end = i.min(toks.len());
+    let mut depth = 0i32;
+    while end < toks.len() {
+        match toks[end].token_type {
+            T::Lpar | T::LBracket | T::LBrace => depth += 1,
+            T::Rpar | T::RBracket | T::RBrace => depth -= 1,
+            T::Semicolon if depth <= 0 => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    start..end
+}
+
+/// The tables a statement uses: `Db.Table` and `Query<Table>` / `Query<Db.Table>`.
+fn tables_in<'c>(ctx: &'c Ctx, toks: &[Token]) -> Vec<(&'c str, &'c Table)> {
+    let mut out: Vec<(&str, &Table)> = Vec::new();
+    let mut push = |db: &'c DbInfo, t: &'c Table| {
+        if !out.iter().any(|(d, x)| *d == db.name && x.name == t.name) {
+            out.push((&db.name, t));
+        }
+    };
+    for (i, t) in toks.iter().enumerate() {
+        if t.token_type != T::Identifier {
+            continue;
+        }
+        if let Some(db) = ctx.db(&t.value)
+            && toks.get(i + 1).is_some_and(|d| d.token_type == T::Dot)
+            && let Some(name) = toks.get(i + 2)
+            && let Some(table) = db.schema.as_ref().and_then(|s| s.table(&name.value))
+        {
+            push(db, table);
+        }
+        if t.value == "Query" && toks.get(i + 1).is_some_and(|l| l.token_type == T::Lt) {
+            // Query<Track> (the only database), or Query<Db.Track>
+            let (db, name) = match (toks.get(i + 2), toks.get(i + 3), toks.get(i + 4)) {
+                (Some(d), Some(dot), Some(n)) if dot.token_type == T::Dot => (ctx.db(&d.value), n),
+                (Some(n), _, _) => (if ctx.dbs.len() == 1 { ctx.dbs.first() } else { None }, n),
+                _ => (None, t),
+            };
+            if let Some(db) = db
+                && let Some(table) = db.schema.as_ref().and_then(|s| s.table(&name.value))
+            {
+                push(db, table);
+            }
+        }
+    }
+    out
+}
+
+/// The first token of the method chain that ends just before token `end` (exclusive): skips
+/// back over names, dots and balanced bracket groups.
+fn chain_head(toks: &[Token], end: usize) -> Option<usize> {
+    let mut i = end;
+    let mut head = None;
+    while i > 0 {
+        let t = &toks[i - 1];
+        match t.token_type {
+            T::Rpar | T::RBracket => {
+                let mut depth = 0i32;
+                while i > 0 {
+                    match toks[i - 1].token_type {
+                        T::Rpar | T::RBracket => depth += 1,
+                        T::Lpar | T::LBracket => depth -= 1,
+                        _ => {}
+                    }
+                    i -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            T::Dot => {
+                i -= 1;
+                head = Some(i);
+            }
+            _ if t.is_name() => {
+                i -= 1;
+                head = Some(i);
+            }
+            _ => break,
+        }
+    }
+    head
+}
+
+fn column_item(table: &Table, c: &crate::schema::Column) -> Item {
+    let mut it = item(&c.name, Kind::Column, format!("{}.{}: {}", table.name, c.name, c.ty));
+    it.doc = Some(column_doc(table, c));
+    it
+}
+
+fn column_doc(table: &Table, c: &crate::schema::Column) -> String {
+    let mut facts = Vec::new();
+    if c.pk {
+        facts.push("primary key".to_string());
+    }
+    for fk in table.fks.iter().filter(|fk| fk.from.len() == 1 && fk.from[0] == c.name) {
+        facts.push(format!("references `{}.{}`", fk.table, fk.to.first().map(String::as_str).unwrap_or("?")));
+    }
+    if c.generated {
+        facts.push("generated".to_string());
+    }
+    else if c.has_default {
+        facts.push("has a default".to_string());
+    }
+    let decl = if c.decl.is_empty() { String::new() } else { format!(", declared `{}`", c.decl) };
+    format!("Column of `{}`{decl}{}", table.name, if facts.is_empty() { String::new() } else { format!("; {}", facts.join(", ")) })
+}
+
+/// Completion items at byte `offset`.
+pub fn complete(src: &str, offset: usize, ctx: &Ctx) -> Vec<Item> {
+    let toks = tokens(src);
+    // the tokens before the cursor; a name being typed (touching the cursor) is not context
+    let mut i = toks.partition_point(|t| t.span.end <= offset);
+    if i > 0 && toks[i - 1].span.end == offset && toks[i - 1].is_name() {
+        i -= 1;
+    }
+    let prev = |k: usize| if i >= k { toks.get(i - k) } else { None };
+
+    // `#…` directives, and lint names inside `#allow(` / `#warn(` / `#deny(`
+    if prev(1).is_some_and(|t| t.token_type == T::Hashtag) {
+        let mut v: Vec<Item> = DIRECTIVES.iter().map(|(n, sig, snip)| Item { label: n.to_string(), kind: Kind::Directive, detail: format!("#{sig}"), doc: None, snippet: Some(snip.to_string()) }).collect();
+        v.push(Item { label: "sqlite".into(), kind: Kind::Directive, detail: "#Name = sqlite(\"path\");".into(), doc: Some("Declares a database.".into()), snippet: Some("${1:Db} = sqlite(\"${2:path}\");".into()) });
+        return v;
+    }
+    if prev(1).is_some_and(|t| t.token_type == T::Lpar) && prev(2).is_some_and(|t| matches!(t.value.as_str(), "allow" | "warn" | "deny")) && prev(3).is_some_and(|t| t.token_type == T::Hashtag) {
+        return crate::diag::ALL_LINTS.iter().map(|l| item(l.name(), Kind::Lint, l.description())).collect();
+    }
+
+    if prev(1).is_some_and(|t| t.token_type == T::Dot) {
+        let before = prev(2);
+        let st = statement(&toks, i.saturating_sub(1));
+        let in_stmt = tables_in(ctx, &toks[st]);
+        // `Db.` -> tables (and `tx`)
+        if let Some(db) = before.and_then(|b| ctx.db(&b.value)).filter(|_| prev(3).is_none_or(|t| t.token_type != T::Dot)) {
+            let mut v: Vec<Item> = db
+                .schema
+                .iter()
+                .flat_map(|s| &s.tables)
+                .map(|t| {
+                    let mut it = item(&t.name, Kind::Table, format!("{} {} ({} columns)", if t.is_view { "view" } else { "table" }, t.name, t.columns.len()));
+                    let mut doc = String::new();
+                    crate::connect::table_block(t, &mut doc);
+                    it.doc = Some(format!("```yql\n{doc}```"));
+                    it
+                })
+                .collect();
+            v.push(item("tx", Kind::Keyword, "Db.tx { … } — a transaction"));
+            return v;
+        }
+        // `.Table.` inside a joined query -> that table's columns
+        if let Some(b) = before
+            && prev(3).is_some_and(|t| t.token_type == T::Dot)
+            && prev(4).is_none_or(|t| ctx.db(&t.value).is_none())
+            && let Some((_, t)) = in_stmt.iter().find(|(_, t)| t.name == b.value)
+        {
+            return t.columns.iter().map(|c| column_item(t, c)).collect();
+        }
+        let starts_value = before.is_none_or(|b| !(b.is_name() || matches!(b.token_type, T::Rpar | T::RBracket | T::Number | T::String)));
+        if starts_value {
+            // `.Col` -> columns of the statement's tables, and their names for `.Table.Col`
+            let mut v: Vec<Item> = in_stmt.iter().flat_map(|(_, t)| t.columns.iter().map(move |c| column_item(t, c))).collect();
+            if in_stmt.len() > 1 {
+                v.extend(in_stmt.iter().map(|(_, t)| item(&t.name, Kind::Table, format!("columns of `{}`: `.{}.Col`", t.name, t.name))));
+            }
+            return v;
+        }
+        // a method: query methods when the chain starts at a query, value methods otherwise
+        let head = chain_head(&toks, i - 1).map(|h| &toks[h]);
+        let query = head.is_some_and(|h| h.token_type == T::Identifier && (ctx.db(&h.value).is_some() || ctx.lets.iter().any(|l| l.0 == h.value) || ctx.fns.iter().any(|f| f.0 == h.value)));
+        // a lambda parameter: `t.` -> columns
+        if let Some(b) = before
+            && b.token_type == T::Identifier
+            && prev(3).is_none_or(|t| t.token_type != T::Dot)
+            && !query
+            && ctx.db(&b.value).is_none()
+            && !ctx.aliases.iter().any(|a| a.0 == b.value)
+        {
+            return in_stmt.iter().flat_map(|(_, t)| t.columns.iter().map(move |c| column_item(t, c))).collect();
+        }
+        return if query { catalog_items(QUERY_METHODS, Kind::Method) } else { catalog_items(SCALAR_METHODS, Kind::Method) };
+    }
+
+    // a type position
+    if prev(1).is_some_and(|t| matches!(t.token_type, T::Colon | T::Arrow | T::Lt)) {
+        let st = statement(&toks, i.saturating_sub(1));
+        let in_fn = toks[st].first().is_some_and(|t| t.token_type == T::Fn);
+        if in_fn {
+            let mut v: Vec<Item> = TYPES.iter().map(|(n, d)| item(n, Kind::Type, *d)).collect();
+            if prev(1).is_some_and(|t| matches!(t.token_type, T::Lt | T::Arrow)) {
+                v.extend(ctx.dbs.iter().flat_map(|d| d.schema.iter().flat_map(|s| &s.tables)).map(|t| item(&t.name, Kind::Table, "a table type")));
+            }
+            return v;
+        }
+    }
+
+    let mut v: Vec<Item> = KEYWORDS.iter().map(|(n, d)| item(n, Kind::Keyword, *d)).collect();
+    v.extend(ctx.dbs.iter().map(|d| item(&d.name, Kind::Database, format!("{}(\"{}\")", d.dialect, d.conn))));
+    v.extend(ctx.aliases.iter().map(|(n, t)| item(n, Kind::Alias, format!("alias {n} = {t}"))));
+    v.extend(ctx.lets.iter().map(|(n, t)| item(n, Kind::Alias, t.clone())));
+    v.extend(ctx.fns.iter().map(|(n, sig, doc)| Item { label: n.clone(), kind: Kind::Function, detail: sig.clone(), doc: doc.clone(), snippet: Some(format!("{n}(${{1}})")) }));
+    v.extend(catalog_items(FUNCTIONS, Kind::Function));
+    v
+}
+
+/// Hover text (markdown) for the name at byte `offset`, and the span it covers.
+pub fn hover(src: &str, offset: usize, ctx: &Ctx) -> Option<(Span, String)> {
+    let toks = tokens(src);
+    let i = toks.iter().position(|t| t.span.start <= offset && offset <= t.span.end && t.is_name())?;
+    let t = &toks[i];
+    let prev = |k: usize| if i >= k { toks.get(i - k) } else { None };
+    let after_dot = prev(1).is_some_and(|p| p.token_type == T::Dot);
+    let called = toks.get(i + 1).is_some_and(|n| n.token_type == T::Lpar);
+    let code = |s: &str| format!("```yql\n{s}\n```");
+
+    if !after_dot {
+        if let Some(db) = ctx.db(&t.value) {
+            let tables = db.schema.as_ref().map_or_else(|| "the schema could not be read".to_string(), |s| format!("{} tables", s.tables.len()));
+            return Some((t.span.clone(), format!("{}\n\nDatabase, {tables}.", code(&format!("#{} = {}(\"{}\");", db.name, db.dialect, db.conn)))));
+        }
+        if let Some((_, sig, doc)) = ctx.fns.iter().find(|f| f.0 == t.value) {
+            return Some((t.span.clone(), format!("{}{}", code(sig), doc.as_ref().map(|d| format!("\n\n{d}")).unwrap_or_default())));
+        }
+        if let Some((n, v)) = ctx.aliases.iter().find(|a| a.0 == t.value) {
+            return Some((t.span.clone(), code(&format!("alias {n} = {v};"))));
+        }
+        if let Some((_, v)) = ctx.lets.iter().find(|l| l.0 == t.value) {
+            return Some((t.span.clone(), code(&format!("{v};"))));
+        }
+        if called && let Some((sig, doc)) = catalog_doc(&t.value) {
+            return Some((t.span.clone(), format!("{}\n\n{doc}", code(sig))));
+        }
+        if let Some((n, d)) = TYPES.iter().find(|x| x.0 == t.value) {
+            return Some((t.span.clone(), format!("`{n}`: {d}")));
+        }
+        if let Some((n, d)) = KEYWORDS.iter().find(|x| x.0 == t.value) {
+            return Some((t.span.clone(), format!("`{n}`: {d}")));
+        }
+        return None;
+    }
+
+    // `Db.Table`
+    if let Some(db) = prev(2).and_then(|d| ctx.db(&d.value)).filter(|_| prev(3).is_none_or(|p| p.token_type != T::Dot))
+        && let Some(table) = ctx.table(&db.name, &t.value)
+    {
+        let mut s = String::new();
+        crate::connect::table_block(table, &mut s);
+        return Some((t.span.clone(), code(s.trim_end())));
+    }
+    if called && let Some((sig, doc)) = catalog_doc(&t.value) {
+        return Some((t.span.clone(), format!("{}\n\n{doc}", code(&format!(".{sig}")))));
+    }
+    // a column: of the table named before it (`.Track.Name`), or of the statement's tables
+    let st = statement(&toks, i);
+    let in_stmt = tables_in(ctx, &toks[st]);
+    let qualifier = prev(2).filter(|_| prev(3).is_some_and(|p| p.token_type == T::Dot));
+    let hits: Vec<String> = in_stmt
+        .iter()
+        .filter(|(_, tb)| qualifier.is_none_or(|q| q.value == tb.name))
+        .filter_map(|(_, tb)| tb.column(&t.value).map(|c| format!("{}\n\n{}", code(&format!("{}.{}: {}", tb.name, c.name, c.ty)), column_doc(tb, c))))
+        .collect();
+    if !hits.is_empty() {
+        return Some((t.span.clone(), hits.join("\n\n---\n\n")));
+    }
+    // `.Table` in a joined query
+    if let Some((_, tb)) = in_stmt.iter().find(|(_, tb)| tb.name == t.value) {
+        let mut s = String::new();
+        crate::connect::table_block(tb, &mut s);
+        return Some((t.span.clone(), code(s.trim_end())));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(src: &str) -> Ctx {
+        let db = concat!(env!("CARGO_MANIFEST_DIR"), "/test_db/Chinook_Sqlite.sqlite");
+        Ctx::new(src, &mut |_, _| crate::schema::introspect_sqlite(std::path::Path::new(db)).ok())
+    }
+
+    fn labels(src: &str) -> Vec<String> {
+        let at = src.find('|').unwrap();
+        let src = src.replacen('|', "", 1);
+        complete(&src, at, &ctx(&src)).into_iter().map(|i| i.label).collect()
+    }
+
+    const HEAD: &str = "#Music = sqlite(\"x\");\n";
+
+    #[test]
+    fn completes_tables_columns_and_methods() {
+        let l = labels(&format!("{HEAD}Music.|"));
+        assert!(l.contains(&"Track".to_string()) && l.contains(&"Album".to_string()), "{l:?}");
+        let l = labels(&format!("{HEAD}Music.Tr|"));
+        assert!(l.contains(&"Track".to_string()));
+        let l = labels(&format!("{HEAD}Music.Track.where(.|)"));
+        assert!(l.contains(&"Milliseconds".to_string()) && !l.contains(&"where".to_string()), "{l:?}");
+        let l = labels(&format!("{HEAD}Music.Track.where(.Mi|"));
+        assert!(l.contains(&"Milliseconds".to_string()));
+        let l = labels(&format!("{HEAD}Music.Track.|"));
+        assert!(l.contains(&"where".to_string()) && l.contains(&"all_rows".to_string()), "{l:?}");
+        let l = labels(&format!("{HEAD}Music.Track.where(.TrackId > 1).|"));
+        assert!(l.contains(&"select".to_string()), "{l:?}");
+        let l = labels(&format!("{HEAD}Music.Track.where(.Name.|)"));
+        assert!(l.contains(&"contains".to_string()) && !l.contains(&"select".to_string()), "{l:?}");
+        // joins: `.Album.` gives that table's columns, and `.` offers the table names too
+        let l = labels(&format!("{HEAD}Music.Track.all_rows().join(Music.Album).select(.Album.|)"));
+        assert!(l.contains(&"Title".to_string()) && !l.contains(&"Milliseconds".to_string()), "{l:?}");
+        let l = labels(&format!("{HEAD}Music.Track.all_rows().join(Music.Album).select(.|)"));
+        assert!(l.contains(&"Album".to_string()) && l.contains(&"Title".to_string()), "{l:?}");
+        // a lambda parameter
+        let l = labels(&format!("{HEAD}Music.Track.where((t) => t.|)"));
+        assert!(l.contains(&"Composer".to_string()), "{l:?}");
+        // other statements' tables do not leak in
+        let l = labels(&format!("{HEAD}Music.Album.all_rows().all_cols()!;\nMusic.Track.where(.|)"));
+        assert!(!l.contains(&"Title".to_string()), "{l:?}");
+    }
+
+    #[test]
+    fn completes_names_directives_lints_and_types() {
+        let l = labels(&format!("{HEAD}alias long = .Milliseconds > 1;\nfn f(x: i64) = x;\n|"));
+        assert!(l.contains(&"Music".to_string()) && l.contains(&"long".to_string()) && l.contains(&"f".to_string()) && l.contains(&"count".to_string()), "{l:?}");
+        assert!(labels("#|").contains(&"allow".to_string()));
+        assert!(labels(&format!("{HEAD}#allow(cro|")).contains(&"cross_join".to_string()));
+        let l = labels(&format!("{HEAD}fn f(q: Query<|"));
+        assert!(l.contains(&"Track".to_string()) && l.contains(&"i64".to_string()), "{l:?}");
+        // template parameter of type Query<Track>: its columns
+        let l = labels(&format!("{HEAD}fn f(q: Query<Track>) = q.where(.|"));
+        assert!(l.contains(&"Milliseconds".to_string()), "{l:?}");
+    }
+
+    fn hover_at(src: &str) -> Option<String> {
+        let at = src.find('|').unwrap();
+        let src = src.replacen('|', "", 1);
+        hover(&src, at, &ctx(&src)).map(|h| h.1)
+    }
+
+    #[test]
+    fn hovers() {
+        let h = hover_at(&format!("{HEAD}Music.Track.where(.Mill|iseconds > 1).select(.Name)!;")).unwrap();
+        assert!(h.contains("Track.Milliseconds: i64"), "{h}");
+        let h = hover_at(&format!("{HEAD}Music.Track.where(.Composer.is_so|me()).select(.Name)!;")).unwrap();
+        assert!(h.contains("is_some()"), "{h}");
+        let h = hover_at(&format!("{HEAD}Music.Tr|ack.where(.TrackId > 1).select(.Name)!;")).unwrap();
+        assert!(h.contains("table Track") && h.contains("Composer"), "{h}");
+        let h = hover_at(&format!("{HEAD}Mu|sic.Track.where(.TrackId > 1).select(.Name)!;")).unwrap();
+        assert!(h.contains("sqlite(\"x\")") && h.contains("11 tables"), "{h}");
+        let h = hover_at(&format!("{HEAD}--- One track.\nfn t(id: i64) -> String<200> = Music.Track.where(.TrackId == id).select(.Name)!;\nt|;")).unwrap();
+        assert!(h.contains("fn t(id: i64) -> String<200>") && h.contains("One track."), "{h}");
+        let h = hover_at(&format!("{HEAD}Music.Track.all_rows().join(Music.Album).select(.Album.Ti|tle)!;")).unwrap();
+        assert!(h.contains("Album.Title: String<160>"), "{h}");
+    }
+
+    #[test]
+    fn catalogs_cover_the_checker() {
+        for m in crate::check::QUERY_METHODS {
+            assert!(QUERY_METHODS.iter().any(|e| e.0 == *m), "query method `{m}` has no completion entry");
+        }
+        for m in crate::check::SCALAR_METHODS {
+            assert!(SCALAR_METHODS.iter().any(|e| e.0 == *m), "method `{m}` has no completion entry");
+        }
+        for f in crate::check::FUNCTIONS {
+            assert!(FUNCTIONS.iter().any(|e| e.0 == *f), "function `{f}` has no completion entry");
+        }
+    }
+}

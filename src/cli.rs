@@ -118,8 +118,13 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
             return parse_connect(it);
         }
         if first && arg == "lsp" {
-            if let Some(extra) = it.next() {
-                return Err(format!("unexpected argument `{}`; `lsp` takes none", extra.to_string_lossy()));
+            // editor clients add their transport flags (vscode-languageclient: `--stdio`,
+            // `--clientProcessId=N`); stdio is the only transport, so they need no action
+            for extra in it {
+                let e = extra.to_string_lossy();
+                if e != "--stdio" && !e.starts_with("--clientProcessId") {
+                    return Err(format!("unexpected argument `{e}`; `lsp` takes none"));
+                }
             }
             return Ok(Command::Lsp);
         }
@@ -300,6 +305,8 @@ mod tests {
         assert!(p(&["connect", "x.db"]).is_err());
         assert!(p(&["connect", "sqlite", "x.db", "--name", "1x"]).is_err());
         assert_eq!(p(&["lsp"]), Ok(Command::Lsp));
+        assert_eq!(p(&["lsp", "--stdio", "--clientProcessId=42"]), Ok(Command::Lsp));
+        assert!(p(&["lsp", "x"]).is_err());
         assert!(p(&["fix", "a", "b"]).is_err());
         assert!(p(&["-c", "a", "fix"]).unwrap_err().contains("must come first"));
         let Ok(Command::Compile(c)) = p(&["-c", "a", "--impact", "--explain-opt"]) else { panic!() };

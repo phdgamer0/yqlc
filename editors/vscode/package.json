@@ -50,7 +50,7 @@
         "yql.serverPath": {
           "type": "string",
           "default": "yqlc",
-          "markdownDescription": "Path to the `yqlc` binary. The extension runs `yqlc lsp` and talks LSP over stdio. A bare name is looked up on `PATH`.",
+          "markdownDescription": "Path to the `yqlc` binary (not a `cargo run` command); `~` is expanded. The extension runs `yqlc lsp` and talks LSP over stdio. A bare name is looked up on `PATH`, then in `~/.cargo/bin`.",
           "scope": "machine-overridable"
         },
         "yql.trace.server": {

@@ -1,7 +1,7 @@
 # YQL for VS Code
 
-Syntax highlighting and language-server support for [YQL](../../docs/BOOK.md), the typesafe query
-language that `yqlc` compiles to SQL.
+Syntax highlighting and language-server support for YQL, the typesafe query
+language that `yqlc` compiles to SQL. The language guide is `docs/BOOK.md` in the yqlc repository.
 
 ## Features
 

@@ -2193,8 +2193,10 @@ name comes from the file name unless you pass `--name`; without `-o` the file is
 existing file is only replaced with `--force`. The database is opened read-only.
 
 `yqlc lsp` runs the language server that editors talk to over standard input and output. It
-shows the compiler's diagnostics as you type, offers suggestions as quick fixes, and explains error
-codes and lint names on hover. Row counts are skipped in the editor unless the file says
+shows the compiler's diagnostics as you type, offers suggestions as quick fixes, and completes
+table names (after `Music.`), the columns of the statement's tables (after `.`), methods,
+functions, keywords and your own aliases and fns. Hovering shows a column's type, a table's
+columns, an fn's signature and doc comment, or the explanation of an error code or lint. Row counts are skipped in the editor unless the file says
 `#impact on;`. Plugins for VS Code and Neovim are in `editors/`.
 
 Human diagnostics are colored when standard error is a terminal; set `NO_COLOR` to turn colors

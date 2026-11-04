@@ -18,7 +18,7 @@ Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check/` (types, safety ru
 - `src/diag.rs`: diagnostics, the rustc-style renderer, did-you-mean, and the lint registry
 - `src/schema.rs`: read-only SQLite introspection; `src/types.rs`: YQL types and the DB type mapping
 - `src/explain.rs`: `yqlc explain` texts. Every error code needs one (a test enforces this)
-- `src/cli.rs`: argument parsing; `src/fix.rs`: `yqlc fix`; `src/connect.rs`: `yqlc connect` (starter file with the schema as a comment); `src/lsp.rs`: `yqlc lsp`, the language server (hand-written JSON-RPC over stdio with serde_json; `tests/lsp.rs` drives it)
+- `src/cli.rs`: argument parsing; `src/fix.rs`: `yqlc fix`; `src/connect.rs`: `yqlc connect` (starter file with the schema as a comment); `src/lsp.rs`: `yqlc lsp`, the language server (hand-written JSON-RPC over stdio with serde_json; `tests/lsp.rs` drives it); `src/ide.rs`: its completion and hover, token-based so they work on code that does not compile
 - `editors/`: VS Code extension and Neovim plugin (syntax highlighting + LSP client)
 - `examples/`: 36 example programs; `tests/examples.rs` compiles and runs all of them
 - `tests/exec.rs`, `tests/m2.rs`, `tests/m3.rs` and `tests/m4.rs` run generated SQL on real databases (with bound parameters; writes run on fresh copies of Chinook) and check the results. `tests/regressions.rs` has one test per bug found in review. `tests/diagnostics.rs` holds the insta snapshots of error output (review them with `cargo insta review`, or `INSTA_UPDATE=always cargo test` and read the diff) and a no-panic fuzz test.

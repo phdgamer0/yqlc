@@ -6,6 +6,7 @@ pub mod decimal;
 pub mod diag;
 pub mod explain;
 pub mod fix;
+pub mod ide;
 pub mod ir;
 pub mod lsp;
 pub mod optimizer;
@@ -214,6 +215,11 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
                 queries.join(","),
                 allows.join(",")
             );
+            // indented for people reading it; the text above is valid JSON by construction
+            let manifest = match serde_json::from_str::<serde_json::Value>(&manifest).and_then(|v| serde_json::to_string_pretty(&v)) {
+                Ok(pretty) => pretty + "\n",
+                Err(_) => manifest,
+            };
             outputs.push(DbOutput { name: name.clone(), dialect: dialect.clone(), conn: conn.clone(), sql, manifest });
         }
     }

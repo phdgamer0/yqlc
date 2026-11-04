@@ -32,15 +32,15 @@ pub trait SchemaLoader {
 const MAX_ALIAS_DEPTH: usize = 32;
 const MAX_EXPANSION: usize = 100_000;
 const DIALECTS: &[&str] = &["sqlite", "postgres", "mysql", "tsql"];
-const QUERY_METHODS: &[&str] = &[
+pub(crate) const QUERY_METHODS: &[&str] = &[
     "all_rows", "all_cols", "where", "select", "order_by", "limit", "offset", "distinct", "first", "join", "left_join", "right_join", "full_join", "cross_join",
     "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore", "union", "union_all", "intersect", "except", "exists",
 ];
 const FUTURE_QUERY_METHODS: &[&str] = &["drop", "truncate", "add_column", "rename_column", "drop_column", "add_index"];
-const SCALAR_METHODS: &[&str] = &["is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between"];
+pub(crate) const SCALAR_METHODS: &[&str] = &["is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between"];
 const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat", "year", "month", "day", "hour", "minute", "second", "date", "diff_days", "over"];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
-const FUNCTIONS: &[&str] = &["i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max"];
+pub(crate) const FUNCTIONS: &[&str] = &["i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max"];
 const FUTURE_FUNCTIONS: &[&str] = &[
     "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil", "floor", "round", "greatest", "least", "row_number", "raw", "Date", "Time",
     "DateTime", "bool", "Bytes", "Uuid", "Json",

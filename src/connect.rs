@@ -50,7 +50,7 @@ fn yql_string(s: &str) -> String {
 }
 
 /// A table's columns as `.Name: type @pk @ref(Other.Col)` lines.
-fn table_block(t: &Table, out: &mut String) {
+pub(crate) fn table_block(t: &Table, out: &mut String) {
     let kind = if t.is_view { "view" } else { "table" };
     out.push_str(&format!("{kind} {} {{\n", in_comment(&t.name)));
     let width = t.columns.iter().map(|c| c.name.chars().count()).max().unwrap_or(0);

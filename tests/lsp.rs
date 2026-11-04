@@ -36,7 +36,7 @@ impl Client {
 
 #[test]
 fn diagnostics_quick_fixes_and_hover() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_yqlc")).arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yqlc")).args(["lsp", "--stdio"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut c = Client { stdin: child.stdin.take().unwrap(), stdout: BufReader::new(child.stdout.take().unwrap()) };
 
     c.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "capabilities": {} } }));
@@ -66,6 +66,18 @@ fn diagnostics_quick_fixes_and_hover() {
     c.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 21 } } }));
     let hv = c.recv();
     assert!(hv["result"]["contents"]["value"].as_str().unwrap().contains("E0202"), "{hv}");
+
+    // completion after `(.`: the columns of Track; after `Music.`: the tables
+    c.send(json!({ "jsonrpc": "2.0", "id": 5, "method": "textDocument/completion", "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 19 } } }));
+    let items = c.recv()["result"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(items.contains(&"TrackId".to_string()) && items.contains(&"Milliseconds".to_string()), "{items:?}");
+    c.send(json!({ "jsonrpc": "2.0", "id": 6, "method": "textDocument/completion", "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 6 } } }));
+    let items = c.recv()["result"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(items.contains(&"Album".to_string()) && items.contains(&"Track".to_string()), "{items:?}");
+    // hover on a table shows its columns
+    c.send(json!({ "jsonrpc": "2.0", "id": 7, "method": "textDocument/hover", "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 8 } } }));
+    let hv = c.recv();
+    assert!(hv["result"]["contents"]["value"].as_str().unwrap().contains("Milliseconds"), "{hv}");
 
     // a fixed text clears the diagnostics; several quick changes are coalesced into one check
     for (v, t) in [(2, text.replace("trackid", "Track")), (3, text.replace("trackid", "TrackId"))] {
