@@ -502,8 +502,9 @@ DB.tx {
 ## 11. Ahead-of-time safety checks
 
 1. **Impact report**: for each UPDATE/DELETE (and INSERT…SELECT), yqlc runs a read-only `COUNT(*)`
-   of the same `where` against the DB, inside a transaction that is rolled back, and reports e.g.
-   `warning: delete affects 3503 rows (Track)`.
+   of the same `where` against the DB (on a connection opened read-only), and reports it as a non-failing
+   `info` diagnostic, e.g. `info[impact]: this delete affects 3 rows of Track` (label: `3 of 3503 rows (0.1%)`).
+   It becomes a warning or error only when it crosses a `#warn` / `#deny` threshold.
    - On by default for `sqlite(...)`, because it is a local file and cheap to query.
    - For `postgres/mysql/tsql` it is opt-in (`--impact` or `#impact on;`), so a compile never
      silently queries what may be a production server. Introspection always happens.
@@ -727,7 +728,7 @@ Rules:
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
 | E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold |
 | E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
@@ -911,11 +912,60 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `unguarded_length` (warn), because SQLite cannot reject a `String<N>` parameter that is too long. The limit is in
   the manifest.
 
-## 18. Open questions
+## 18. Semantics decided during implementation (milestone 3)
+
+**Writes**
+- `.insert(...)` is called directly on a table (not after other methods, not through an alias that
+  applies methods) and takes a record `{ Col: value, … }`, a list of records (all setting the same
+  columns, E0334), or a query whose output columns are matched to the table's columns **by name**.
+- Values are checked per column. The column must exist (E0202) and be writable: not a generated column
+  (E0337), and not in a view (E0336). The value must have the exact type (E0301), and NULL (or a `T?`)
+  is only allowed for nullable columns (E0302). Strings must fit: a `String<N>` longer than the column,
+  or an unbounded `String`, needs `.truncate(n)` (E0303).
+- Inserts must set every NOT NULL column that has no default and is not an `INTEGER PRIMARY KEY` (a rowid
+  alias, which SQLite fills in) (E0333).
+- `.update({...})` and `.delete()` work on one table's rows chosen by `.where` / `.all_rows()`. They cannot be
+  combined with joins, grouping, projection, ordering or limits (E0332), and need `.where` or `.all_rows()`
+  (E0304). Update values may use the row (`.UnitPrice * 2d`).
+- After a write only `.returning(...)` may follow (and for inserts `.on_conflict(...)` then `.update({...})` /
+  `.ignore()`). `.returning` is like `.select` without aggregates, and is emitted unqualified.
+- `.on_conflict(cols)` must name exactly a primary key or a non-partial unique index/constraint (E0335).
+  The upsert `.update` sees the existing row through `.Col`. `INSERT … SELECT … ON CONFLICT` gets a
+  `WHERE 1` when the select has no filter (SQLite's parser needs it).
+- Lints: `update_pk` (warn), `plaintext_secret` (deny; a string literal or parameter written to a column
+  whose name contains password/passwd/pwd/secret/token/api_key/apikey), and `delete_without_returning_in_tx` (warn).
+
+**Transactions**
+- `DB.tx { s1!; s2!; }`: every statement must be fired and run on `DB` (E0204). Nesting and non-statement
+  items are errors, and an empty transaction is E0105. Emitted as `BEGIN;` … `COMMIT;`.
+
+**Impact and thresholds**
+- Counts run for update, delete and `insert(query)` on SQLite by default (`#impact off;` disables them),
+  never for statements that use parameters. A failed count is an `info` with the reason.
+- `#warn rows > N;` / `#deny rows > N;` (whole numbers) and `#warn ratio > R;` / `#deny ratio > R;`
+  (0..=1, the share of the table's current rows; not applied to inserts) are file-wide (E0338 if malformed).
+- `#allow(impact, "reason")` on an item (or file-wide with `;`) exempts it from thresholds; its count is
+  still reported as `info`. `#impact` may appear once (E0338).
+- A count that runs longer than 5 seconds is stopped and reported as an `info`. Counts see the database as it
+  is at compile time, not after earlier statements of the same file.
+- Compiling never writes to a database or its directory: schema reads and counts use read-only
+  connections, opened `immutable` when no `-wal` file is pending (so WAL databases get no `-shm`/`-wal` files).
+- `plaintext_secret` follows literals and parameters through `.truncate`, string functions, casts, `++` and
+  `??`, and also checks `insert(query)` columns.
+- `INTEGER PRIMARY KEY DESC` (column-constraint form) is not a rowid alias in SQLite; it is introspected
+  as an ordinary (nullable unless NOT NULL) column. `NOT NULL DEFAULT NULL` counts as no default.
+- Known limitation: the always-true detection behind E0321 recognizes simple tautologies (`x == x`,
+  `a || !a`, constants, empty `.contains("")`), not arithmetic identities such as `.id + 0 == .id`.
+
+**Exports**
+- Exported writes are `:exec` (insert) / `:execrows` (update, delete), or `:one` / `:many` with
+  `.returning` (`:one` for an insert of a single record).
+
+## 19. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 19. Implementation notes
+## 20. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split
@@ -926,6 +976,9 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - Milestone 2 (done): joins (FK-inferred and explicit, all join kinds, lambdas, `.Table.Col`), `group_by`,
   aggregates and HAVING, `fn` (exported with bound parameters and a JSON manifest, and templates),
   `Query<T>` / scalar parameter types, and return annotations.
+- Milestone 3 (done): insert (records, lists, queries), update, delete, `.returning`, upserts,
+  `tx { }`, row-impact `info` diagnostics with `#warn` / `#deny` thresholds and `#impact`, and the
+  data-safety lints `plaintext_secret`, `update_pk` and `delete_without_returning_in_tx`.
 - Everything else in this spec currently reports E0110 "not supported yet". In particular: `let`
   (CTEs), `type`, `if`/`match`, subqueries, set operations, window functions, `raw`, date functions,
-  DML/DDL, `tx`, `use`, and the other dialects.
+  DDL, `use`, and the other dialects.

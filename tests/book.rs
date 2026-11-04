@@ -42,7 +42,8 @@ fn book_examples_compile() {
     for ex in &all {
         let src = if ex.code.lines().any(|l| l.starts_with("#Music =")) { ex.code.clone() } else { format!("#Music = sqlite(\"{db}\");\n{}", ex.code) };
         let c = compile(&src, "book.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
-        let codes: Vec<String> = c.diags.iter().map(|d| d.code_str()).collect();
+        // `info` diagnostics (row-impact counts) are informational and never fail the build
+        let codes: Vec<String> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).map(|d| d.code_str()).collect();
         let ok = match &ex.expect {
             None => codes.is_empty(),
             Some(code) => codes.contains(code),

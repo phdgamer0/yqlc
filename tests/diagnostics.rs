@@ -98,6 +98,8 @@ fn random_input_never_panics() {
         "--- doc\n", "-> Track?", "x", "q", "(t, a) => ", "t => ", "t.", "a.", ".join(Music.Album", ".left_join(Music.Genre", ".right_join(", ".cross_join(",
         ".join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId)", ".group_by(", "count()", "sum(", "avg(", "max(", "min(", ".Album.Title", ".Track.Name",
         "f(", "g(Music.Track)", "{", "}", "alias b = ", "String<5>", "i64?", "Query<", ">", "?", ":", "#allow(cross_join, \"r\")\n",
+        ".insert({", ".insert([{", "GenreId: 1", "Name: \"x\"", "}", "])", ".update({", ".delete()", ".returning(", ".on_conflict(.GenreId)", ".ignore()",
+        "Music.tx {", "Music.Genre", "#warn rows > 10;\n", "#deny ratio > 0.5;\n", "#impact off;\n", "null", "Music.Genre.insert(Music.MediaType", "{ a: 1 }", "{}", " == { x: ", "#allow(impact, \"r\")\n",
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for _ in 0..6000 {

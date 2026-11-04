@@ -45,6 +45,12 @@ pub enum ItemKind {
     Unsupported { name: Option<Ident> },
     /// `fn name(params) -> ret = body;` or `fn name(params) -> ret { alias …; body }`
     Fn(FnDef),
+    /// `DB.tx { stmt!; stmt!; }`: the statements run in one transaction.
+    Tx { db: Ident, stmts: Vec<(Expr, Span)>, close: Span },
+    /// `#warn rows > 1000;`, `#deny ratio > 0.5;`
+    Threshold { level: Ident, metric: Ident, value: String, value_span: Span },
+    /// `#impact on;` / `#impact off;`
+    Impact { on: bool },
 }
 
 /// A type written in source: `i64`, `String<200>`, `Track?`, `Query<Music.Track>`.
@@ -178,6 +184,8 @@ pub enum ExprKind {
     Lambda { params: Vec<Ident>, body: Box<Expr> },
     /// `(a, b as x)` as a lambda body: several output columns or ordering keys.
     Tuple(Vec<Arg>),
+    /// `{ Name: "x", UnitPrice: 0.99d }`: values for an insert or update.
+    Record(Vec<(Ident, Expr)>),
     Paren(Box<Expr>),
     /// Placeholder after a syntax error.
     Error,
