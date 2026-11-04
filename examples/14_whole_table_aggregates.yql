@@ -1,0 +1,21 @@
+-- 14: Aggregates without grouping.
+-- A `.select` with aggregates and no `.group_by` turns the query into one group that may be
+-- empty, so `sum`, `avg`, `min` and `max` are nullable there. `count()` never is.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+Music.Track.where(.Milliseconds > 600000).select(count() as n, (sum(.Milliseconds) ?? 0) as total_ms)!;
+
+Music.Track.all_rows().select(
+  count() as tracks,
+  (min(.Milliseconds) ?? 0) as shortest,
+  (max(.Milliseconds) ?? 0) as longest,
+  (avg(.Milliseconds) ?? 0.0) as mean
+)!;
+
+-- count(x) counts non-NULL values; on a nullable column that is a lint, so say it is intended
+#allow(count_nullable, "we want the number of tracks that have a composer")
+Music.Track.all_rows().select(count() as tracks, count(.Composer) as with_composer)!;
+
+-- invoice totals are Decimal; SQLite sums them in floating point
+#allow(inexact_decimal, "a dashboard figure, rounded for display")
+Music.Invoice.where(.BillingCountry.is_some()).select(count() as invoices, sum(.Total) as revenue)!;

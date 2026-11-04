@@ -1,0 +1,19 @@
+-- 05: Explicit conversions.
+-- YQL never converts implicitly, not even i64 to f64. Call the type as a function instead.
+-- A conversion keeps nullability: `f64(.Bytes)` is `f64?`.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- minutes as a float, and the price rounded toward zero
+Music.Track.where(.TrackId < 6).select(
+  .Name,
+  f64(.Milliseconds) / 60000.0 as minutes,
+  i64(.UnitPrice) as whole_price,
+  Decimal(.Milliseconds) as ms_decimal,
+  String(.TrackId) as id_text
+)!;
+
+-- kilobytes of a nullable column: the result stays nullable, so give it a default
+Music.Track.where(.TrackId < 6).select(.Name, (f64(.Bytes) ?? 0.0) / 1024.0 as kib)!;
+
+-- `String(...)` is unbounded, so it can be concatenated with anything
+Music.Album.where(.AlbumId < 4).select("#" ++ String(.AlbumId) ++ " " ++ .Title as label)!;

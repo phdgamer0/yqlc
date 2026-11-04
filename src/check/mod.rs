@@ -34,9 +34,9 @@ const MAX_EXPANSION: usize = 100_000;
 const DIALECTS: &[&str] = &["sqlite", "postgres", "mysql", "tsql"];
 const QUERY_METHODS: &[&str] = &[
     "all_rows", "all_cols", "where", "select", "order_by", "limit", "offset", "distinct", "first", "join", "left_join", "right_join", "full_join", "cross_join",
-    "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore",
+    "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore", "union", "union_all", "intersect", "except", "exists",
 ];
-const FUTURE_QUERY_METHODS: &[&str] = &["union", "union_all", "intersect", "except", "exists", "drop", "truncate", "add_column", "rename_column", "drop_column", "add_index"];
+const FUTURE_QUERY_METHODS: &[&str] = &["drop", "truncate", "add_column", "rename_column", "drop_column", "add_index"];
 const SCALAR_METHODS: &[&str] = &["is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between"];
 const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat", "year", "month", "day", "hour", "minute", "second", "date", "diff_days", "over"];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
@@ -61,6 +61,20 @@ struct AliasEntry<'p> {
     index: usize,
     span: Span,
     used: Cell<bool>,
+}
+
+/// `let name = query;`
+struct CteEntry {
+    db: String,
+    select: Select,
+    /// The CTE as a read-only table, with the query's output columns.
+    table: Rc<Table>,
+    index: usize,
+    span: Span,
+    used: Cell<bool>,
+    /// Other `let`s its query uses (they must be emitted before it).
+    deps: Vec<String>,
+    recursive: bool,
 }
 
 struct FnEntry<'p> {
@@ -101,6 +115,8 @@ struct Row {
     agg: AggCtx,
     /// Output columns visible to a `.where` after `.group_by` (HAVING).
     outputs: Vec<OutCol>,
+    /// The query's database.
+    db: String,
 }
 
 /// A parameter type: a value, or a query over one table.
@@ -131,6 +147,8 @@ enum Val {
     Table { db: String, table: Rc<Table>, span: Span },
     /// A lambda parameter: one of the query's tables.
     RowRef(usize),
+    /// A lambda parameter of an enclosing query (correlated subquery): (level in `outer`, table).
+    OuterRef(usize, usize),
     Error,
 }
 
@@ -147,6 +165,8 @@ pub struct Checked {
     pub thresholds: Vec<Threshold>,
     /// `#impact on;` / `#impact off;`, if given.
     pub impact: Option<bool>,
+    /// `#pedantic;` was given.
+    pub pedantic: bool,
 }
 
 pub struct Checker<'p, 'l> {
@@ -156,6 +176,19 @@ pub struct Checker<'p, 'l> {
     db_order: Vec<String>,
     aliases: HashMap<String, AliasEntry<'p>>,
     fns: HashMap<String, FnEntry<'p>>,
+    ctes: HashMap<String, CteEntry>,
+    /// `let`s referred to by the statement being checked.
+    used_ctes: Vec<String>,
+    /// Rows of the enclosing queries while a subquery is checked (innermost last).
+    outer: Vec<Row>,
+    /// Only `outer[outer_visible..]` may be referred to (alias and fn bodies cannot see their caller's rows).
+    outer_visible: usize,
+    /// Number of references to enclosing rows so far, to tell correlated subqueries apart.
+    outer_hits: usize,
+    /// The `let rec` whose recursive step is being checked.
+    rec_step: Option<String>,
+    /// Names that a statement used but could not find.
+    unresolved: std::collections::HashSet<String>,
     /// Parameters and local aliases of the fn being checked or expanded.
     locals: HashMap<String, Local<'p>>,
     /// While expanding a local alias, only local aliases defined before it are visible.
@@ -182,6 +215,7 @@ pub struct Checker<'p, 'l> {
     allows: Vec<(String, String, usize)>,
     thresholds: Vec<Threshold>,
     impact: Option<bool>,
+    pedantic: bool,
 }
 
 /// The rows a statement returns, for checking return annotations.
@@ -241,6 +275,13 @@ impl<'p, 'l> Checker<'p, 'l> {
             db_order: Vec::new(),
             aliases: HashMap::new(),
             fns: HashMap::new(),
+            ctes: HashMap::new(),
+            used_ctes: Vec::new(),
+            outer: Vec::new(),
+            outer_visible: 0,
+            outer_hits: 0,
+            unresolved: std::collections::HashSet::new(),
+            rec_step: None,
             locals: HashMap::new(),
             local_alias_limit: usize::MAX,
             diags: Vec::new(),
@@ -258,6 +299,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             allows: Vec::new(),
             thresholds: Vec::new(),
             impact: None,
+            pedantic: false,
         }
     }
 
@@ -333,6 +375,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let mut stmts = Vec::new();
         for (i, item) in prog.items.iter().enumerate() {
             self.visible = i;
+            self.used_ctes.clear();
             self.expansion = 0;
             self.expansion_reported = false;
             self.poisoned_use = false;
@@ -348,17 +391,22 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
                 ItemKind::Alias { name, value } => self.alias_item(i, name, value),
                 ItemKind::Fire { expr, bang } => match self.fire(expr, bang) {
-                    Some((db, kind, one)) => stmts.push(Stmt { db, kind, item: i, span: expr.span.clone(), export: None, tx: None, one }),
+                    Some((db, kind, one)) => {
+                        let ctes = self.take_ctes();
+                        stmts.push(Stmt { db, kind, item: i, span: expr.span.clone(), export: None, tx: None, one, ctes });
+                    }
                     None => self.ensure_error(before, &item.span),
                 },
                 ItemKind::Tx { db, stmts: body, close } => self.tx_item(i, db, body, close, &mut stmts),
                 ItemKind::Threshold { level, metric, value, value_span } => self.threshold_item(level, metric, value, value_span),
+                ItemKind::Let { name, value, rec } => self.let_item(i, name, value, *rec),
                 ItemKind::Impact { on } => {
                     if self.impact.is_some() {
                         self.emit(Diagnostic::error("E0338", "`#impact` is set more than once").primary(item.span.clone(), "second `#impact`").help("keep one `#impact on;` or `#impact off;`"));
                     }
                     self.impact = Some(*on);
                 }
+                ItemKind::Pedantic => self.pedantic = true,
                 ItemKind::Bare { expr } => self.bare(expr),
                 ItemKind::Unsupported { name } => {
                     if let Some(n) = name {
@@ -380,7 +428,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // after a cut-off expansion, some definitions were never reached, so "unused" would be wrong
         if !syntax_errors && !self.any_expansion_cut {
             for (name, a) in &self.aliases {
-                if !a.used.get() {
+                if !self.unresolved.contains(name) && !a.used.get() {
                     let mut d = Diagnostic::lint(Lint::UnusedAlias, format!("alias `{name}` is never used"))
                         .primary(a.span.clone(), "defined here")
                         .help("remove it, or use it in a fired statement");
@@ -389,7 +437,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
             }
             for (name, f) in &self.fns {
-                if f.def.bang.is_none() && !f.used.get() {
+                if !self.unresolved.contains(name) && f.def.bang.is_none() && !f.used.get() {
                     let mut d = Diagnostic::lint(Lint::UnusedFn, format!("function `{name}` is never used"))
                         .primary(f.def.name.span.clone(), "defined here")
                         .help("a fn without `!` is only inlined where it is called; fire its body with `!` to export it as a prepared statement");
@@ -397,18 +445,28 @@ impl<'p, 'l> Checker<'p, 'l> {
                     unused.push((f.def.name.span.start, d));
                 }
             }
+            for (name, c) in &self.ctes {
+                if !self.unresolved.contains(name) && !c.used.get() {
+                    let mut d = Diagnostic::lint(Lint::UnusedLet, format!("`let {name}` is never used")).primary(c.span.clone(), "defined here");
+                    d.item = Some(c.index);
+                    unused.push((c.span.start, d));
+                }
+            }
             for (name, db) in &self.dbs {
-                if !db.used.get() {
+                if !self.unresolved.contains(name) && !db.used.get() {
                     let mut d = Diagnostic::lint(Lint::UnusedDb, format!("database `{name}` is declared but never used")).primary(db.span.clone(), "declared here");
                     d.item = Some(db.index);
                     unused.push((db.span.start, d));
                 }
             }
         }
+        // a definition with an error of its own is reported once, not also as unused
+        let errors: Vec<usize> = self.diags.iter().filter(|d| d.severity == crate::diag::Severity::Error).filter_map(|d| d.primary_span().map(|s| s.start)).collect();
+        unused.retain(|(_, d)| d.item.and_then(|i| prog.items.get(i)).is_none_or(|it| !errors.iter().any(|e| it.span.contains(e))));
         unused.sort_by_key(|(s, _)| *s);
         self.diags.extend(unused.into_iter().map(|(_, d)| d));
         let dbs = self.db_order.iter().map(|n| (n.clone(), self.dbs[n].dialect.clone(), self.dbs[n].conn.clone())).collect();
-        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact }
+        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic }
     }
 
     fn lint_attrs(&mut self, item: usize, attrs: &[LintAttr]) {
@@ -435,12 +493,13 @@ impl<'p, 'l> Checker<'p, 'l> {
             return None;
         };
         if level == Level::Allow && a.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
-            let at = a.lint.span.end;
+            // replaces everything between the lint name and `)`, including a blank reason
+            let gap = a.lint.span.end..a.span.end.saturating_sub(1).max(a.lint.span.end);
             self.emit(
                 Diagnostic::error("E0701", format!("`#allow({})` needs a reason", a.lint.name))
                     .primary(a.span.clone(), "silencing a lint must be justified")
                     .note("reasons are copied into the build manifest so reviewers can audit them")
-                    .suggest("add a reason", at..at, ", \"<why this is fine>\"", Applicability::HasPlaceholders),
+                    .suggest("add a reason", gap, ", \"<why this is fine>\"", Applicability::HasPlaceholders),
             );
             return None;
         }
@@ -456,6 +515,42 @@ impl<'p, 'l> Checker<'p, 'l> {
             .map(|d| d.span.clone())
             .or_else(|| self.aliases.get(name).map(|a| a.span.clone()))
             .or_else(|| self.fns.get(name).map(|f| f.def.name.span.clone()))
+            .or_else(|| self.ctes.get(name).map(|c| c.span.clone()))
+    }
+
+    /// Whether an SQL alias is already used by an enclosing query.
+    fn alias_taken(&self, alias: &str) -> bool {
+        self.outer.iter().any(|r| r.sources.iter().any(|s| s.alias.eq_ignore_ascii_case(alias)))
+    }
+
+    /// A new query over a table, with an SQL alias that does not clash with enclosing queries.
+    fn new_query(&self, db: String, table: Rc<Table>, span: Span) -> QState {
+        let mut alias = table.name.clone();
+        let mut n = 2;
+        while self.alias_taken(&alias) {
+            alias = format!("{}_{n}", table.name);
+            n += 1;
+        }
+        QState::new(db, table, span, alias)
+    }
+
+    /// The `let`s the current statement uses, with their dependencies, in definition order.
+    fn take_ctes(&mut self) -> Vec<Cte> {
+        let mut names: Vec<String> = std::mem::take(&mut self.used_ctes);
+        let mut i = 0;
+        while i < names.len() {
+            if let Some(c) = self.ctes.get(&names[i]) {
+                for d in c.deps.clone() {
+                    if !names.contains(&d) {
+                        names.push(d);
+                    }
+                }
+            }
+            i += 1;
+        }
+        names.sort_by_key(|n| self.ctes.get(n).map(|c| c.index).unwrap_or(usize::MAX));
+        names.dedup();
+        names.iter().filter_map(|n| self.ctes.get(n)).map(|c| Cte { name: c.table.name.clone(), select: c.select.clone(), recursive: c.recursive }).collect()
     }
 
     fn duplicate_name(&mut self, name: &Ident) -> bool {
@@ -557,10 +652,23 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         if t.path.len() != 1 || !SCALAR_TYPES.contains(&head.name.as_str()) {
             let mut d = Diagnostic::error("E0208", format!("unknown type `{}`", t.path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."))).primary(t.span.clone(), "not a type");
-            if let Some(s) = did_you_mean(&head.name, SCALAR_TYPES.iter().copied().chain(["Query"])) {
+            // a table name where a query type is meant: `-> Track` instead of `-> Query<Track>`
+            let n_diags = self.diags.len();
+            let is_table = t.args.is_empty() && self.query_type(t).is_some();
+            self.diags.truncate(n_diags);
+            if is_table {
+                let written = self.text(&t.span).trim_end_matches('?').to_string();
+                d = d.note(format!("`{written}` is a table; a value of a whole query has the type `Query<{written}>`")).suggest(
+                    format!("write `Query<{written}>`"),
+                    t.span.clone(),
+                    format!("Query<{written}>"),
+                    Applicability::MaybeIncorrect,
+                );
+            }
+            else if let Some(s) = did_you_mean(&head.name, SCALAR_TYPES.iter().copied().chain(["Query"])) {
                 d = d.suggest(format!("did you mean `{s}`?"), head.span.clone(), s, certainty(&head.name, s));
             }
-            d = d.note("parameter types are `i32 i64 f64 Decimal bool String String<N> Date Time DateTime Bytes Uuid Json`, `T?`, and `Query<Table>`");
+            d = d.note("types are `i32 i64 f64 Decimal bool String String<N> Date Time DateTime Bytes Uuid Json`, `T?`, and `Query<Table>`");
             self.emit(d);
             return None;
         }
@@ -697,6 +805,15 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.unused_locals(&frame, def);
         }
         let (db, kind, one) = fired?;
+        // A whole-table aggregate (no `group_by`) returns exactly one row; filtering groups
+        // (HAVING), an offset or `limit(0)` can leave none.
+        let (one, exact_agg) = match &kind {
+            StmtKind::Select(s) if s.group_by.is_empty() && s.compound.is_empty() && s.cols.iter().any(|c| c.expr.has_agg()) => {
+                let may_drop = !s.having.is_empty() || s.offset.is_some() || s.limit.as_ref().is_some_and(|l| !matches!(l.kind, TKind::Int(n) if n >= 1));
+                (true, !may_drop)
+            }
+            _ => (one, false),
+        };
         if self.is_sqlite(&db) {
             for (t, p) in &params {
                 if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t {
@@ -721,10 +838,163 @@ impl<'p, 'l> Checker<'p, 'l> {
                 );
                 return None;
             }
-            self.check_export_ret(r, kind.result_cols(), one, def);
+            // inserting one record returns exactly one row, unless a conflict skips it
+            let exact = exact_agg || one && matches!(&kind, StmtKind::Insert(i) if !matches!(&i.conflict, Some(c) if c.action == crate::ir::ConflictAction::Nothing));
+            self.check_export_ret(r, kind.result_cols(), one, exact, def);
         }
         let span = def.body.span.clone();
-        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params }), tx: None, one })
+        let ctes = self.take_ctes();
+        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params }), tx: None, one, ctes })
+    }
+
+    /// `let name = query;` and `let rec name = base.union_all(step);`: a named query (CTE), usable
+    /// like a read-only table by later statements.
+    fn let_item(&mut self, index: usize, name: &Ident, value: &'p Expr, rec: bool) {
+        let before = self.diags.len();
+        self.let_inner(index, name, value, rec);
+        if !self.ctes.contains_key(&name.name) && self.global_span(&name.name).is_none() {
+            // the `let` failed: later uses of its name are follow-on errors and stay quiet, but
+            // the failure itself must have been reported
+            self.ensure_error(before, &(name.span.start..value.span.end));
+            self.poisoned.insert(name.name.clone());
+        }
+    }
+
+    fn let_inner(&mut self, index: usize, name: &Ident, value: &'p Expr, rec: bool) {
+        if self.duplicate_name(name) {
+            return;
+        }
+
+        self.used_ctes.clear();
+        let (base_expr, step) = match (&value.kind, rec) {
+            (ExprKind::Method { recv, name: m, args, .. }, true) if matches!(m.name.as_str(), "union" | "union_all") && args.len() == 1 => (&**recv, Some((m, &args[0].expr))),
+            (_, true) => {
+                // still check the query, for its own errors and so its names count as used
+                let _ = self.cte_body(value);
+                self.emit(
+                    Diagnostic::error("E0342", "`let rec` must be `base.union_all(step)` or `base.union(step)`")
+                        .primary(value.span.clone(), "not a recursive query")
+                        .help("the base rows come first; the step refers to the `let rec` name to produce more rows"),
+                );
+                return;
+            }
+            _ => (value, None),
+        };
+        let Some((db, base)) = self.cte_body(base_expr) else { return };
+        let mut deps = std::mem::take(&mut self.used_ctes);
+        if let Some(t) = self.dbs.get(&db).and_then(|d| d.tables.as_ref()).and_then(|ts| ts.keys().find(|t| t.eq_ignore_ascii_case(&name.name)).cloned()) {
+            self.emit(
+                Diagnostic::error("E0341", format!("`let {}` has the same name as the table `{db}.{t}`", name.name))
+                    .primary(name.span.clone(), "in SQL this name would hide the table")
+                    .help("choose a different name"),
+            );
+            return;
+        }
+        let table = |cols: &[OutCol]| {
+            Rc::new(Table {
+                name: name.name.clone(),
+                columns: cols
+                    .iter()
+                    .map(|c| crate::schema::Column { name: c.name.clone(), ty: c.expr.ty.clone(), decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false })
+                    .collect(),
+                fks: Vec::new(),
+                indexes: Vec::new(),
+                unique_keys: Vec::new(),
+                is_view: true,
+                is_cte: true,
+            })
+        };
+        let entry = CteEntry { db: db.clone(), table: table(&base.cols), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
+        let Some((op_name, step_expr)) = step else {
+            self.ctes.insert(name.name.clone(), CteEntry { deps, ..entry });
+            return;
+        };
+        // the step sees the `let rec` itself, with the base's columns
+        let entry = CteEntry { recursive: true, ..entry };
+        self.ctes.insert(name.name.clone(), entry);
+        let saved_visible = self.visible;
+        self.visible = index + 1;
+        let saved_rec = self.rec_step.replace(name.name.clone());
+        let step_checked = self.cte_body(step_expr);
+        self.rec_step = saved_rec;
+        self.visible = saved_visible;
+        let self_refs = self.used_ctes.iter().filter(|n| **n == name.name).count();
+        deps.extend(self.used_ctes.drain(..).filter(|n| *n != name.name));
+        let Some((step_db, step_sel)) = step_checked else {
+            self.ctes.remove(&name.name);
+            return;
+        };
+        let fail = |s: &mut Self, msg: String, label: &str| {
+            s.emit(Diagnostic::error("E0342", msg).primary(step_expr.span.clone(), label.to_string()));
+            s.ctes.remove(&name.name);
+        };
+        if step_db != db {
+            fail(self, "the step of a `let rec` must run on the same database".to_string(), "another database");
+            return;
+        }
+        if self_refs != 1 {
+            let msg = if self_refs == 0 { format!("the step does not refer to `{}`, so nothing is recursive; use a plain `let`", name.name) } else { format!("the step refers to `{}` more than once", name.name) };
+            fail(self, msg, "the step");
+            return;
+        }
+        if !step_sel.group_by.is_empty() || step_sel.cols.iter().any(|c| c.expr.has_agg()) || step_sel.distinct {
+            fail(self, "the step of a `let rec` cannot group, aggregate or use `.distinct()`".to_string(), "not allowed in a recursive step");
+            return;
+        }
+        let base_cols = self.ctes[&name.name].select.cols.clone();
+        if base_cols.len() != step_sel.cols.len() {
+            fail(self, format!("the step returns {} columns, the base {}", step_sel.cols.len(), base_cols.len()), "different number of columns");
+            return;
+        }
+        for (b, st) in base_cols.iter().zip(&step_sel.cols) {
+            if !fits(&st.expr.ty, &b.expr.ty) {
+                self.emit(
+                    Diagnostic::error("E0301", format!("column `{}` is `{}` in the base but `{}` in the step", b.name, b.expr.ty, st.expr.ty))
+                        .primary(st.expr.span.clone(), format!("this is `{}`", st.expr.ty))
+                        .note("columns are matched by position; the step's values must fit the base's types"),
+                );
+                self.ctes.remove(&name.name);
+                return;
+            }
+        }
+        let op = if op_name.name == "union" { SetOp::Union } else { SetOp::UnionAll };
+        let e = self.ctes.get_mut(&name.name).expect("inserted above");
+        e.select.compound.push((op, step_sel));
+        e.deps = deps;
+    }
+
+    /// The query of a `let`: rows must be chosen explicitly (`.where` / `.all_rows()`); all
+    /// columns are kept unless `.select(...)` narrows them.
+    fn cte_body(&mut self, e: &'p Expr) -> Option<(String, Select)> {
+        // a value (operator, literal, column, …) can never be a query: say so before checking it
+        let query_shaped = matches!(e.kind, ExprKind::Method { .. } | ExprKind::Member { .. } | ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Paren(_) | ExprKind::Error);
+        if !query_shaped {
+            self.emit(
+                Diagnostic::error("E0312", "`let` names a query")
+                    .primary(e.span.clone(), "this is a value, not a query")
+                    .help("to name a value or condition, use `alias`"),
+            );
+            return None;
+        }
+        let q = match self.expr(e, None) {
+            Val::Query(q) => *q,
+            Val::Table { db, table, span } => self.new_query(db, table, span),
+            Val::Error => return None,
+            _ => {
+                self.emit(
+                    Diagnostic::error("E0312", "`let` names a query")
+                        .primary(e.span.clone(), "not a query")
+                        .help("to name a value or condition, use `alias`"),
+                );
+                return None;
+            }
+        };
+        if q.dml.is_some() {
+            self.emit(Diagnostic::error("E0312", "a `let` cannot write rows").primary(e.span.clone(), "this query writes"));
+            return None;
+        }
+        let db = q.db.clone();
+        self.finish_select(q, &e.span, e.span.end, true).map(|s| (db, s))
     }
 
     /// `DB.tx { s1!; s2!; }`: statements that run in one transaction on one database.
@@ -774,7 +1044,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                         .help("add `.returning(...)` with the key columns, so the caller can see what was removed"),
                 );
             }
-            stmts.push(Stmt { db: sdb, kind, item: index, span: expr.span.clone(), export: None, tx: Some(index), one });
+            let ctes = self.take_ctes();
+            stmts.push(Stmt { db: sdb, kind, item: index, span: expr.span.clone(), export: None, tx: Some(index), one, ctes });
         }
         if !self.errors_since(before) {
             out.extend(stmts);
@@ -843,8 +1114,9 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// `-> Track?` on an exported fn: the result must be exactly the table's columns, and `?`
-    /// must match `.first()`.
-    fn check_export_ret(&mut self, r: &TypeExpr, cols: &[OutCol], one: bool, def: &FnDef) {
+    /// must match `.first()`. `exact` is a result of exactly one row (an insert of one record).
+    fn check_export_ret(&mut self, r: &TypeExpr, cols: &[OutCol], one: bool, exact: bool, def: &FnDef) {
+        let one = one && !exact;
         let select = ResultShape { cols, one };
         let wrong = |s: &mut Self, msg: String| {
             s.emit(Diagnostic::error("E0327", format!("`{}` does not return `{}`", def.name.name, s.text(&r.span))).primary(r.span.clone(), msg));
@@ -865,14 +1137,30 @@ impl<'p, 'l> Checker<'p, 'l> {
                 };
                 if !ok {
                     let got = select.cols.iter().map(|c| c.expr.ty.to_string()).collect::<Vec<_>>().join(", ");
-                    let rows = if select.one { "at most one row" } else { "many rows" };
+                    let rows = if select.one {
+                        "at most one row"
+                    }
+                    else if exact {
+                        "one row"
+                    }
+                    else {
+                        "many rows"
+                    };
                     let want = col.filter(|_| select.cols.len() == 1).map(|c| format!("; write `-> {}{}`", c.base, if select.one || c.nullable { "?" } else { "" })).unwrap_or_default();
                     wrong(self, format!("the query returns {rows} of ({got}){want}"));
                 }
             }
             Some(PType::Query { table, .. }) => {
                 if r.nullable != select.one {
-                    let msg = if select.one { "`.first()` returns at most one row, so the type must end in `?`" } else { "a query without `.first()` returns many rows; `?` means at most one row" };
+                    let msg = if select.one {
+                        "the query returns at most one row, so the type must end in `?`"
+                    }
+                    else if exact {
+                        "the query returns exactly one row; `?` means at most one row"
+                    }
+                    else {
+                        "a query without `.first()` returns many rows; `?` means at most one row"
+                    };
                     wrong(self, msg.to_string());
                     return;
                 }
@@ -1014,6 +1302,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let inner_row = row.map(|r| Row { lambda: Vec::new(), ..r.clone() });
         let saved_locals = std::mem::replace(&mut self.locals, frame);
         let saved_limit = std::mem::replace(&mut self.local_alias_limit, usize::MAX);
+        let saved_outer = std::mem::replace(&mut self.outer_visible, self.outer.len());
         self.visible = index;
         self.expanding.push((format!("fn `{}`", name.name), call.span.clone(), index));
         let before = self.diags.len();
@@ -1026,6 +1315,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         self.expanding.pop();
         self.visible = saved_visible;
         self.local_alias_limit = saved_limit;
+        self.outer_visible = saved_outer;
         let v = Self::at_use_site(v, &name.name, &call.span);
         // the declared return type
         if let (Some(Some(t)), Some(r)) = (ret, &def.ret) {
@@ -1083,10 +1373,15 @@ impl<'p, 'l> Checker<'p, 'l> {
             ExprKind::Call { name, args } if self.fns.contains_key(&name.name) && !self.locals.contains_key(&name.name) => self.call_fn(e, name, args, row),
             ExprKind::Method { recv, name, args, call_span } => {
                 let rv = self.expr(recv, row);
-                match rv {
+                // a query inside a row context is a subquery: it may refer to the enclosing rows
+                let pushed = matches!(rv, Val::Table { .. } | Val::Query(_)) && row.is_some();
+                if pushed {
+                    self.outer.push(row.expect("checked").clone());
+                }
+                let v = match rv {
                     Val::Error => Val::Error,
                     Val::Table { db, table, span } => {
-                        let q = QState::new(db, table, span);
+                        let q = self.new_query(db, table, span);
                         self.query_method(q, name, args, call_span)
                     }
                     Val::Query(q) => self.query_method(*q, name, args, call_span),
@@ -1103,7 +1398,15 @@ impl<'p, 'l> Checker<'p, 'l> {
                         );
                         Val::Error
                     }
+                    Val::OuterRef(..) => {
+                        self.emit(Diagnostic::error("E0206", format!("a row has no method `{}`", name.name)).primary(name.span.clone(), "unknown method").help("pick a column first, e.g. `t.Name`"));
+                        Val::Error
+                    }
+                };
+                if pushed {
+                    self.outer.pop();
                 }
+                v
             }
             _ => match self.scalar(e, row) {
                 Some(t) => Val::Scalar(t),
@@ -1118,6 +1421,12 @@ impl<'p, 'l> Checker<'p, 'l> {
         {
             return Val::RowRef(*i);
         }
+        for level in (self.outer_visible..self.outer.len()).rev() {
+            if let Some((_, i)) = self.outer[level].lambda.iter().rev().find(|(n, _)| *n == id.name) {
+                self.outer_hits += 1;
+                return Val::OuterRef(level, *i);
+            }
+        }
         if let Some(l) = self.locals.get(&id.name) {
             l.used.set(true);
             match &l.kind {
@@ -1130,7 +1439,25 @@ impl<'p, 'l> Checker<'p, 'l> {
                     }
                     return Val::Scalar(t);
                 }
-                LocalKind::Query(v) => return Self::at_use_site(v.clone(), &id.name, &id.span),
+                LocalKind::Query(v) => {
+                    let mut v = v.clone();
+                    // the query was built at the call site; under enclosing rows its SQL names must not clash
+                    if let Val::Query(q) = &mut v {
+                        // taken by an enclosing query, or by the row this expression is evaluated in
+                        let taken = |me: &Self, a: &str| me.alias_taken(a) || row.is_some_and(|r| r.sources.iter().any(|s| s.alias.eq_ignore_ascii_case(a)));
+                        let clashing: Vec<String> = q.sources.iter().map(|s| s.alias.clone()).filter(|a| !a.is_empty() && taken(self, a)).collect();
+                        for old in clashing {
+                            let mut n = 2;
+                            let mut new = format!("{old}_{n}");
+                            while taken(self, &new) || q.sources.iter().any(|s| s.alias.eq_ignore_ascii_case(&new)) {
+                                n += 1;
+                                new = format!("{old}_{n}");
+                            }
+                            q.rename_alias(&old, &new);
+                        }
+                    }
+                    return Self::at_use_site(v, &id.name, &id.span);
+                }
                 LocalKind::Alias(value, order) => {
                     let (value, order) = (*value, *order);
                     if !self.spend(1, &id.span) {
@@ -1146,11 +1473,13 @@ impl<'p, 'l> Checker<'p, 'l> {
                         return Val::Error;
                     }
                     let saved = std::mem::replace(&mut self.local_alias_limit, order);
+                    let saved_outer = std::mem::replace(&mut self.outer_visible, self.outer.len());
                     let inner_row = row.map(|r| Row { lambda: Vec::new(), ..r.clone() });
                     self.expanding.push((format!("alias `{}`", id.name), id.span.clone(), self.visible));
                     let v = self.expr(value, inner_row.as_ref());
                     self.expanding.pop();
                     self.local_alias_limit = saved;
+                    self.outer_visible = saved_outer;
                     if let Val::Scalar(t) = &v
                         && !self.spend(t.size(), &id.span)
                     {
@@ -1205,6 +1534,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             // A top-level alias sees neither fn locals nor lambda parameters (hygiene).
             let saved_visible = self.visible;
             let saved_locals = std::mem::take(&mut self.locals);
+            let saved_outer = std::mem::replace(&mut self.outer_visible, self.outer.len());
             self.visible = index;
             self.expanding.push((format!("alias `{}`", id.name), id.span.clone(), index));
             let inner_row = row.map(|r| Row { lambda: Vec::new(), ..r.clone() });
@@ -1212,12 +1542,36 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.expanding.pop();
             self.visible = saved_visible;
             self.locals = saved_locals;
+            self.outer_visible = saved_outer;
             if let Val::Scalar(t) = &v
                 && !self.spend(t.size(), &id.span)
             {
                 return Val::Error;
             }
             return Self::at_use_site(v, &id.name, &id.span);
+        }
+        if let Some(c) = self.ctes.get(&id.name) {
+            c.used.set(true);
+            if c.index >= self.visible {
+                let span = c.span.clone();
+                self.emit(
+                    Diagnostic::error("E0203", format!("`{}` is used before it is defined", id.name))
+                        .primary(id.span.clone(), "used here")
+                        .secondary(span, "defined later here"),
+                );
+                return Val::Error;
+            }
+            let (db, table) = (c.db.clone(), c.table.clone());
+            if self.rec_step.as_deref() == Some(id.name.as_str()) && (row.is_some() || !self.outer.is_empty()) {
+                self.emit(
+                    Diagnostic::error("E0342", format!("the recursive step must read `{}` directly, not in a subquery", id.name))
+                        .primary(id.span.clone(), "used inside a subquery")
+                        .help(format!("join `{}` in the step, e.g. `T.all_rows().join({}, (t, r) => …)`", id.name, id.name)),
+                );
+                return Val::Error;
+            }
+            self.used_ctes.push(id.name.clone());
+            return Val::Table { db, table, span: id.span.clone() };
         }
         if let Some(f) = self.fns.get(&id.name) {
             f.used.set(true);
@@ -1238,6 +1592,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             .chain(self.locals.keys().map(|k| k.as_str()))
             .chain(row.into_iter().flat_map(|r| r.lambda.iter().map(|(n, _)| n.as_str())))
             .collect();
+        // a later definition of this name is not "unused": something tried to use it
+        self.unresolved.insert(id.name.clone());
         let mut d = Diagnostic::error("E0203", format!("cannot find `{}`", id.name)).primary(id.span.clone(), "not found in this scope");
         if let Some(s) = did_you_mean(&id.name, candidates) {
             let s = s.to_string();
@@ -1268,7 +1624,12 @@ impl<'p, 'l> Checker<'p, 'l> {
                 Some(texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty, sp.clone()))
             }
             None => {
-                let mut d = Diagnostic::error("E0202", format!("unknown column `{}` on `{}`", name.name, t.name)).primary(name.span.clone(), "no such column");
+                let mut d = if t.name.is_empty() {
+                    Diagnostic::error("E0202", format!("no output column `{}`", name.name)).primary(name.span.clone(), "not a column of the combined rows")
+                }
+                else {
+                    Diagnostic::error("E0202", format!("unknown column `{}` on `{}`", name.name, t.name)).primary(name.span.clone(), "no such column")
+                };
                 if let Some(s) = did_you_mean(&name.name, t.columns.iter().map(|c| c.name.as_str())) {
                     d = d.suggest(format!("did you mean `{s}`?"), name.span.clone(), s, certainty(&name.name, s));
                 }
@@ -1368,6 +1729,13 @@ impl<'p, 'l> Checker<'p, 'l> {
             Val::Error => Val::Error,
             Val::RowRef(i) => {
                 let Some(src) = row.map(|r| r.sources[i].clone()) else { return Val::Error };
+                match self.source_column(&src, name, &e.span) {
+                    Some(t) => Val::Scalar(t),
+                    None => Val::Error,
+                }
+            }
+            Val::OuterRef(level, i) => {
+                let src = self.outer[level].sources[i].clone();
                 match self.source_column(&src, name, &e.span) {
                     Some(t) => Val::Scalar(t),
                     None => Val::Error,

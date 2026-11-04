@@ -51,6 +51,17 @@ pub enum ItemKind {
     Threshold { level: Ident, metric: Ident, value: String, value_span: Span },
     /// `#impact on;` / `#impact off;`
     Impact { on: bool },
+    /// `#pedantic;`: enables the pedantic lint group for this file.
+    Pedantic,
+    /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
+    Let { name: Ident, value: Expr, rec: bool },
+}
+
+/// A `match` arm pattern: a literal, or `_`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Lit(Expr),
+    Wildcard(Span),
 }
 
 /// A type written in source: `i64`, `String<200>`, `Track?`, `Query<Music.Track>`.
@@ -186,6 +197,10 @@ pub enum ExprKind {
     Tuple(Vec<Arg>),
     /// `{ Name: "x", UnitPrice: 0.99d }`: values for an insert or update.
     Record(Vec<(Ident, Expr)>),
+    /// `if c { a } else if d { b } else { e }`: `branches` are the (condition, value) pairs.
+    If { branches: Vec<(Expr, Expr)>, otherwise: Box<Expr> },
+    /// `match x { 1 => a, 2 => b, _ => c }`
+    Match { scrutinee: Box<Expr>, arms: Vec<(Pattern, Expr)> },
     Paren(Box<Expr>),
     /// Placeholder after a syntax error.
     Error,

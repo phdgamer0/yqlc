@@ -16,11 +16,32 @@ pub struct CompileArgs {
     pub pedantic: bool,
     pub opt_level: u8,
     pub format: Format,
+    pub impact: bool,
+    pub explain_opt: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FixArgs {
+    pub in_path: PathBuf,
+    pub dry_run: bool,
+    pub pedantic: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ConnectArgs {
+    pub dialect: String,
+    pub db_path: PathBuf,
+    pub out_path: Option<PathBuf>,
+    pub name: Option<String>,
+    pub force: bool,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Compile(CompileArgs),
+    Fix(FixArgs),
+    Connect(ConnectArgs),
+    Lsp,
     Explain(String),
     Help,
     Version,
@@ -31,15 +52,31 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn show_usage() -> &'static str {
     "YQLC - a type-safe, ahead-of-time compiler from YQL to SQL
 Usage: yqlc -c FILE [FLAGS]
-       yqlc explain CODE
+       yqlc fix FILE [--dry-run] [--pedantic]
+       yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
+       yqlc explain CODE|LINT
+       yqlc lsp
     -c    --compile  FILE      The .yql file to compile
     -o    --output   PATH      Output file, or a directory (ending in `/`) for one file per database.
                                Without -o the SQL is printed to standard output
     -t    --target   DIALECT   Override the dialect of every database (sqlite)
           --allow-warnings     Warnings no longer fail the build (by default they do)
           --pedantic           Enable the pedantic lint group
+          --impact             Count the rows each write affects on server databases too
+                               (always on for sqlite unless the file says `#impact off;`)
     -O0 | -O1 | -O2            Optimizer level (default -O1)
+          --explain-opt        Report every optimizer rewrite
           --format   human|json  Diagnostic format (default human)
+
+    fix FILE                   Apply the machine-applicable suggestions to FILE, in place
+          --dry-run            Print the changes instead of writing them
+
+    connect sqlite DB_FILE     Write a starter .yql file for an existing database, with its
+                               schema as a comment at the bottom (printed without -o)
+          --name     NAME      The database handle name (default: from the file name)
+          --force              Overwrite an existing output file
+
+    lsp                        Run the language server on standard input/output
     -v    --version            Print the version
     -h    --help               Print this message"
 }
@@ -61,6 +98,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut pedantic = false;
     let mut opt_level: Option<u8> = None;
     let mut format: Option<Format> = None;
+    let mut impact = false;
+    let mut explain_opt = false;
     let mut first = true;
     while let Some(raw) = it.next() {
         let arg = raw.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())?;
@@ -71,6 +110,18 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
                 return Err(format!("unexpected argument `{}`", extra.to_string_lossy()));
             }
             return Ok(Command::Explain(code));
+        }
+        if first && arg == "fix" {
+            return parse_fix(it);
+        }
+        if first && arg == "connect" {
+            return parse_connect(it);
+        }
+        if first && arg == "lsp" {
+            if let Some(extra) = it.next() {
+                return Err(format!("unexpected argument `{}`; `lsp` takes none", extra.to_string_lossy()));
+            }
+            return Ok(Command::Lsp);
         }
         first = false;
         match arg.as_str() {
@@ -101,6 +152,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
             }
             "--allow-warnings" => allow_warnings = true,
             "--pedantic" => pedantic = true,
+            "--impact" => impact = true,
+            "--explain-opt" => explain_opt = true,
             "-O0" | "-O1" | "-O2" => {
                 if opt_level.is_some() {
                     return Err("the optimizer level is given more than once".to_string());
@@ -121,8 +174,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
                 return Err(if other.starts_with('-') {
                     format!("unknown flag `{other}`")
                 }
-                else if first_arg && other == "fix" {
-                    "the `fix` subcommand is not implemented yet".to_string()
+                else if !first_arg && other == "fix" {
+                    "`fix` is a subcommand and must come first: `yqlc fix FILE`".to_string()
                 }
                 else {
                     format!("unexpected argument `{other}`; did you mean `-c {other}`?")
@@ -141,7 +194,65 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
         pedantic,
         opt_level: opt_level.unwrap_or(1),
         format: format.unwrap_or(Format::Human),
+        impact,
+        explain_opt,
     }))
+}
+
+fn parse_connect(mut it: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut out_path = None;
+    let mut name = None;
+    let mut force = false;
+    while let Some(raw) = it.next() {
+        let arg = raw.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())?;
+        match arg.as_str() {
+            "-o" | "--output" if out_path.is_none() => out_path = Some(PathBuf::from(value(&mut it, &arg)?)),
+            "--name" if name.is_none() => {
+                let n = value(&mut it, &arg)?;
+                if !n.starts_with(|c: char| c.is_ascii_alphabetic()) || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(format!("`{n}` is not a valid database name; use letters, digits and `_`, starting with a letter"));
+                }
+                name = Some(n);
+            }
+            "--force" => force = true,
+            "-o" | "--output" | "--name" => return Err(format!("`{arg}` is given more than once")),
+            other if other.starts_with('-') => return Err(format!("unknown flag `{other}` for `connect`")),
+            _ => positional.push(arg),
+        }
+    }
+    let [dialect, db] = <[String; 2]>::try_from(positional).map_err(|_| "usage: yqlc connect sqlite DB_FILE [-o FILE.yql]".to_string())?;
+    let dialect = dialect.to_lowercase();
+    match dialect.as_str() {
+        "sqlite" => {}
+        "postgres" | "postgresql" | "mysql" | "tsql" => return Err(format!("`{dialect}` is not supported yet; only `sqlite` is implemented")),
+        _ => return Err(format!("unknown dialect `{dialect}`; expected sqlite, postgres, mysql or tsql")),
+    }
+    Ok(Command::Connect(ConnectArgs { dialect, db_path: PathBuf::from(db), out_path, name, force }))
+}
+
+fn parse_fix(it: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut in_path: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut pedantic = false;
+    for raw in it {
+        let arg = raw.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())?;
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "--pedantic" => pedantic = true,
+            other if other.starts_with('-') => return Err(format!("unknown flag `{other}` for `fix`")),
+            other => {
+                if in_path.is_some() {
+                    return Err(format!("unexpected argument `{other}`; `fix` takes one file"));
+                }
+                in_path = Some(PathBuf::from(other));
+            }
+        }
+    }
+    let Some(in_path) = in_path else {
+        return Err("no input file; use `yqlc fix FILE`".to_string());
+    };
+    Ok(Command::Fix(FixArgs { in_path, dry_run, pedantic }))
 }
 
 #[cfg(test)]
@@ -180,6 +291,19 @@ mod tests {
     #[test]
     fn other_commands() {
         assert_eq!(p(&["explain", "E0304"]), Ok(Command::Explain("E0304".into())));
+        assert_eq!(p(&["fix", "a.yql", "--dry-run"]), Ok(Command::Fix(FixArgs { in_path: PathBuf::from("a.yql"), dry_run: true, pedantic: false })));
+        assert!(p(&["fix"]).is_err());
+        assert_eq!(
+            p(&["connect", "sqlite", "x.db", "-o", "a.yql", "--name", "Shop"]),
+            Ok(Command::Connect(ConnectArgs { dialect: "sqlite".into(), db_path: PathBuf::from("x.db"), out_path: Some(PathBuf::from("a.yql")), name: Some("Shop".into()), force: false }))
+        );
+        assert!(p(&["connect", "x.db"]).is_err());
+        assert!(p(&["connect", "sqlite", "x.db", "--name", "1x"]).is_err());
+        assert_eq!(p(&["lsp"]), Ok(Command::Lsp));
+        assert!(p(&["fix", "a", "b"]).is_err());
+        assert!(p(&["-c", "a", "fix"]).unwrap_err().contains("must come first"));
+        let Ok(Command::Compile(c)) = p(&["-c", "a", "--impact", "--explain-opt"]) else { panic!() };
+        assert!(c.impact && c.explain_opt);
         assert_eq!(p(&["-h"]), Ok(Command::Help));
         assert_eq!(p(&["--version"]), Ok(Command::Version));
     }

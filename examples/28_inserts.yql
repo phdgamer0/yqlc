@@ -1,0 +1,32 @@
+-- 28: Inserting rows.
+-- `.insert(...)` takes a record, a list of records, or a query whose output columns match the
+-- table's columns by name. Every value is checked against the column's type, nullability and
+-- length. An INTEGER PRIMARY KEY may be left out (SQLite assigns it).
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- one record, with an explicit id
+Music.Genre.insert({ GenreId: 30, Name: "Synthwave" })!;
+
+-- several records in one statement (fields may come in any order)
+Music.Genre.insert([{ GenreId: 31, Name: "Lo-fi" }, { Name: "Chiptune", GenreId: 32 }])!;
+
+-- one record, letting SQLite pick the id, and getting it back
+Music.Genre.insert({ Name: "Ambient" }).returning(.GenreId, .Name)!;
+
+-- a nullable column may receive `null`
+Music.Artist.insert({ ArtistId: 1000, Name: null })!;
+
+-- copy rows from a query; output names are matched to columns, so rename with `as`
+Music.Genre.insert(Music.MediaType.where(.MediaTypeId < 3).select(.MediaTypeId + 100 as GenreId, .Name))!;
+
+-- a full row with every kind of column
+Music.Track.insert({
+  Name: "Night Drive",
+  AlbumId: 1,
+  MediaTypeId: 1,
+  GenreId: 30,
+  Composer: "Unknown",
+  Milliseconds: 245000,
+  Bytes: null,
+  UnitPrice: 0.99d
+}).returning(.TrackId)!;

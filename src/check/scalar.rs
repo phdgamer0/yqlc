@@ -49,6 +49,8 @@ impl<'p> Checker<'p, '_> {
                 );
                 None
             }
+            ExprKind::If { branches, otherwise } => self.if_expr(branches, otherwise, sp, row),
+            ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, sp, row),
             ExprKind::Record(_) => {
                 self.emit(
                     Diagnostic::error("E0312", "a record `{ … }` can only be passed to `.insert(...)` or `.update(...)`")
@@ -71,7 +73,7 @@ impl<'p> Checker<'p, '_> {
                     self.emit(Diagnostic::error("E0312", format!("expected a value, found database `{name}`")).primary(sp, "this is a database handle"));
                     None
                 }
-                Val::RowRef(_) => {
+                Val::RowRef(_) | Val::OuterRef(..) => {
                     self.emit(
                         Diagnostic::error("E0312", "expected a value, found a whole row")
                             .primary(sp, "this is a row")
@@ -205,7 +207,8 @@ impl<'p> Checker<'p, '_> {
     pub(super) fn uuid_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
         let groups: Vec<&str> = s.split('-').collect();
         let ok = groups.len() == 5 && groups.iter().zip([8, 4, 4, 4, 12]).all(|(g, n)| g.len() == n && g.bytes().all(|c| c.is_ascii_hexdigit()));
-        if ok { Some(texpr(TKind::Uuid(s.to_string()), Ty::new(Base::Uuid), sp)) } else { self.bad_literal("uuid", sp, "`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (hex)") }
+        // the canonical text form is lowercase (RFC 9562), so equal UUIDs compare equal as text
+        if ok { Some(texpr(TKind::Uuid(s.to_ascii_lowercase()), Ty::new(Base::Uuid), sp)) } else { self.bad_literal("uuid", sp, "`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (hex)") }
     }
 
     // ----- scalars ----------------------------------------------------------------------------
@@ -281,6 +284,8 @@ impl<'p> Checker<'p, '_> {
             (TKind::Int(v), Base::F64) => Some(format!("{v}.0")),
             (TKind::Int(v), Base::I32) if i32::try_from(*v).is_ok() => Some(format!("{v}i32")),
             (TKind::Int(v), Base::I64) => Some(v.to_string()),
+            (TKind::Float(f), Base::I64) => f.strip_suffix(".0").filter(|i| i.parse::<i64>().is_ok()).map(str::to_string),
+            (TKind::Float(f), Base::I32) => f.strip_suffix(".0").filter(|i| i.parse::<i32>().is_ok()).map(|i| format!("{i}i32")),
             (TKind::Decimal(d), Base::I64) if !d.contains('.') => Some(d.clone()),
             (TKind::Decimal(d), Base::I32) if !d.contains('.') && d.parse::<i32>().is_ok() => Some(format!("{d}i32")),
             (TKind::Decimal(d), Base::F64) => Some(if d.contains('.') { d.clone() } else { format!("{d}.0") }),
@@ -293,27 +298,39 @@ impl<'p> Checker<'p, '_> {
             .primary(r.span.clone(), format!("this is `{}`", r.ty))
             .secondary(l.span.clone(), format!("this is `{}`", l.ty))
             .note("YQL never converts types implicitly");
+        // `.x ?? "a" == "b"` is `.x ?? ("a" == "b")`: `??` binds less tightly than comparisons
+        if op == BinOp::Coalesce
+            && let TKind::Binary { op: cmp, lhs: a, rhs: b } = &r.kind
+            && cmp.is_comparison()
+            && l.ty.base != Base::Bool
+        {
+            let fixed = format!("({} ?? {}) {} {}", self.text(&l.span), self.text(&a.span), cmp.symbol(), self.text(&b.span));
+            self.emit(d.note("`??` binds less tightly than comparisons").suggest("add parentheses", l.span.start..r.span.end, fixed, Applicability::MachineApplicable));
+            return;
+        }
         let fix = if is_lit(r) { self.literal_fix(r, &l.ty.base).map(|f| (r.span.clone(), f)) } else { None }
             .or_else(|| if is_lit(l) { self.literal_fix(l, &r.ty.base).map(|f| (l.span.clone(), f)) } else { None });
         match fix {
             Some((s, f)) => d = d.suggest(format!("write the literal as `{f}`"), s, f, Applicability::MachineApplicable),
             None => {
                 if l.ty.base.is_numeric() && r.ty.base.is_numeric() {
-                    let ctor = match &l.ty.base {
+                    // convert the value that is not a literal, to the literal's type: `f64(.x) + 1.5`
+                    let (target, to) = if is_lit(r) && !is_lit(l) { (l, &r.ty.base) } else { (r, &l.ty.base) };
+                    let ctor = match to {
                         Base::I32 => "i32",
                         Base::I64 => "i64",
                         Base::F64 => "f64",
                         _ => "Decimal",
                     };
-                    let rt = self.text(&r.span).to_string();
-                    d = d.suggest(format!("convert explicitly with `{ctor}(...)`"), r.span.clone(), format!("{ctor}({rt})"), Applicability::MaybeIncorrect);
+                    let txt = self.text(&target.span).to_string();
+                    d = d.suggest(format!("convert explicitly with `{ctor}(...)`"), target.span.clone(), format!("{ctor}({txt})"), Applicability::MaybeIncorrect);
                 }
             }
         }
         self.emit(d);
     }
 
-    /// Decimal `+ - *` on constants is computed exactly here, at every optimizer level. Decimal
+    /// Decimal `+ - * /` on constants is computed exactly here (`/` only when the quotient ends), at every optimizer level. Decimal
     /// arithmetic that involves a column runs in floating point on SQLite, so it gets a warning.
     pub(super) fn decimal_arith(&mut self, e: TExpr, row: Option<&Row>) -> TExpr {
         let TKind::Binary { op, lhs, rhs } = &e.kind else { return e };
@@ -326,10 +343,19 @@ impl<'p> Checker<'p, '_> {
                 BinOp::Add => a.checked_add(b),
                 BinOp::Sub => a.checked_sub(b),
                 BinOp::Mul => a.checked_mul(b),
-                _ => None,
+                _ => a.checked_div(b),
             });
             if let Some(v) = exact {
                 return texpr(TKind::Decimal(v.to_text()), e.ty.clone(), e.span.clone());
+            }
+            if *op == BinOp::Div && row.is_some_and(|r| r.sqlite) {
+                self.emit(
+                    Diagnostic::lint(Lint::InexactDecimal, "this `Decimal` division has no exact result")
+                        .primary(e.span.clone(), "the quotient does not end, e.g. 1 / 3 = 0.333…")
+                        .note("SQLite computes it in floating point")
+                        .help("if a rounded value is fine here, silence this with `#allow(inexact_decimal, \"<why>\")`"),
+                );
+                return e;
             }
         }
         let inner_warned = |x: &TExpr| matches!(&x.kind, TKind::Binary { op, .. } if x.ty.base == Base::Decimal && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div));
@@ -664,6 +690,205 @@ impl<'p> Checker<'p, '_> {
         Some(texpr(TKind::Cast { expr: Box::new(t), to }, ty, sp))
     }
 
+    /// A branch value of `if` / `match`: `null` is allowed, its type comes from the other branches.
+    fn branch(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<Option<TExpr>> {
+        if matches!(e.kind, ExprKind::Null) {
+            return Some(None);
+        }
+        let t = self.scalar(e, row)?;
+        (!t.ty.is_error()).then_some(Some(t))
+    }
+
+    /// The common type of `if` / `match` branches: the same type everywhere (string lengths may
+    /// differ; the result has the longest). Nullable if any branch is nullable or `null`.
+    fn unify(&mut self, values: &[(Option<TExpr>, Span)], what: &str) -> Option<Ty> {
+        let typed: Vec<&TExpr> = values.iter().filter_map(|(v, _)| v.as_ref()).collect();
+        let Some(first) = typed.first() else {
+            let sp = values.first().map(|v| v.1.clone()).unwrap_or(0..0);
+            self.emit(Diagnostic::error("E0302", format!("every branch of this {what} is `null`")).primary(sp, "the type cannot be known").help("give at least one branch a value"));
+            return None;
+        };
+        let mut base = first.ty.base.clone();
+        let mut nullable = values.iter().any(|(v, _)| v.as_ref().is_none_or(|t| t.ty.nullable));
+        for t in &typed[1..] {
+            if !t.ty.base.same_kind(&base) {
+                self.emit(
+                    Diagnostic::error("E0301", format!("the branches of this {what} have different types: `{}` and `{}`", first.ty.base, t.ty.base))
+                        .primary(t.span.clone(), format!("this is `{}`", t.ty))
+                        .secondary(first.span.clone(), format!("this is `{}`", first.ty))
+                        .note("every branch must produce the same type; YQL never converts implicitly"),
+                );
+                return None;
+            }
+            nullable |= t.ty.nullable;
+            if let (Base::Str(a), Base::Str(b)) = (&base, &t.ty.base) {
+                base = Base::Str(match (a, b) {
+                    (Some(a), Some(b)) => Some(*a.max(b)),
+                    _ => None,
+                });
+            }
+        }
+        Some(Ty { base, nullable })
+    }
+
+    fn fill_nulls(values: Vec<(Option<TExpr>, Span)>, ty: &Ty) -> Vec<TExpr> {
+        values.into_iter().map(|(v, sp)| v.unwrap_or_else(|| texpr(TKind::Null, ty.clone(), sp))).collect()
+    }
+
+    /// `if c { a } else if d { b } else { e }` → searched `CASE`.
+    fn if_expr(&mut self, branches: &'p [(Expr, Expr)], otherwise: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let mut conds = Vec::new();
+        let mut values: Vec<(Option<TExpr>, Span)> = Vec::new();
+        let mut ok = true;
+        for (c, v) in branches {
+            match self.scalar(c, row) {
+                Some(t) if self.expect_bool(&t, "an `if` condition") => conds.push(t),
+                _ => ok = false,
+            }
+            match self.branch(v, row) {
+                Some(t) => values.push((t, v.span.clone())),
+                None => ok = false,
+            }
+        }
+        match self.branch(otherwise, row) {
+            Some(t) => values.push((t, otherwise.span.clone())),
+            None => ok = false,
+        }
+        if !ok {
+            return None;
+        }
+        let ty = self.unify(&values, "`if`")?;
+        let mut values = Self::fill_nulls(values, &ty);
+        let otherwise = values.pop().expect("else branch");
+        let whens = conds.into_iter().zip(values).collect();
+        Some(texpr(TKind::Case { scrutinee: None, whens, otherwise: Some(Box::new(otherwise)) }, ty, sp))
+    }
+
+    /// `match x { lit => a, …, _ => z }` → simple `CASE`.
+    fn match_expr(&mut self, scrutinee: &'p Expr, arms: &'p [(Pattern, Expr)], sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let x = self.scalar(scrutinee, row)?;
+        if x.ty.is_error() || !self.not_null(&x, "in `match`") {
+            return None;
+        }
+        if matches!(x.ty.base, Base::Json | Base::Bytes) {
+            self.emit(Diagnostic::error("E0316", format!("cannot `match` on `{}`", x.ty)).primary(x.span.clone(), "not comparable with literals"));
+            return None;
+        }
+        if x.ty.base == Base::F64 {
+            self.emit(
+                Diagnostic::lint(Lint::FloatEquality, "matching `f64` values against literals")
+                    .primary(x.span.clone(), "floating point values are rarely exactly equal")
+                    .help("match on a `Decimal` or an integer instead"),
+            );
+        }
+        let mut patterns: Vec<TExpr> = Vec::new();
+        let mut values: Vec<(Option<TExpr>, Span)> = Vec::new();
+        let mut wildcard: Option<Span> = None;
+        let mut ok = true;
+        for (pat, v) in arms {
+            if let Some(w) = &wildcard {
+                let psp = match pat {
+                    Pattern::Lit(e) => e.span.clone(),
+                    Pattern::Wildcard(s) => s.clone(),
+                };
+                self.emit(Diagnostic::error("E0339", "unreachable `match` arm").primary(psp, "never reached").secondary(w.clone(), "`_` already matches everything"));
+                ok = false;
+                continue;
+            }
+            match pat {
+                Pattern::Wildcard(s) => wildcard = Some(s.clone()),
+                Pattern::Lit(e) => match self.scalar(e, row) {
+                    Some(p) if p.ty.is_error() => ok = false,
+                    Some(p) if !is_lit(&p) => {
+                        self.emit(Diagnostic::error("E0312", "`match` patterns must be literals").primary(p.span.clone(), "not a literal").help("for conditions, use `if … { } else if … { } else { }`"));
+                        ok = false;
+                    }
+                    Some(p) if !p.ty.base.same_kind(&x.ty.base) => {
+                        self.mismatch(BinOp::Eq, &x, &p);
+                        ok = false;
+                    }
+                    Some(p) => {
+                        if let Some(prev) = patterns.iter().find(|q| same_literal(q, &p)) {
+                            self.emit(Diagnostic::error("E0339", "unreachable `match` arm").primary(p.span.clone(), "this value is already matched").secondary(prev.span.clone(), "first match"));
+                            ok = false;
+                        }
+                        else {
+                            patterns.push(p);
+                        }
+                    }
+                    None => ok = false,
+                },
+            }
+            match self.branch(v, row) {
+                Some(t) => values.push((t, v.span.clone())),
+                None => ok = false,
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let exhaustive_bool = x.ty.base == Base::Bool && [true, false].iter().all(|b| patterns.iter().any(|p| p.kind == TKind::Bool(*b)));
+        if let (true, Some(w)) = (exhaustive_bool, &wildcard) {
+            self.emit(Diagnostic::error("E0339", "unreachable `match` arm").primary(w.clone(), "`true` and `false` are already covered"));
+            return None;
+        }
+        if wildcard.is_none() && !exhaustive_bool {
+            let at = sp.end - 1;
+            self.emit(
+                Diagnostic::error("E0340", "this `match` does not cover every value")
+                    .primary(sp.clone(), "no `_` arm")
+                    .note("a value that matches no arm would silently become NULL in SQL")
+                    .suggest("add a catch-all arm", at..at, ", _ => <value> ", Applicability::HasPlaceholders),
+            );
+            return None;
+        }
+        let ty = self.unify(&values, "`match`")?;
+        let mut values = Self::fill_nulls(values, &ty);
+        let otherwise = if wildcard.is_some() { Some(Box::new(values.pop().expect("wildcard arm"))) } else { None };
+        let whens = patterns.into_iter().zip(values).collect();
+        Some(texpr(TKind::Case { scrutinee: Some(Box::new(x)), whens, otherwise }, ty, sp))
+    }
+
+    /// `x.in(query)`: membership in the single column of a subquery.
+    fn in_subquery(&mut self, t: TExpr, arg: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let before = self.outer_hits;
+        let q = match self.expr(arg, row) {
+            Val::Query(q) => *q,
+            Val::Table { db, table, span } => self.new_query(db, table, span),
+            Val::Error => return None,
+            _ => {
+                self.emit(Diagnostic::error("E0312", "`.in(...)` takes a list `[a, b]` or a query").primary(arg.span.clone(), "neither"));
+                return None;
+            }
+        };
+        let correlated = self.outer_hits > before || q.correlated;
+        if let Some(r) = row
+            && r.db != q.db
+        {
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, r.db)).primary(arg.span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            return None;
+        }
+        let sel = self.finish_select(q, &arg.span, arg.span.end, false)?;
+        if sel.cols.len() != 1 {
+            self.emit(
+                Diagnostic::error("E0344", format!("the subquery of `.in(...)` must return one column, not {}", sel.cols.len()))
+                    .primary(arg.span.clone(), "select exactly one column with `.select(.Col)`"),
+            );
+            return None;
+        }
+        let col = &sel.cols[0].expr;
+        if !col.ty.base.same_kind(&t.ty.base) {
+            self.mismatch(BinOp::Eq, &t, col);
+            return None;
+        }
+        if t.ty.base == Base::Json {
+            self.emit(Diagnostic::error("E0316", "`Json` values cannot be compared").primary(t.span.clone(), "Json"));
+            return None;
+        }
+        let skip_nulls = col.ty.nullable;
+        Some(texpr(TKind::InSubquery { expr: Box::new(t), select: Box::new(sel), skip_nulls, correlated }, Ty::bool(), sp))
+    }
+
     pub(super) fn aggregate(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
         let n = name.name.as_str();
         let Some(row) = row else {
@@ -698,6 +923,19 @@ impl<'p> Checker<'p, '_> {
         inner.agg = AggCtx::Forbidden("inside another aggregate");
         let a = self.scalar(&args[0].expr, Some(&inner))?;
         if a.ty.is_error() || !self.row_dependent(&a, &format!("the argument of `{n}`")) {
+            return None;
+        }
+        // an aggregate over only the enclosing query's columns would be computed by the outer query
+        fn own_column(e: &TExpr, aliases: &[&str]) -> bool {
+            matches!(&e.kind, TKind::Column { table, .. } if aliases.contains(&table.as_str())) || e.children().into_iter().any(|c| own_column(c, aliases))
+        }
+        let aliases: Vec<&str> = row.sources.iter().map(|s| s.alias.as_str()).collect();
+        if !own_column(&a, &aliases) {
+            self.emit(
+                Diagnostic::error("E0345", format!("`{n}(...)` must aggregate a column of its own query"))
+                    .primary(a.span.clone(), "only columns of an enclosing query")
+                    .note("SQL would compute this aggregate in the enclosing query instead, changing what that query returns"),
+            );
             return None;
         }
         // In a group every aggregate sees at least one row; over a whole (possibly empty) table
@@ -890,12 +1128,7 @@ impl<'p> Checker<'p, '_> {
                     return None;
                 }
                 let ExprKind::List(items) = &args[0].expr.kind else {
-                    self.emit(
-                        Diagnostic::error("E0110", "`.in(...)` only accepts a list literal for now")
-                            .primary(args[0].expr.span.clone(), "expected `[a, b, ...]`")
-                            .note("subqueries are planned for a later milestone"),
-                    );
-                    return None;
+                    return self.in_subquery(t, &args[0].expr, sp, row);
                 };
                 if items.is_empty() {
                     self.emit(Diagnostic::error("E0318", "`.in([])` with an empty list is always false").primary(args[0].expr.span.clone(), "empty list"));
@@ -965,6 +1198,15 @@ impl<'p> Checker<'p, '_> {
             }
             _ => unreachable!("checked against SCALAR_METHODS"),
         }
+    }
+}
+
+/// Whether two literals are the same value (`1.0d` and `1d`, `0.99d` and `0.990d` are).
+fn same_literal(a: &TExpr, b: &TExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (TKind::Decimal(x), TKind::Decimal(y)) => Dec::parse(x).zip(Dec::parse(y)).is_some_and(|(x, y)| x.checked_sub(y).is_some_and(|d| d.to_text().trim_start_matches('-').chars().all(|c| c == '0' || c == '.'))),
+        (TKind::Float(x), TKind::Float(y)) => x.parse::<f64>().ok() == y.parse::<f64>().ok(),
+        (x, y) => x == y,
     }
 }
 

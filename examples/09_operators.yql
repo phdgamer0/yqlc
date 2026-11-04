@@ -1,0 +1,21 @@
+-- 09: Arithmetic, membership and ranges.
+-- `/` divides (truncating on integers), `//` is floor division, `%` the remainder. `.in([...])`
+-- tests a list, `.between(lo, hi)` an inclusive range. Division by a non-constant may yield NULL,
+-- so its type is nullable.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+Music.Track.where(.TrackId.in([1, 2, 3, 5, 8, 13])).select(
+  .Name,
+  .Milliseconds / 1000 as secs,
+  .Milliseconds // 60000 as minutes,
+  (.Milliseconds // 1000) % 60 as rest_secs,
+  -.MediaTypeId as negated,
+  abs(.MediaTypeId - 3) as distance
+)!;
+
+Music.Track.where(.Milliseconds.between(180000, 181000)).select(.Name, .Milliseconds)!;
+
+-- a non-constant divisor makes the value nullable
+Music.Track.where((.Milliseconds / .MediaTypeId ?? 0) > 2000000).select(.Name, .MediaTypeId)!;
+
+Music.Customer.where((.Country ?? "").in(["Norway", "Sweden", "Denmark", "Finland"])).select(.FirstName, .Country)!;

@@ -1,0 +1,127 @@
+-- SYNTAX TEST "source.yql" "core YQL highlighting"
+
+#Music = sqlite("./test_db/Chinook_Sqlite.sqlite");
+-- <- punctuation.definition.directive.yql
+-- <------ meta.directive.database.yql
+--     ^ keyword.operator.assignment.yql
+--       ^^^^^^ support.function.dialect.yql
+--              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ string.quoted.double.yql
+
+#warn rows > 1000;
+-- <- punctuation.definition.directive.yql
+--^^^ keyword.other.directive.yql
+--    ^^^^ variable.language.threshold.yql
+#impact on;
+--^^^^^ keyword.other.directive.yql
+--      ^^ constant.language.switch.yql
+#pedantic;
+--^^^^^^^ keyword.other.directive.yql
+#deny(float_equality);
+--^^^ keyword.other.attribute.yql
+--    ^^^^^^^^^^^^^^ support.constant.lint.yql
+#allow(leading_wildcard, "search box")
+--     ^^^^^^^^^^^^^^^^ support.constant.lint.yql
+--                       ^^^^^^^^^^^^ string.quoted.double.yql
+
+--- One track by id.
+-- <--- comment.line.documentation.yql
+---- not a doc comment
+-- <---- comment.line.double-dash.yql
+/* outer /* nested */ still a comment */ Music.Track
+-- <-- comment.block.yql
+--                   ^^^^^^^^^^^^^^^^^^ comment.block.yql
+--                                       ^^^^^ entity.name.namespace.database.yql
+
+fn track_by_id(id: i64) = Music.Track.where(.TrackId == id).all_cols().first()!;
+-- <-- storage.type.function.yql
+-- ^^^^^^^^^^^ entity.name.function.yql
+--             ^^ variable.parameter.yql
+--                 ^^^ support.type.primitive.yql
+--                        ^^^^^ entity.name.namespace.database.yql
+--                              ^^^^^ entity.name.type.table.yql
+--                                    ^^^^^ support.function.query.yql
+--                                           ^^^^^^^ variable.other.member.yql
+--                                                   ^^ keyword.operator.comparison.yql
+--                                                          ^^^^^^^^ keyword.control.marker.yql
+--                                                                     ^^^^^ support.function.query.yql
+--                                                                            ^ keyword.control.fire.yql
+--                                                                             ^ punctuation.terminator.statement.yql
+
+Music.Track.all_rows().where(!.Name.is_null() && .Milliseconds != 0).select(.Name)!;
+--          ^^^^^^^^ keyword.control.marker.yql
+--                           ^ keyword.operator.logical.yql
+--                                  ^^^^^^^ support.function.method.yql
+--                                            ^^ keyword.operator.logical.yql
+--                                                             ^^ keyword.operator.comparison.yql
+--                                                                                ^ keyword.control.fire.yql
+
+fn f(a: String<200>?, q: Query<Track>) -> i64? = 1;
+--      ^^^^^^ support.type.primitive.yql
+--             ^^^ constant.numeric.yql
+--                 ^ keyword.operator.optional.yql
+--                       ^^^^^ support.type.primitive.yql
+--                             ^^^^^ entity.name.type.yql
+--                                     ^^ keyword.operator.arrow.yql
+--                                        ^^^ support.type.primitive.yql
+--                                           ^ keyword.operator.optional.yql
+
+x.select(18i32, 0.99d, 1.5, 3f64, 12abc, date"2009-01-01", b"raw\n", "bad \q")!;
+--       ^^ constant.numeric.yql
+--         ^^^ keyword.other.unit.suffix.yql
+--              ^^^^ constant.numeric.yql
+--                  ^ keyword.other.unit.suffix.yql
+--                     ^^^ constant.numeric.yql
+--                           ^^^ keyword.other.unit.suffix.yql
+--                                ^^^^^ invalid.illegal.numeric.suffix.yql
+--                                       ^^^^ storage.type.string.prefix.yql
+--                                           ^^^^^^^^^^^^ string.quoted.double.prefixed.yql
+--                                                         ^ storage.type.string.prefix.yql
+--                                                              ^^ constant.character.escape.yql
+--                                                                        ^^ invalid.illegal.unknown-escape.yql
+
+x.select(.a ?? 0, .b ++ "s", .c // 2, (t, a) => t.Name, _ => null, true)!;
+--          ^^ keyword.operator.coalesce.yql
+--                   ^^ keyword.operator.concat.yql
+--                              ^^ keyword.operator.arithmetic.integer-division.yql
+--                                     ^ variable.parameter.lambda.yql
+--                                        ^ variable.parameter.lambda.yql
+--                                           ^^ keyword.operator.arrow.fat.yql
+--                                                ^^^^ variable.other.member.yql
+--                                                      ^ variable.language.wildcard.yql
+--                                                           ^^^^ constant.language.null.yql
+--                                                                 ^^^^ constant.language.boolean.yql
+
+alias long = .Milliseconds > 300000;
+-- <----- storage.type.alias.yql
+--    ^^^^ entity.name.variable.alias.yql
+let rec chain = x;
+-- <--- storage.type.let.yql
+--  ^^^ storage.modifier.rec.yql
+--      ^^^^^ entity.name.variable.cte.yql
+type Pair = { Name: String<20>, n: i64 };
+-- <---- storage.type.type.yql
+--   ^^^^ entity.name.type.yql
+--            ^^^^ variable.other.property.yql
+--                  ^^^^^^ support.type.primitive.yql
+
+Music.tx {
+--    ^^ keyword.other.yql
+  Music.Genre.insert({ GenreId: 30, Name: "Synth" })!;
+--            ^^^^^^ support.function.query.yql
+--                     ^^^^^^^ variable.other.property.yql
+--                                                  ^ keyword.control.fire.yql
+}
+
+fn names() {
+  let t = Music.Track.where(.Milliseconds > 1);
+  t.select(.Name, if .x { "a" } else { "b" } as kind)!
+--                ^^ keyword.control.conditional.yql
+--                              ^^^^ keyword.control.conditional.yql
+--                                           ^^ keyword.other.yql
+--                                                   ^ keyword.control.fire.yql
+}
+
+Music.create table T { id: i64 @pk @auto, }!;
+--    ^^^^^^ keyword.other.yql
+--           ^^^^^ keyword.other.yql
+--                              ^^ entity.other.attribute-name.yql

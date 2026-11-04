@@ -1,0 +1,21 @@
+-- 06: String operations.
+-- `++` concatenates (lengths add up in the type), and the methods `.len()`, `.trim()`,
+-- `.truncate(n)`, `.contains`, `.starts_with`, `.ends_with`, `.lower()`, `.upper()` work on
+-- non-null strings. Matching is always case-sensitive and never treats its argument as a pattern.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+Music.Track.where(.TrackId < 10).select(
+  .Name,
+  .Name.len() as name_len,
+  .Name.truncate(10) as short_name,
+  ("  " ++ .Name ++ "  ").trim() as trimmed,
+  .Name ++ " (" ++ String(.TrackId) ++ ")" as label
+)!;
+
+Music.Track.where(.Name.contains("Love")).select(.Name)!;
+Music.Album.where(.Title.starts_with("Greatest")).select(.Title)!;
+Music.Customer.where(.Email.ends_with("@yahoo.com")).select(.FirstName, .LastName, .Email)!;
+
+-- SQLite's lower()/upper() only change ASCII letters; say that this is fine here
+#allow(ascii_case_mapping, "country names in Chinook are plain ASCII")
+Music.Customer.where(.CustomerId < 6).select(.FirstName, (.Country ?? "").upper() as country)!;

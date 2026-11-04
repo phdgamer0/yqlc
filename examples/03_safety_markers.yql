@@ -1,0 +1,17 @@
+-- 03: The two safety markers.
+-- `.all_rows()` acknowledges reading every row and must come directly after the table.
+-- `.all_cols()` acknowledges returning every column (YQL still emits an explicit column list).
+-- `.limit(...)` is not a filter, so a limited query without `.where` still needs `.all_rows()`.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- every row, chosen columns
+Music.MediaType.all_rows().select(.Name)!;
+
+-- chosen rows, every column
+Music.Artist.where(.ArtistId == 1).all_cols()!;
+
+-- every row and every column
+Music.Playlist.all_rows().all_cols()!;
+
+-- a limit is not a filter
+Music.Track.all_rows().limit(5).select(.TrackId, .Name)!;

@@ -1,0 +1,19 @@
+-- 10: Ordering, paging, distinct and first.
+-- Methods must be written in execution order: filter, order, then offset/limit. NULLs always sort
+-- last. `.distinct()` requires every ordering key to be selected. `.first()` is a limit of one.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- the ten longest tracks
+Music.Track.all_rows().order_by(.Milliseconds.desc()).limit(10).select(.Name, .Milliseconds)!;
+
+-- page three of the tracks in id order (20 per page)
+Music.Track.all_rows().order_by(.TrackId).offset(40).limit(20).select(.TrackId, .Name)!;
+
+-- several keys; nullable keys get NULLS LAST
+Music.Track.where(.AlbumId.is_some()).order_by(.Composer.desc(), .Name.asc()).limit(5).select(.Name, .Composer)!;
+
+-- distinct values
+Music.Customer.all_rows().distinct().order_by(.Country).select(.Country)!;
+
+-- the single shortest track
+Music.Track.all_rows().order_by(.Milliseconds).first().select(.Name, .Milliseconds)!;

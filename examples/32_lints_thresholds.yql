@@ -1,0 +1,29 @@
+-- 32: A maintenance script with lints and impact thresholds.
+-- yqlc counts, at compile time, how many rows each update/delete/insert-from-query would touch
+-- and reports it as `info`. `#warn rows > N;` and `#deny ratio > R;` turn large counts into
+-- warnings or errors. `#allow(lint, "reason")` silences one lint for the next item, and the
+-- reason is copied into the manifest. `#deny(lint);` makes a lint an error for the whole file.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+#warn rows > 100;
+#deny ratio > 0.5;
+#deny(float_equality);
+
+-- small, targeted writes stay under the thresholds
+Music.Track.where((.AlbumId ?? 0) == 3).update({ Composer: "Unknown" })!;
+Music.InvoiceLine.where(.InvoiceId == 1).delete()!;
+
+-- this one is big on purpose: exempt it from the thresholds, with a reason
+#allow(impact, "yearly cleanup of composer credits on long tracks")
+Music.Track.where(.Milliseconds > 300000 && .Composer.is_null()).update({ Composer: "Various" })!;
+
+-- price arithmetic on a Decimal column runs in floating point on SQLite
+#allow(inexact_decimal, "prices have two decimals and are re-rounded by the shop front end")
+Music.Track.where((.AlbumId ?? 0) == 1).update({ UnitPrice: .UnitPrice + 0.10d })!;
+
+-- `lower()` only maps ASCII letters on SQLite
+#allow(ascii_case_mapping, "Chinook e-mail addresses are ASCII")
+Music.Customer.where(.CustomerId == 1).update({ Email: .Email.lower() })!;
+
+-- a report after the changes (counts see the database as it is at compile time)
+Music.Track.where((.AlbumId ?? 0) == 3).select(.Name, .Composer)!;

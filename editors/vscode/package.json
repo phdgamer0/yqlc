@@ -1,0 +1,96 @@
+{
+  "name": "yql",
+  "displayName": "YQL",
+  "description": "Syntax highlighting and language server client for YQL, the typesafe query language compiled to SQL by yqlc.",
+  "version": "0.1.0",
+  "publisher": "yqlc",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "yql",
+    "sql",
+    "query",
+    "yqlc"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:yql"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "yql",
+        "aliases": [
+          "YQL",
+          "yql"
+        ],
+        "extensions": [
+          ".yql"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "yql",
+        "scopeName": "source.yql",
+        "path": "./syntaxes/yql.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "YQL",
+      "properties": {
+        "yql.serverPath": {
+          "type": "string",
+          "default": "yqlc",
+          "markdownDescription": "Path to the `yqlc` binary. The extension runs `yqlc lsp` and talks LSP over stdio. A bare name is looked up on `PATH`.",
+          "scope": "machine-overridable"
+        },
+        "yql.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces the communication between VS Code and the yqlc language server."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "yql.restartServer",
+        "title": "Restart Language Server",
+        "category": "YQL"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run test:grammar && npm run test:examples",
+    "test:grammar": "vscode-tmgrammar-test -g syntaxes/yql.tmLanguage.json \"test/*.test.yql\"",
+    "test:examples": "node test/tokenize-examples.js"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "~1.82.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.9.3",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.3.2",
+    "vscode-tmgrammar-test": "^0.1.3"
+  }
+}

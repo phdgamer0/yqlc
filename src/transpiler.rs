@@ -48,7 +48,7 @@ fn is_atom(e: &TExpr) -> bool {
 
 fn needs_parens(e: &TExpr) -> bool {
     matches!(&e.kind, TKind::Binary { op, .. } if *op != BinOp::Coalesce)
-        || matches!(e.kind, TKind::Unary { .. } | TKind::InList { .. } | TKind::Between { .. } | TKind::Like { .. } | TKind::StrMatch { .. } | TKind::IsNull { .. })
+        || matches!(e.kind, TKind::Unary { .. } | TKind::InList { .. } | TKind::InSubquery { .. } | TKind::Between { .. } | TKind::Like { .. } | TKind::StrMatch { .. } | TKind::IsNull { .. })
         || matches!(e.kind, TKind::Int(v) if v < 0)
         || matches!(&e.kind, TKind::Float(f) | TKind::Decimal(f) if f.starts_with('-'))
 }
@@ -75,6 +75,37 @@ pub fn expr(e: &TExpr) -> String {
         }
         TKind::Bool(b) => if *b { "1" } else { "0" }.to_string(),
         TKind::Null => "NULL".to_string(),
+        TKind::Case { scrutinee, whens, otherwise } => {
+            let mut out = String::from("CASE");
+            if let Some(x) = scrutinee {
+                let _ = write!(out, " {}", operand(x));
+            }
+            for (w, t) in whens {
+                let _ = write!(out, " WHEN {} THEN {}", expr(w), expr(t));
+            }
+            if let Some(o) = otherwise {
+                let _ = write!(out, " ELSE {}", expr(o));
+            }
+            out.push_str(" END");
+            out
+        }
+        // Inside EXISTS, SQLite ignores DISTINCT when an OFFSET is present, so anything that limits
+        // or reshapes the rows is evaluated in a nested select first.
+        TKind::Exists { select, .. } if select.distinct || select.limit.is_some() || select.offset.is_some() || !select.compound.is_empty() => {
+            format!("EXISTS (SELECT 1 FROM ({}))", select_body(select, false))
+        }
+        TKind::Exists { select, .. } => format!("EXISTS ({})", select_body(select, false)),
+        TKind::InSubquery { expr: x, select, skip_nulls, .. } => {
+            let inner = select_body(select, false);
+            if *skip_nulls {
+                // membership among the non-NULL values, so the result is a plain true/false
+                let col = quote_ident(&select.cols[0].name);
+                format!("{} IN (SELECT {col} FROM ({inner}) WHERE {col} IS NOT NULL)", operand(x))
+            }
+            else {
+                format!("{} IN ({inner})", operand(x))
+            }
+        }
         TKind::Column { table, name } if table.is_empty() => quote_ident(name),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
         TKind::Unary { op: UnOp::Neg, expr: x } => format!("-({})", expr(x)),
@@ -260,6 +291,19 @@ fn unqualified(e: &TExpr) -> TExpr {
                 strip(hi);
             }
             TKind::Agg { arg: Some(a), .. } => strip(a),
+            TKind::Case { scrutinee, whens, otherwise } => {
+                if let Some(x) = scrutinee {
+                    strip(x);
+                }
+                for (w, t) in whens {
+                    strip(w);
+                    strip(t);
+                }
+                if let Some(o) = otherwise {
+                    strip(o);
+                }
+            }
+            TKind::InSubquery { expr, .. } => strip(expr),
             _ => {}
         }
     }
@@ -276,6 +320,21 @@ fn returning(out: &mut String, cols: &[OutCol]) {
 
 fn sets(sets: &[(String, TExpr)]) -> String {
     sets.iter().map(|(c, e)| format!("{} = {}", quote_ident(c), expr(e))).collect::<Vec<_>>().join(", ")
+}
+
+/// `WITH [RECURSIVE] "a" AS (…), "b" AS (…) ` for the `let`s a statement uses.
+fn with(ctes: &[Cte]) -> String {
+    if ctes.is_empty() {
+        return String::new();
+    }
+    let rec = if ctes.iter().any(|c| c.recursive) { "RECURSIVE " } else { "" };
+    let defs: Vec<String> = ctes.iter().map(|c| format!("{} AS ({})", quote_ident(&c.name), select_body(&c.select, false))).collect();
+    format!("WITH {rec}{} ", defs.join(", "))
+}
+
+/// A whole statement, with the `WITH` clause for its CTEs.
+pub fn statement(s: &Stmt) -> String {
+    format!("{}{}", with(&s.ctes), stmt(&s.kind))
 }
 
 /// One statement of any kind, ending in `;`.
@@ -327,9 +386,11 @@ pub fn stmt(k: &StmtKind) -> String {
 }
 
 /// The SQL counting the rows a write would touch, if it has a filter-shaped source.
-pub fn impact_count(k: &StmtKind) -> Option<(String, String)> {
+pub fn impact_count(s: &Stmt) -> Option<(String, String)> {
+    let with = with(&s.ctes);
+    let k = &s.kind;
     let filtered = |table: &str, wheres: &[TExpr]| {
-        let mut q = format!("SELECT COUNT(*) FROM {}", quote_ident(table));
+        let mut q = format!("{with}SELECT COUNT(*) FROM {}", quote_ident(table));
         if !wheres.is_empty() {
             let _ = write!(q, " WHERE {}", conjunction(wheres));
         }
@@ -339,18 +400,38 @@ pub fn impact_count(k: &StmtKind) -> Option<(String, String)> {
         StmtKind::Update(u) => Some(filtered(&u.table, &u.wheres)),
         StmtKind::Delete(d) => Some(filtered(&d.table, &d.wheres)),
         StmtKind::Insert(Insert { table, source: InsertSource::Query(q), .. }) => {
-            Some((format!("SELECT COUNT(*) FROM ({})", select_body(q, false)), format!("SELECT COUNT(*) FROM {}", quote_ident(table))))
+            Some((format!("{with}SELECT COUNT(*) FROM ({})", select_body(q, false)), format!("SELECT COUNT(*) FROM {}", quote_ident(table))))
         }
         _ => None,
     }
 }
 
 fn select_body(s: &Select, force_where: bool) -> String {
+    select_body_with(s, force_where, None)
+}
+
+/// The full SELECT: its core, compound parts, then ordering and limits for the whole.
+/// `cols_override` replaces the output columns (e.g. `1` inside EXISTS).
+fn select_body_with(s: &Select, force_where: bool, cols_override: Option<&str>) -> String {
+    let last = s.compound.is_empty();
+    let mut out = select_core(s, force_where && last, cols_override);
+    let n = s.compound.len();
+    for (i, (op, part)) in s.compound.iter().enumerate() {
+        let _ = write!(out, " {} {}", op.sql(), select_core(part, force_where && i + 1 == n, cols_override));
+    }
+    select_tail(s, &mut out);
+    out
+}
+
+fn select_core(s: &Select, force_where: bool, cols_override: Option<&str>) -> String {
     let mut out = String::from("SELECT ");
     if s.distinct {
         out.push_str("DISTINCT ");
     }
-    out.push_str(&columns(&s.cols));
+    match cols_override {
+        Some(c) => out.push_str(c),
+        None => out.push_str(&columns(&s.cols)),
+    }
     let _ = write!(out, " FROM {}", source(&s.from));
     for j in &s.joins {
         let kw = match j.kind {
@@ -377,6 +458,10 @@ fn select_body(s: &Select, force_where: bool) -> String {
     if !s.having.is_empty() {
         let _ = write!(out, " HAVING {}", conjunction(&s.having));
     }
+    out
+}
+
+fn select_tail(s: &Select, out: &mut String) {
     if !s.order.is_empty() {
         let keys: Vec<String> = s
             .order
@@ -407,7 +492,6 @@ fn select_body(s: &Select, force_where: bool) -> String {
         }
         (None, None) => {}
     }
-    out
 }
 
 #[cfg(test)]

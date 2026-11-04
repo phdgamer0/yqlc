@@ -11,18 +11,20 @@
 - [2. A Tour of YQL](#2-a-tour-of-yql)
 - [3. Programs and Statements](#3-programs-and-statements)
 - [4. Safety Markers](#4-safety-markers)
-- [5. Values and Types](#5-values-and-types)
-- [6. Nothing at All: Nullability](#6-nothing-at-all-nullability)
-- [7. Expressions](#7-expressions)
-- [8. Queries](#8-queries)
-- [9. Joining Tables](#9-joining-tables)
-- [10. Grouping and Aggregates](#10-grouping-and-aggregates)
-- [11. Naming Things: Aliases](#11-naming-things-aliases)
-- [12. Functions](#12-functions)
-- [13. Changing Data](#13-changing-data)
-- [14. Diagnostics and Lints](#14-diagnostics-and-lints)
-- [15. The Compiler](#15-the-compiler)
-- [16. Notes on SQLite](#16-notes-on-sqlite)
+- [5. Literals](#5-literals)
+- [6. Types](#6-types)
+- [7. Nothing at All: Nullability](#7-nothing-at-all-nullability)
+- [8. Expressions](#8-expressions)
+- [9. Queries](#9-queries)
+- [10. Joining Tables](#10-joining-tables)
+- [11. Grouping and Aggregates](#11-grouping-and-aggregates)
+- [12. Naming Things: Aliases](#12-naming-things-aliases)
+- [13. Functions](#13-functions)
+- [14. Changing Data](#14-changing-data)
+- [15. Diagnostics and Lints](#15-diagnostics-and-lints)
+- [16. The Compiler](#16-the-compiler)
+- [17. Notes on SQLite](#17-notes-on-sqlite)
+- [18. Cookbook](#18-cookbook)
 - [Appendix A. Grammar](#appendix-a-grammar)
 - [Appendix B. Operator Precedence](#appendix-b-operator-precedence)
 - [Appendix C. Error Codes](#appendix-c-error-codes)
@@ -56,13 +58,27 @@ Four principles shape the whole language:
 4. **The output is ordinary SQL.** There is no runtime and no driver. You can read every line yqlc
    produces.
 
-This book teaches YQL from the ground up. Every example uses the *Chinook* sample database
-(a music store) in `test_db/Chinook_Sqlite.sqlite`, and every YQL example in this book is
-compiled by the test suite. If an example here doesn't compile, that's a bug.
+This book teaches YQL from the ground up. Chapters 1 and 2 get you running. Chapters 3 to 9 cover
+the core language: statements, the safety rules, values, types, NULL, expressions and queries.
+Chapters 10 to 14 build on them with joins, grouping, reusable definitions and writes. Chapters 15
+to 17 are about the tool itself, and chapter 18 collects complete, realistic programs. The
+appendices are references to come back to.
 
-> **Conventions.** Examples assume the database is declared as `Music` (§3.3). Where the
-> generated SQL helps understanding, it is shown below the YQL. Code marked *error* shows a
-> program that YQL rejects, and the reason why.
+Every example uses the *Chinook* sample database (a music store) in
+`test_db/Chinook_Sqlite.sqlite`, and every YQL example in this book is compiled by the test suite
+(`cargo test --test book`). If an example here doesn't compile, that's a bug.
+
+> **Conventions.** Examples assume the database is declared as `Music` (§3.4). Where the
+> generated SQL helps understanding, it is shown below the YQL, copied from the compiler's output
+> (long column lists are shortened with `…`). Examples that YQL rejects are marked with the error
+> code they produce, and the reason is explained next to them.
+>
+> The Chinook tables used most often are `Track(TrackId, Name, AlbumId?, MediaTypeId, GenreId?,
+> Composer?, Milliseconds, Bytes?, UnitPrice)`, `Album(AlbumId, Title, ArtistId)`,
+> `Artist(ArtistId, Name?)`, `Genre(GenreId, Name?)`, `Employee(EmployeeId, LastName, …,
+> ReportsTo?)`, `Customer(CustomerId, FirstName, LastName, …, Email, SupportRepId?)`,
+> `Invoice(InvoiceId, CustomerId, InvoiceDate, …, Total)` and `InvoiceLine(InvoiceLineId,
+> InvoiceId, TrackId, UnitPrice, Quantity)`. A `?` marks a nullable column.
 
 ---
 
@@ -101,14 +117,31 @@ SELECT "Genre"."GenreId", "Genre"."Name" FROM "Genre";
 
 There are three parts:
 
-- `#Music = sqlite("…");` declares a **database** called `Music`. yqlc opens the file (read-only) and
-  reads its schema, so every later use of `Music` is type-checked against the real tables.
+- `#Music = sqlite("…");` declares a **database** called `Music`. yqlc opens the file (read-only)
+  and reads its schema, so every later use of `Music` is type-checked against the real tables.
 - `Music.Genre` is a **table**. `.all_rows()` and `.all_cols()` are **safety markers** that say
   "yes, I really mean every row and every column" (chapter 4).
-- `!` **fires** the query. Until it is fired, a query is just a value.
+- `!` **fires** the query. Until it is fired, a query is just a value (§3.5).
 
-Without `-o`, SQL goes to standard output. With `-o out/` yqlc writes one `.sql` file per
-database, plus a `.json` manifest (§12.5).
+Without `-o`, the SQL goes to standard output and the diagnostics to standard error. With
+`-o out/`, yqlc writes one `.sql` file per database plus a `.json` manifest that describes the
+exported queries (§16.4).
+
+### 1.3 Running the result
+
+The output is plain SQL, so any SQLite client can run it:
+
+```text
+$ yqlc -c hello.yql -o hello.sql
+$ sqlite3 test_db/Chinook_Sqlite.sqlite < hello.sql
+1|Rock
+2|Jazz
+…
+```
+
+Most real programs export **named, parameterized queries** instead of fixed statements (§13.2).
+Those come with `-- name:` headers and a manifest that a code generator or a small loader in your
+application can use.
 
 ---
 
@@ -180,6 +213,13 @@ fn track_by_id(id: i64) -> Track? = Music.Track.where(.TrackId == id).all_cols()
 SELECT "Track"."TrackId", "Track"."Name", … FROM "Track" WHERE "Track"."TrackId" = ?1 LIMIT 1;
 ```
 
+Change data, with the same checks:
+
+```yql
+Music.Genre.insert({ Name: "Synthwave" })!;
+Music.Track.where(.TrackId == 5).update({ Milliseconds: .Milliseconds + 1000 })!;
+```
+
 And let the compiler catch mistakes:
 
 ```yql error=E0304
@@ -188,16 +228,20 @@ Music.Track.select(.Name)!;
 
 ```text
 error[E0304]: a query without a filter needs `.all_rows()`
- --> app.yql:2:1
+ --> app.yql:3:1
   |
-2 | Music.Track.select(.Name)!;
+3 | Music.Track.select(.Name)!;
   | ^^^^^^^^^^^ this reads every row of `Track`
   |
   = note: reading, updating or deleting a whole table must be explicit
   = help: if you really mean every row, say so
   |
-2 | Music.Track.all_rows().select(.Name)!;
+3 | Music.Track.all_rows().select(.Name)!;
   |            +++++++++++
+  = help: or add a filter
+  |
+3 | Music.Track.where(<condition>).select(.Name)!;
+  |            +++++++++++++++++++
 ```
 
 ---
@@ -207,20 +251,38 @@ error[E0304]: a query without a filter needs `.all_rows()`
 ### 3.1 Source files
 
 A YQL program is a UTF-8 text file, usually with the extension `.yql`. A file is a sequence of
-**items**, and each item ends with `;` (or a `}` for block bodies). The items are:
+**items**. Most items end with `;`; a transaction and a function with a block body end with `}`.
 
 | Item | Example | Purpose |
 |---|---|---|
-| database directive | `#Music = sqlite("chinook.sqlite");` | declares a database |
-| lint attribute | `#deny(float_equality);` | changes how strict a lint is (§14.3) |
-| alias | `alias long = .Milliseconds > 300000;` | names an expression (chapter 11) |
-| function | `fn f(x: i64) = …;` | a reusable or exported query (chapter 12) |
+| database directive | `#Music = sqlite("chinook.sqlite");` | declares a database (§3.4) |
+| lint attribute | `#deny(float_equality);` | changes how strict a lint is (§15.4) |
+| threshold | `#warn rows > 1000;` | limits how many rows a write may touch (§14.8) |
+| impact switch | `#impact off;` | turns row counting on or off (§14.8) |
+| alias | `alias long = .Milliseconds > 300000;` | names an expression or query (chapter 12) |
+| function | `fn f(x: i64) = …;` | a reusable or exported query (chapter 13) |
 | fired statement | `Music.Genre.all_rows().all_cols()!;` | produces one SQL statement |
+| transaction | `Music.tx { …! ; …! ; }` | runs statements as one unit (§14.7) |
 
-Items are processed **top to bottom**, and a name must be defined before it is used. This
-rule also makes recursion impossible, so every program compiles in finite time.
+Several items may share a line, and one item may span many lines. Whitespace is insignificant.
 
-### 3.2 Comments
+### 3.2 Top to bottom
+
+Items are processed **top to bottom**, and a name must be defined before it is used:
+
+```yql error=E0203
+Music.Track.where(.TrackId == first).select(.Name)!;
+alias first = 1;
+```
+
+This rule is deliberate. It makes recursion impossible, so every program compiles in finite time,
+and it means a file can be read like a script: nothing below a line can change what that line means.
+
+Names are **case-sensitive**: `Music`, `music` and `MUSIC` are three different names. Table and
+column names must match the database exactly, too (§6.2). Identifiers may contain letters, digits
+and `_`, and must not start with a digit.
+
+### 3.3 Comments
 
 ```text
 -- a line comment
@@ -228,25 +290,31 @@ rule also makes recursion impossible, so every program compiles in finite time.
 --- a doc comment, attached to the next fn
 ```
 
-Doc comments (`---`) end up in the manifest of exported functions (§12.5).
+A doc comment starts with exactly three dashes. All doc comment lines between the previous item and
+a `fn` are joined and become that function's documentation in the manifest (§16.4). Doc comments
+anywhere else are ignored. Because block comments nest, every `/*` needs its own `*/` (E0005).
 
-### 3.3 Databases
+### 3.4 Databases
 
 ```text
 #Music = sqlite("test_db/Chinook_Sqlite.sqlite");
 ```
 
 The name before `=` is yours to choose. A file can declare several databases, but one query
-always runs on one database. The path is **relative to the `.yql` file**. The file is opened
-read-only and is never created or modified.
+always runs on one database (E0204). The path is **relative to the `.yql` file**, not to the
+current directory. The file is opened read-only and is never created or modified; a missing file
+is E0501.
 
-At compile time yqlc reads every table's columns, types, nullability, primary key, foreign
-keys and indexes. That information is what makes every check in this book possible.
+At compile time yqlc reads every table's (and view's) columns, types, nullability, defaults,
+primary key, unique constraints, foreign keys and indexes. That information is what makes every
+check in this book possible. Tables are then reached as `Music.Track`, `Music.Album`, and so on.
 
 Only `sqlite(…)` is implemented so far. `postgres(…)`, `mysql(…)` and `tsql(…)` are part of the
-design (Appendix E).
+design and report E0110; any other dialect name is E0207 (Appendix E).
 
-### 3.4 Firing
+A database that is declared but never used raises the `unused_db` lint.
+
+### 3.5 Firing
 
 A query is a **value** that describes rows. It produces SQL only when it is **fired** with a
 postfix `!`, the same way `()` calls a function in other languages:
@@ -255,8 +323,8 @@ postfix `!`, the same way `()` calls a function in other languages:
 Music.Genre.where(.GenreId == 1).select(.Name)!;
 ```
 
-`!` may only end a statement (or the body of an exported function). A query that is never
-fired is almost certainly a mistake:
+Each fired statement becomes one SQL statement, in source order. A query that is never fired is
+almost certainly a mistake, so YQL rejects it:
 
 ```yql error=E0105
 Music.Genre.where(.GenreId == 1).select(.Name);
@@ -264,8 +332,31 @@ Music.Genre.where(.GenreId == 1).select(.Name);
 
 ```text
 error[E0105]: this query is never run
+ --> app.yql:9:1
+  |
+9 | Music.Genre.where(.GenreId == 1).select(.Name);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a query does nothing until it is fired
+  |
   = help: fire it with `!`
+  |
+9 | Music.Genre.where(.GenreId == 1).select(.Name)!;
+  |                                               +
 ```
+
+`!` may only appear in three places: at the end of a top-level statement, at the end of a
+function body (which makes the function an exported query, §13.2), and at the end of a statement
+inside a transaction. Anywhere else it is E0102. In particular, an alias cannot be fired (fire it
+where it is used), a query passed as an argument is not fired, and a statement is fired once:
+
+```yql error=E0102
+alias genres = Music.Genre.all_rows().select(.Name)!;
+```
+
+Only queries can be fired. Firing a plain value such as `1!;` is E0312, and a statement that is
+just a value (`1;`) is E0105, because it would do nothing.
+
+The prefix `!x` (logical not) and the operator `!=` keep their usual meanings. The firing `!` is
+always the last thing before the `;`.
 
 ---
 
@@ -287,8 +378,25 @@ Music.Genre.all_rows().select(.Name)!;
 Music.Genre.select(.Name)!;
 ```
 
-`.limit(...)` does not count as a filter. A limited query still looks at every row to decide
-which ones to keep.
+The marker belongs on the table, before any other method, because it describes the source
+(E0309 otherwise):
+
+```yql error=E0309
+Music.Genre.select(.Name).all_rows()!;
+```
+
+`.limit(...)` and `.first()` do not count as filters. A limited query still looks at every row to
+decide which ones to keep, and on a write it would still be a full-table operation:
+
+```yql error=E0304
+Music.Track.limit(5).select(.Name)!;
+```
+
+```yql
+Music.Track.all_rows().limit(5).select(.Name)!;
+```
+
+The same rule applies to `.update(...)` and `.delete()` (chapter 14), where it matters most.
 
 ### 4.2 `.all_cols()`
 
@@ -299,17 +407,34 @@ over-fetching and of code that breaks silently when the schema changes. Write it
 Music.Genre.where(.GenreId == 1).all_cols()!;
 ```
 
-YQL then emits an explicit column list, never `*`, so the result always has exactly the columns
-that were type-checked.
+```yql error=E0305
+Music.Genre.where(.GenreId == 1)!;
+```
+
+YQL then emits an explicit column list, in schema order, never `*`, so the result always has
+exactly the columns that were type-checked. `.all_cols()` may come anywhere after the filters, like
+`.select(...)`. It is an error on a grouped query (E0307) and on a join where two tables share a
+column name (E0315), because the result would be ambiguous.
 
 ### 4.3 Markers must mean something
 
 A marker that acknowledges nothing is also an error. `.all_rows()` together with `.where(...)`
-is contradictory, so YQL rejects it:
+is contradictory, and so is `.all_cols()` together with `.select(...)`:
 
 ```yql error=E0306
 Music.Genre.all_rows().where(.GenreId == 1).select(.Name)!;
 ```
+
+```yql error=E0306
+Music.Genre.where(.GenreId == 1).select(.Name).all_cols()!;
+```
+
+Why make a harmless extra marker an error? Because markers are only useful if every one of them
+carries information. If `.all_rows()` could appear anywhere, a reviewer could no longer trust it
+as a signal that a statement really touches every row.
+
+The markers are checked on the **final** statement, after aliases and functions are inlined. A
+template that adds a `.where(...)` therefore makes the caller's `.all_rows()` redundant (§13.1).
 
 ### 4.4 Filters must filter
 
@@ -317,44 +442,193 @@ A `.where(...)` that is true for every row would quietly bypass `.all_rows()`. Y
 conditions that don't depend on the row at all (E0320) and conditions it can prove are always
 true (E0321):
 
+```yql error=E0320
+Music.Track.where(true).select(.Name)!;
+```
+
 ```yql error=E0321
 Music.Track.where(.TrackId == .TrackId).select(.Name)!;
 ```
 
+```yql error=E0321
+Music.Track.where(.TrackId > 5 || !(.TrackId > 5)).select(.Name)!;
+```
+
+The proof is deliberately simple. It folds constants and recognizes `x == x`, `a || !a`,
+`.contains("")`, `.starts_with("")` and `.ends_with("")`. It does not do arithmetic, so
+`.TrackId + 0 == .TrackId` is not detected. The opposite case, a condition that can never be
+true (such as `.TrackId == 1 && false`), is legal but raises the `contradiction` lint.
+
 ---
 
-## 5. Values and Types
+## 5. Literals
 
-### 5.1 The types
+A literal is a value written directly in the source. YQL checks every literal at compile time, so
+an invalid date or an out-of-range number never reaches the database.
 
-| Type | Meaning | Literal examples |
+### 5.1 Numbers
+
+| Literal | Type | Notes |
 |---|---|---|
-| `i32`, `i64` | integers | `18i32`, `18` |
-| `f64` | floating point | `1.5`, `2f64` |
-| `Decimal` | exact decimal | `0.99d`, `18d` |
-| `bool` | truth value | `true`, `false` |
-| `String<N>` | text of at most N characters | `"hi"` is a `String<2>` |
-| `String` | text of any length | |
-| `Date`, `Time`, `DateTime` | calendar values | `date"2009-01-31"`, `time"13:05:00"`, `datetime"2009-01-31T13:05:00"` |
-| `Bytes` | binary data | `b"raw"` |
-| `Uuid` | UUID | `uuid"0f8fad5b-d9cb-469f-a165-70867728950e"` |
-| `Json` | JSON document | |
-| `T?` | `T` or NULL | `null` (only where a `T?` is expected) |
+| `18` | `i64` | an integer without suffix is `i64` |
+| `18i64` | `i64` | explicit |
+| `18i32` | `i32` | |
+| `1.5` | `f64` | a number with a fraction is `f64` |
+| `2f64` | `f64` | an integer written as a float |
+| `0.99d`, `18d` | `Decimal` | exact decimal |
 
-An integer literal without a suffix is `i64`, and a number with a fraction is `f64`. Literals are
-validated: `date"2023-02-29"` is rejected because that day doesn't exist, and an integer that
-doesn't fit its type is an error, not a wrap-around.
+```yql
+Music.Track.where(.TrackId == 1).select(18i32 as a, 1.5 as b, 2f64 as c, 0.99d as d, -5 as e)!;
+```
 
-### 5.2 Column types come from the database
+```sql
+SELECT 18 AS "a", 1.5 AS "b", 2.0 AS "c", 0.99 AS "d", -5 AS "e" FROM "Track" WHERE "Track"."TrackId" = 1;
+```
 
-yqlc maps each column's declared SQL type to a YQL type: `INTEGER` → `i64`, `NVARCHAR(200)` →
-`String<200>`, `NUMERIC(10,2)` → `Decimal`, `DATETIME` → `DateTime`, and so on. A column without
-`NOT NULL` gets a `?`. A column whose type has no YQL equivalent can't be used (E0502), but
-it doesn't stop you from using the rest of the table.
+The rules are strict on purpose:
 
-### 5.3 No implicit conversions
+- An integer must fit its type: `i32` holds −2147483648 ..= 2147483647 and `i64` holds
+  −9223372036854775808 ..= 9223372036854775807. A literal outside the range is E0313, never a
+  silent wrap-around. A minus sign directly in front of a literal is part of it, so
+  `-2147483648i32` is fine.
+- A fraction can't have an integer suffix: `1.5i32` is E0313.
+- The only suffixes are `i32`, `i64`, `f64` and `d`. Exponents (`1e10`) and digit separators
+  (`1_000`) are not supported (E0003).
+- A number starts with a digit, so `.5` is not a number (write `0.5`), and `1.` is `1` followed by
+  a `.`.
 
-YQL never converts between types behind your back:
+```yql error=E0313
+Music.Track.where(.TrackId == 1).select(2147483648i32 as too_big)!;
+```
+
+```yql error=E0003
+Music.Track.where(.TrackId == 1).select(1e10 as big)!;
+```
+
+### 5.2 Strings
+
+Strings use double or single quotes; there is no difference between them. The escapes are `\n`
+`\r` `\t` `\0` `\\` `\"` and `\'`. Any other backslash sequence is E0004, so a literal backslash is
+always written `\\`.
+
+```yql
+Music.Track.where(.TrackId == 1).select('single' as a, "it's \"quoted\"" as b)!;
+```
+
+```sql
+SELECT 'single' AS "a", 'it''s "quoted"' AS "b" FROM "Track" WHERE "Track"."TrackId" = 1;
+```
+
+A string literal has the type `String<N>`, where `N` is its length in characters (not bytes):
+`"héllo"` is a `String<5>`. Strings cannot contain a NUL character (`\0` is E0313), because many
+databases and drivers would cut the string there. In the output, every string is quoted and its
+quotes are doubled, so a literal can never end the SQL string early.
+
+### 5.3 Booleans and `null`
+
+`true` and `false` have the type `bool` (SQLite stores them as `1` and `0`). `null` has no type of
+its own: it is only allowed where a nullable value is expected, such as a nullable column in an
+insert or a `T?` argument (chapter 7). Anywhere else it is E0302.
+
+### 5.4 Dates and times
+
+| Literal | Type | Format |
+|---|---|---|
+| `date"2009-01-31"` | `Date` | `YYYY-MM-DD` |
+| `time"13:05:00"`, `time"13:05:00.250"` | `Time` | `HH:MM:SS`, optional fraction of 1 to 9 digits |
+| `datetime"2009-01-31T13:05:00"` | `DateTime` | a date, `T` or a space, and a time |
+
+Dates must exist in the calendar: `date"2023-02-29"` is E0006, `date"2024-02-29"` is fine. Hours go
+from `00` to `23`, so `time"24:00:00"` is rejected too, and every part needs both digits.
+
+```yql error=E0006
+Music.Track.where(.TrackId == 1).select(date"2023-02-29" as d)!;
+```
+
+Times and date-times are **normalized** to SQLite's text format, so that equal instants compare
+equal as text. The `T` becomes a space and trailing zeros of the fraction are removed:
+
+```yql
+Music.Track.where(.TrackId == 1).select(time"13:05:00.500" as t, datetime"2009-01-31T13:05:00.000" as dt)!;
+```
+
+```sql
+SELECT '13:05:00.5' AS "t", '2009-01-31 13:05:00' AS "dt" FROM "Track" WHERE "Track"."TrackId" = 1;
+```
+
+### 5.5 UUIDs and bytes
+
+`uuid"0f8fad5b-d9cb-469f-a165-70867728950e"` is a `Uuid`. It must have the 8-4-4-4-12 layout of hex
+digits (E0006 otherwise). It is emitted as text, exactly as written.
+
+`b"raw\n"` is a `Bytes` value. Its content is the UTF-8 encoding of the string, with the same
+escapes as strings, and unlike strings it may contain `\0`. It is emitted as a hex blob literal:
+
+```yql
+Music.Track.where(.TrackId == 1).select(b"raw\n" as blob)!;
+```
+
+```sql
+SELECT X'7261770A' AS "blob" FROM "Track" WHERE "Track"."TrackId" = 1;
+```
+
+There is no literal for `Json`.
+
+---
+
+## 6. Types
+
+### 6.1 The types
+
+| Type | Meaning |
+|---|---|
+| `i32`, `i64` | 32- and 64-bit integers |
+| `f64` | 64-bit floating point |
+| `Decimal` | exact decimal (money) |
+| `bool` | truth value |
+| `String<N>` | text of at most `N` characters |
+| `String` | text of any length |
+| `Date`, `Time`, `DateTime` | calendar values |
+| `Bytes` | binary data |
+| `Uuid` | UUID |
+| `Json` | JSON document |
+| `T?` | `T` or NULL (chapter 7) |
+| `Query<T>` | a query over table `T`, for function parameters (§13.1) |
+
+Types are written the same way everywhere they appear: in function parameters, in return
+annotations, and in diagnostics.
+
+### 6.2 Column types come from the database
+
+yqlc maps each column's declared SQL type to a YQL type. On SQLite:
+
+| Declared type | YQL type |
+|---|---|
+| `INTEGER`, `INT`, `BIGINT`, `SMALLINT`, `TINYINT`, `MEDIUMINT`, `INT2`, `INT4`, `INT8`, `UNSIGNED BIG INT` | `i64` (SQLite stores every integer in 64 bits) |
+| `REAL`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT` | `f64` |
+| `NUMERIC`, `DECIMAL` (with or without precision) | `Decimal` |
+| `VARCHAR(N)`, `NVARCHAR(N)`, `CHAR(N)`, `NCHAR(N)`, `CHARACTER(N)` | `String<N>` (without `(N)`: `String`) |
+| `TEXT`, `CLOB` | `String` |
+| `DATE` / `TIME` / `DATETIME`, `TIMESTAMP` | `Date` / `Time` / `DateTime` |
+| `BLOB` | `Bytes` |
+| `BOOLEAN`, `BOOL` | `bool` |
+| `UUID` | `Uuid` |
+| `JSON` | `Json` |
+
+Letter case and spacing in the declaration don't matter. A column without `NOT NULL` gets a `?`.
+In Chinook, `Track.Name` is `NVARCHAR(200) NOT NULL`, so `.Name` is a `String<200>`, and
+`Track.Composer` is `NVARCHAR(220)`, so `.Composer` is a `String<220>?`.
+
+A column whose type has no YQL equivalent (for example `GEOMETRY`, or no declared type at all)
+can't be used (E0502). It doesn't stop you from using the rest of the table, but `.all_cols()` on
+that table is an error, because it would include the column.
+
+Columns of a **view** are always nullable: SQLite does not record `NOT NULL` for them.
+
+### 6.3 No implicit conversions
+
+YQL never converts between types behind your back, not even from `i64` to `f64` or from `i32` to
+`i64`:
 
 ```yql error=E0301
 Music.Track.where(.UnitPrice > 0.99).select(.Name)!;
@@ -362,8 +636,17 @@ Music.Track.where(.UnitPrice > 0.99).select(.Name)!;
 
 ```text
 error[E0301]: mismatched types: `Decimal` > `f64`
+ --> app.yql:5:32
+  |
+5 | Music.Track.where(.UnitPrice > 0.99).select(.Name)!;
+  |                                ^^^^ this is `f64`
+  |                   ---------- this is `Decimal`
+  |
   = note: YQL never converts types implicitly
   = help: write the literal as `0.99d`
+  |
+5 | Music.Track.where(.UnitPrice > 0.99d).select(.Name)!;
+  |                                ~~~~~
 ```
 
 `UnitPrice` is a `Decimal`, so the literal must be one too:
@@ -372,38 +655,85 @@ error[E0301]: mismatched types: `Decimal` > `f64`
 Music.Track.where(.UnitPrice > 0.99d).select(.Name)!;
 ```
 
-To convert a value, call the **type as a function**: `f64(x)`, `i64(x)`, `Decimal(x)`, `String(x)`.
+Why so strict? Because implicit conversions are where databases disagree. `'1' = 1`, integer
+division, and comparisons between money and floating point all behave differently from one
+database to the next. With no conversions, a YQL comparison means the same thing everywhere.
+
+The only flexibility is in string lengths: `String<N>` and `String<M>` can be compared and
+combined freely, whatever `N` and `M` are (§6.5).
+
+### 6.4 Conversions
+
+To convert a value, call the **type as a function**. `as` is not a cast in YQL; it only names
+output columns.
+
+| Conversion | Allowed from | SQL |
+|---|---|---|
+| `f64(x)` | `i32`, `i64`, `Decimal` | `CAST(x AS REAL)` |
+| `i64(x)` | `i32`, `f64`, `Decimal` | `CAST(x AS INTEGER)`, which truncates toward zero |
+| `Decimal(x)` | `i32`, `i64`, `f64` | `CAST(x AS NUMERIC)` |
+| `String(x)` | every type except `bool`, `Bytes` and `Json` | `CAST(x AS TEXT)`, an unbounded `String` |
 
 ```yql
-Music.Track.where(.TrackId == 1).select(f64(.Milliseconds) / 1000.0 as seconds)!;
+Music.Track.where(.TrackId == 1).select(f64(.Milliseconds) / 1000.0 as seconds, i64(.UnitPrice) as whole)!;
 ```
 
-Some conversions are refused because the database can't do them safely. For example,
-`i64("12")` is rejected because SQLite would quietly turn invalid text into `0`.
+```sql
+SELECT CAST("Track"."Milliseconds" AS REAL) / 1000.0 AS "seconds", CAST("Track"."UnitPrice" AS INTEGER) AS "whole"
+  FROM "Track" WHERE "Track"."TrackId" = 1;
+```
 
-### 5.4 String lengths
+A conversion keeps nullability: `f64(.Bytes)` is an `f64?`. Some conversions are refused because
+the database can't do them safely:
 
-`String<N>` carries its maximum length through every operation. A concatenation of a
-`String<200>` and a `String<1>` is a `String<201>`, and `.truncate(n)` gives a `String<n>`. Lengths
-don't matter when comparing strings, only when storing them. For parameters of exported
-functions the length is recorded in the manifest (§12.5).
+- **Text to number** (`i64("12")`): SQLite quietly turns invalid text into `0` (E0316).
+- **Narrowing to `i32`** (`i32(x)`): SQLite cannot detect the overflow, so this is not supported
+  yet (E0316).
+- **Converting to the type a value already has** (`i64(.Milliseconds)`, or `String(.Name)` on any
+  string) is E0319. A conversion that does nothing is a sign of a misunderstanding.
+- `Date(…)`, `Time(…)`, `DateTime(…)`, `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)` are
+  planned (E0110).
+
+```yql error=E0316
+Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
+```
+
+### 6.5 String lengths
+
+`String<N>` carries its maximum length through every operation:
+
+| Expression | Type |
+|---|---|
+| `"abc"` | `String<3>` |
+| `a ++ b` with `String<N>` and `String<M>` | `String<N+M>` |
+| `a ++ b` where either is unbounded | `String` |
+| `.lower()`, `.upper()`, `.trim()` | unchanged |
+| `.truncate(n)` on `String<N>` | `String<min(N, n)>` |
+| `.truncate(n)` on `String` | `String<n>` |
+| `a ?? b` with `String<N>` and `String<M>` | `String<max(N, M)>` |
+| `String(x)` | `String` |
+
+Lengths don't matter when comparing strings, only when **storing** them. A `String<N>` fits into a
+column of `String<M>` when `N <= M`, and anything fits into an unbounded `String`. An unbounded
+`String` never fits a bounded column: it needs `.truncate(n)` (E0303, §14.3). For parameters of
+exported functions, the length is recorded in the manifest (§16.4).
 
 ---
 
-## 6. Nothing at All: Nullability
+## 7. Nothing at All: Nullability
 
-### 6.1 The problem
+### 7.1 The problem
 
 In SQL, `NULL` means "unknown", and almost every operation on an unknown is unknown. So
 `Composer = 'AC/DC'` is neither true nor false for a row without a composer, and the row silently
-disappears from the result. `Composer <> 'AC/DC'` drops it too. Most nullability bugs in SQL
-look exactly like this.
+disappears from the result. `Composer <> 'AC/DC'` drops it too. `NULL + 1` is `NULL`. Most
+nullability bugs in SQL look exactly like this.
 
-### 6.2 The rule
+### 7.2 The rule
 
 In YQL a value that can be NULL has a type ending in `?`, and **a `T?` can't be used where
-a `T` is required**. Comparisons, arithmetic, string methods, `++`, `.in` and `.between` all
-require non-null operands:
+a `T` is required**. Comparisons, arithmetic, `++`, string methods, `.in`, `.between`, `abs`,
+conditions and row counts all require non-null operands:
 
 ```yql error=E0302
 Music.Track.where(.Composer == "AC/DC").select(.Name)!;
@@ -411,115 +741,295 @@ Music.Track.where(.Composer == "AC/DC").select(.Name)!;
 
 ```text
 error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison
-  = note: NULL never compares equal to anything in SQL, so rows would silently disappear
+ --> app.yql:4:19
+  |
+4 | Music.Track.where(.Composer == "AC/DC").select(.Name)!;
+  |                   ^^^^^^^^^ this is `String<220>?`
+  |
+  = note: NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL
   = help: provide a default for NULL
   |
-2 | Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
+4 | Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
+  |                   ~~~~~~~~~~~~~~~~~
+  = help: or filter NULLs out first with `.is_some()`
 ```
 
-### 6.3 Handling NULL
+Nullable values may be **selected**, **returned**, **written** into nullable columns and **passed**
+to `T?` parameters. They just can't be computed with until you decide what NULL means.
 
-You have exactly three tools. There is deliberately no `unwrap`:
+### 7.3 Handling NULL
 
-| Tool | Type | Meaning |
-|---|---|---|
-| `x ?? d` | `T` | `x`, or `d` if `x` is NULL (SQL `COALESCE`) |
-| `x.is_null()` | `bool` | whether `x` is NULL |
-| `x.is_some()` | `bool` | whether `x` is not NULL |
+You have exactly three tools. There is deliberately no `unwrap` (E0206 explains why if you try):
+
+| Tool | Type | Meaning | SQL |
+|---|---|---|---|
+| `x ?? d` | `T` (or `T?` if `d` is nullable) | `x`, or `d` if `x` is NULL | `COALESCE(x, d)` |
+| `x.is_null()` | `bool` | whether `x` is NULL | `x IS NULL` |
+| `x.is_some()` | `bool` | whether `x` is not NULL | `x IS NOT NULL` |
 
 ```yql
 Music.Track.where(.Composer.is_some()).select(.Name, (.Composer ?? "") as composer)!;
 ```
 
-Comparing with the literal `null` is always a mistake in SQL, and YQL says so:
+```sql
+SELECT "Track"."Name", COALESCE("Track"."Composer", '') AS "composer" FROM "Track" WHERE "Track"."Composer" IS NOT NULL;
+```
+
+Defaults can chain: `.Composer ?? .Name` is a `String<220>` because `.Name` is never NULL. Note that
+`??` has the **lowest** precedence of all operators (Appendix B), so it almost always needs
+parentheses: `.Composer ?? "" == "AC/DC"` means `.Composer ?? ("" == "AC/DC")`, which is a type
+error. Write `(.Composer ?? "") == "AC/DC"`.
+
+Comparing with the literal `null` is always a mistake in SQL, and YQL suggests the right test:
 
 ```yql error=E0302
 Music.Track.where(.Composer == null).select(.Name)!;
 ```
 
-### 6.4 Where NULLs come from
+`x ?? null` does nothing and is E0302 too. Using these tools on a value that can never be NULL is
+legal but pointless, so it raises a lint: `useless_default` for `??` and `useless_null_check` for
+`.is_null()` / `.is_some()`.
+
+### 7.4 Where NULLs come from
 
 Besides nullable columns, NULL can come from:
 
-- **outer joins**: after `left_join`, every column of the joined table is nullable (§9.3);
-- **division by a column**: `a / b` returns NULL in SQL when `b` is zero, so its type is `T?`
-  unless the divisor is a nonzero constant;
-- **aggregates over no rows**: `sum`, `avg`, `min` and `max` without `.group_by` (§10.2).
+- **outer joins**: after `left_join`, every column of the joined table is nullable (§10.4);
+- **division by a non-constant**: `a / b`, `a // b` and `a % b` return NULL in SQL when `b` is
+  zero, so their type is `T?` unless the divisor is a constant (§8.2);
+- **aggregates over no rows**: `sum`, `avg`, `min` and `max` without `.group_by` (§11.2);
+- **`T?` parameters** of functions (§13.3);
+- **`.first()`**, which may find no row at all; this shows in an exported function's return type
+  (§13.5).
+
+### 7.5 One exception: join keys
+
+Inside a join condition, `==` between two **bare columns** accepts nullable columns, because SQL
+never matches NULL keys, which is exactly what a join should do. This is explained in §10.5.
 
 ---
 
-## 7. Expressions
+## 8. Expressions
 
-### 7.1 Operators
+### 8.1 Operators
 
 ```text
-arithmetic   +  -  *  /  //  %
+arithmetic   +  -  *  /  //  %      (unary -)
 strings      ++
 comparison   ==  !=  <  <=  >  >=
-logic        &&  ||  !        (or: and  or  not)
+logic        &&  ||  !               (or: and  or  not)
 null         ??
 ```
 
-The full precedence table is in Appendix B. Comparisons cannot be chained: `1 < x < 9` is an
-error, so write `x.between(2, 8)` or `1 < x && x < 9`.
+The full precedence table is in Appendix B. The short version: method calls bind tightest, then
+unary operators, then `* / // %`, then `+ - ++`, then comparisons, then `&&`, then `||`, and `??`
+binds loosest of all.
 
-### 7.2 Arithmetic
+Comparisons cannot be chained: `1 < x < 9` is E0104. Write `1 < x && x < 9` or `x.between(2, 8)`.
 
-Both operands must have the **same** type, and the result has that type.
+Unary `!` binds tighter than `==`, as in Rust: `!.TrackId == 5` means `(!.TrackId) == 5`, which
+is a type error. Write `!(.TrackId == 5)` or `.TrackId != 5`.
 
-- `/` on integers truncates toward zero, as in SQL: `-7 / 2` is `-3`.
-- `//` is **floor** division, integers only: `-7 // 2` is `-4`.
-- `%` is the remainder with the sign of the dividend, as in SQL: `-7 % 2` is `-1`.
+### 8.2 Arithmetic
 
-Dividing by a literal zero is an error. Dividing by a column makes the result nullable
-(§6.4). Constant expressions are computed by the compiler and checked for overflow, so
-`9223372036854775807 + 1` is an error.
+Both operands of an arithmetic operator must have the **same** type, and the result has that type.
+`Decimal + f64`, `i64 * i32` and `i64 + f64` are all E0301.
 
-### 7.3 Strings
+| Operator | Operands | Meaning |
+|---|---|---|
+| `+` `-` `*` | numbers | as usual |
+| `/` | numbers | division; on integers it truncates toward zero: `-7 / 2` is `-3` |
+| `//` | integers only | **floor** division: `-7 // 2` is `-4` |
+| `%` | integers only | remainder, with the sign of the dividend: `-7 % 2` is `-1` |
+| unary `-` | numbers | negation |
 
-Strings are concatenated with `++`, never `+`:
+`/` and `//` only differ for negative operands. `//` on `f64` or `Decimal` is E0316 (use `/`),
+and so is `%` on them. Strings are concatenated with `++`, never `+` (E0316, with a fix).
+
+```yql
+Music.Track.where(.TrackId == 1).select(.Milliseconds / 1000 as a, .Milliseconds // 1000 as b, .Milliseconds % 1000 as c)!;
+```
+
+```sql
+SELECT "Track"."Milliseconds" / 1000 AS "a",
+       "Track"."Milliseconds" / 1000 - ("Track"."Milliseconds" % 1000 <> 0 AND "Track"."Milliseconds" < 0) AS "b",
+       "Track"."Milliseconds" % 1000 AS "c" FROM "Track" WHERE "Track"."TrackId" = 1;
+```
+
+**Division and NULL.** SQL returns NULL when dividing by zero. YQL therefore types `a / b`,
+`a // b` and `a % b` as `T?` unless the divisor is a constant, and dividing by a constant zero,
+even a computed one like `(1 - 1)`, is E0317:
+
+```yql error=E0302
+Music.Track.where(.Milliseconds / .MediaTypeId > 1000).select(.Name)!;
+```
+
+```yql
+Music.Track.where((.Milliseconds / .MediaTypeId ?? 0) > 1000).select(.Name)!;
+```
+
+### 8.3 Constants are computed by the compiler
+
+Constant parts of expressions are evaluated at compile time, at every optimizer level:
+
+- **Integers** are computed exactly as SQLite would, and checked for overflow:
+  `9223372036854775807 + 1` is E0313, not a silent switch to floating point.
+- **Decimals** `+`, `-`, `*` and `/` are computed **exactly**, so `0.1d + 0.2d` becomes the literal
+  `0.3` even on SQLite, which only has floating point, and `1d / 4d` becomes `0.25`. A quotient
+  that never ends, like `1d / 3d`, has no exact value and raises `inexact_decimal`.
+- **Strings**: `"a" ++ "b"` becomes `'ab'`.
+
+```yql
+Music.Track.where(.TrackId == 1).select(1000 * 60 as ms_per_minute, 0.1d + 0.2d as exact)!;
+```
+
+```sql
+SELECT 60000 AS "ms_per_minute", 0.3 AS "exact" FROM "Track" WHERE "Track"."TrackId" = 1;
+```
+
+Decimal arithmetic that involves a **column** is a different story on SQLite; see
+`inexact_decimal` in §17.2.
+
+### 8.4 Comparisons and logic
+
+`==` and `!=` work on every type except `Json`. `<`, `<=`, `>` and `>=` need an **orderable**
+type: numbers, strings, dates and times. `bool`, `Bytes`, `Uuid` and `Json` cannot be ordered
+(E0316). Both sides must have the same type (string lengths may differ), and neither may be
+nullable.
+
+`==` and `!=` on `f64` raise the `float_equality` lint, because floating point values are rarely
+exactly equal. Compare with a tolerance, or use `Decimal`.
+
+`&&`, `||` and `!` need `bool` operands, and `and`, `or`, `not` are the same operators spelled as
+words. A `bool?` operand is E0302: decide what NULL means with `(x ?? false)`. A `bool` column can
+be used as a condition directly, as in `.where(.active)`.
+
+### 8.5 Strings
+
+Strings are concatenated with `++`. The result's length is the sum of the operand lengths (§6.5):
 
 ```yql
 Music.Track.where(.TrackId == 1).select(.Name ++ "!" as loud)!;
 ```
 
-| Method | Result | Notes |
-|---|---|---|
-| `.len()` | `i64` | number of characters |
-| `.lower()`, `.upper()` | same type | see §16 for SQLite |
-| `.trim()` | same type | strips spaces, tabs and line breaks |
-| `.contains(s)` | `bool` | `s` is plain text, never a pattern |
-| `.starts_with(s)`, `.ends_with(s)` | `bool` | the same |
-| `.like(pattern)` | `bool` | `%` any text, `_` one character, `\` escapes |
-| `.truncate(n)` | `String<n>` | first `n` characters |
+| Method | Result | SQL on SQLite | Notes |
+|---|---|---|---|
+| `.len()` | `i64` | `length(x)` | number of characters |
+| `.lower()`, `.upper()` | same type | `lower(x)`, `upper(x)` | ASCII letters only on SQLite (§17.2) |
+| `.trim()` | same type | `trim(x, char(32, 9, 10, 11, 12, 13))` | strips spaces, tabs and line breaks at both ends |
+| `.contains(s)` | `bool` | `instr(x, s) > 0` | `s` is plain text, never a pattern |
+| `.starts_with(s)` | `bool` | `substr(x, 1, n) = s` | the same |
+| `.ends_with(s)` | `bool` | `substr(x, -n) = s` | the same |
+| `.like(pattern)` | `bool` | `x GLOB …` | `%` any text, `_` one character (§8.6) |
+| `.truncate(n)` | `String<n>` | `substr(x, 1, n)` | the first `n` characters |
+
+The receiver and every argument must be non-null strings. `.truncate(n)` takes a non-negative
+integer literal, because the result type needs `n` at compile time.
 
 String matching is **case-sensitive** on every database. `.contains`, `.starts_with` and
-`.ends_with` treat their argument as literal text, so user input can never act as a wildcard.
+`.ends_with` treat their argument as literal text, so user input can never act as a wildcard. They
+work with parameters and columns too:
 
-### 7.4 Membership and ranges
+```yql
+--- Tracks whose name starts with the given text.
+fn tracks_starting_with(prefix: String) = Music.Track.where(.Name.starts_with(prefix)).select(.Name)!;
+```
+
+```sql
+-- name: tracks_starting_with :many
+-- params: ?1 prefix String
+SELECT "Track"."Name" FROM "Track" WHERE substr("Track"."Name", 1, length(?1)) = ?1;
+```
+
+### 8.6 Patterns with `.like`
+
+`.like(pattern)` matches a whole string against a pattern in which `%` matches any text (also the
+empty text) and `_` matches exactly one character. A backslash makes the next `%`, `_` or `\`
+literal. Any other escape in a pattern is E0006.
+
+Because the pattern is written in a string literal, and string literals have their own escapes
+(§5.2), the pattern's backslash must itself be written `\\`. So the pattern "100, then a percent
+sign" is written `"100\\%"`:
+
+```yql
+Music.Track.where(.Name.like("Love%") || .Name.like("%100\\%%")).select(.Name)!;
+```
+
+```sql
+SELECT "Track"."Name" FROM "Track" WHERE ("Track"."Name" GLOB 'Love*') OR ("Track"."Name" GLOB '*100%*');
+```
+
+On SQLite, `.like` compiles to `GLOB`, because SQLite's `LIKE` ignores case and YQL's matching
+never does. Characters that are special in GLOB (`*`, `?`, `[`) are escaped for you. The pattern
+must be a string literal; a pattern from a parameter is not supported yet (E0110), because it
+would let the caller control the wildcards. Use `.contains`, `.starts_with` or `.ends_with` for
+user input.
+
+### 8.7 Membership and ranges
 
 ```yql
 Music.Track.where(.TrackId.in([1, 2, 3]) || .Milliseconds.between(1000, 2000)).select(.Name)!;
 ```
 
-`.in([])` with an empty list is rejected (it would always be false).
+```sql
+SELECT "Track"."Name" FROM "Track" WHERE ("Track"."TrackId" IN (1, 2, 3)) OR ("Track"."Milliseconds" BETWEEN 1000 AND 2000);
+```
 
-### 7.5 Constants are exact
+- `.in([a, b, …])` takes a list literal. Its elements may be any expressions of the receiver's
+  type, columns included, but none may be nullable, and `null` is not allowed in the list. An empty
+  list is E0318, because it would always be false. `.in(...)` also takes a subquery (§9.7).
+  `.in` on `f64` raises `float_equality`.
+- `.between(lo, hi)` is inclusive on both ends and needs an orderable type. The receiver and both
+  bounds must be non-null.
 
-Constant parts of expressions are computed by the compiler. Integer constants are checked for
-overflow, and **Decimal constants are computed exactly**, so `0.1d + 0.2d` becomes the literal `0.3`
-even on SQLite, which only has floating point.
+### 8.8 Numeric functions
+
+`abs(x)` takes a non-null number and keeps its type. `abs` of the smallest `i64` or `i32` constant
+is E0313, because the result would not fit. `round`, `ceil`, `floor`, `greatest` and `least` are
+planned (E0110). The aggregates `count`, `sum`, `avg`, `min` and `max` are described in chapter 11.
 
 ---
 
-## 8. Queries
+### 8.9 Conditional values: `if` and `match`
 
-### 8.1 The shape of a query
+`if` chooses a value by conditions and becomes SQL's searched `CASE`. Because an `if` is a value,
+the `else` is required:
+
+```yql
+Music.Track.where(.TrackId < 5).select(.Name, if .Milliseconds > 300000 { "long" } else if .Milliseconds > 200000 { "mid" } else { "short" } as length)!;
+```
+
+```sql
+SELECT "Track"."Name", CASE WHEN "Track"."Milliseconds" > 300000 THEN 'long' WHEN "Track"."Milliseconds" > 200000 THEN 'mid' ELSE 'short' END AS "length" FROM "Track" WHERE "Track"."TrackId" < 5;
+```
+
+`match` compares one value with literal patterns and becomes a simple `CASE`:
+
+```yql
+Music.Track.where(.TrackId < 5).select(.Name, match .MediaTypeId { 1 => "MPEG", 2 => "AAC", _ => "other" } as kind)!;
+```
+
+The rules keep `CASE` from silently producing NULL:
+
+- every branch has the same type (string lengths may differ; the result has the longest);
+- a `null` branch takes the type of the others and makes the result nullable;
+- the matched value must be non-null, and patterns are literals of its type;
+- a `match` must cover every value: it needs a `_ => …` arm unless the arms are `true` and `false`
+  (E0340), because a value that matches no arm would become NULL;
+- an arm that can never be reached (a repeated value, or anything after `_`) is an error (E0339).
+
+```yql error=E0340
+Music.Track.where(.TrackId == 1).select(match .MediaTypeId { 1 => "MPEG" } as kind)!;
+```
+
+## 9. Queries
+
+### 9.1 The shape of a query
 
 A query starts from a table and passes through methods, each of which returns a new query:
 
 ```text
-Music.Track            -- every row of Track (not runnable yet)
+Music.Track            -- every row of Track (needs a marker before it can run)
   .where(…)            -- keep some rows
   .select(…)           -- choose the output columns
   .order_by(…)         -- sort
@@ -527,17 +1037,29 @@ Music.Track            -- every row of Track (not runnable yet)
   !                    -- run it
 ```
 
-YQL requires the methods in **execution order**. The code reads in the order the database
-evaluates it:
+YQL requires the methods in **execution order**, so the code reads in the order the database
+evaluates it. This rules out a whole family of misunderstandings, such as sorting after limiting
+or filtering after projecting.
 
 ```text
-table → .all_rows() → joins → .where → .group_by → .select / .where (groups)
-      → .distinct → .order_by → .offset / .limit / .first
+table → .all_rows() → joins → .where → .group_by → .where (groups)
+      → .distinct / .order_by → .offset / .limit / .first
 ```
 
-`.select(...)` and `.all_cols()` may appear anywhere after the filters. Each clause may be
-applied once. Use one `.order_by(a, b)` with several keys, not two calls. Several `.where(...)`
-calls are combined with AND.
+The precise rules (all E0310 unless noted):
+
+- `.all_rows()` comes directly after the table (E0309).
+- Joins come before every other clause.
+- `.where` comes before `.group_by`, projection, ordering, de-duplication and limits. After
+  `.group_by`, a `.where` filters groups (§11.3) and must come before ordering and limits.
+- `.order_by` and `.distinct` come before `.limit`, `.offset` and `.first`, in either order.
+- After `.first()`, only `.select(...)` / `.all_cols()` may follow.
+- `.select(...)` and `.all_cols()` may appear anywhere after the row filters and `.group_by`, except that a
+  `.select` with aggregates must come before limits and `.distinct` (§11.2).
+- `.limit` and `.offset` may be written in either order.
+
+Each clause may be applied once (E0311). Use one `.order_by(a, b)` with several keys, not two
+calls. The exception is `.where`: several calls are combined with AND.
 
 ```yql error=E0310
 Music.Track.all_rows().limit(5).order_by(.Name).select(.Name)!;
@@ -545,13 +1067,37 @@ Music.Track.all_rows().limit(5).order_by(.Name).select(.Name)!;
 
 ```text
 error[E0310]: `.order_by()` must come before `.limit()`
+ --> app.yql:6:32
+  |
+6 | Music.Track.all_rows().limit(5).order_by(.Name).select(.Name)!;
+  |                                ^^^^^^^^^^^^^^^^ `.order_by()` here
+  |                       --------- `.limit()` was applied first
+  |
   = note: ordering after limiting would sort an arbitrary subset of rows
+  = help: move `.order_by(...)` before `.limit(...)`
 ```
 
-### 8.2 Selecting columns
+### 9.2 Filtering
 
-`.select(...)` takes one or more expressions. A plain column keeps its name. Any computed column
-**must** be named with `as`:
+`.where(condition)` keeps the rows for which the condition is true. The condition must be a
+non-null `bool` (E0301, E0302) and must depend on the row (§4.4). Several `.where` calls are
+combined with AND, and identical conditions are removed:
+
+```yql
+Music.Track.where(.Milliseconds > 300000).where((.GenreId ?? 0) == 1).select(.Name)!;
+```
+
+```sql
+SELECT "Track"."Name" FROM "Track" WHERE ("Track"."Milliseconds" > 300000) AND (COALESCE("Track"."GenreId", 0) = 1);
+```
+
+Aggregates are not allowed in a `.where` before `.group_by` (E0325).
+
+### 9.3 Selecting columns
+
+`.select(...)` takes one or more expressions. A plain column (`.Name`, `.Track.Name` or `t.Name`)
+keeps its name. Any computed column **must** be named with `as` (E0315), and `as` is only allowed
+here and in `.returning(...)` (E0106 elsewhere):
 
 ```yql
 Music.Track.where(.TrackId == 1).select(.Name, .Milliseconds // 1000 as secs)!;
@@ -561,36 +1107,120 @@ Music.Track.where(.TrackId == 1).select(.Name, .Milliseconds // 1000 as secs)!;
 Music.Track.where(.TrackId == 1).select(.Milliseconds // 1000)!;
 ```
 
-Two output columns with the same name are rejected too.
+Output column names must be unique, ignoring letter case, because many databases and client
+libraries ignore it (E0315). An output name may be a keyword: `.Name as type` is fine. A plain
+column renamed with `as` is emitted as `"Track"."Name" AS "title"`.
 
-### 8.3 Ordering
+### 9.4 Ordering
 
-`.order_by(k1, k2, …)` sorts by each key in turn. `.desc()` reverses a key. NULLs always sort
-**last**, in both directions and on every database, so a result never depends on the dialect's
-defaults.
+`.order_by(k1, k2, …)` sorts by each key in turn. `.desc()` reverses a key and `.asc()` states
+the default explicitly; both are only valid inside `.order_by` (E0312 elsewhere).
 
-Ordering keys must depend on the row. `order_by(1)` would mean "the first column" in SQL, so YQL
-rejects it (E0320).
+NULLs always sort **last**, in both directions and on every database, so a result never depends
+on the dialect's defaults. yqlc adds `NULLS LAST` to every nullable key:
 
-### 8.4 Limits
+```yql
+Music.Track.all_rows().order_by(.Composer.desc(), .TrackId).limit(3).select(.Name)!;
+```
+
+```sql
+SELECT "Track"."Name" FROM "Track" ORDER BY "Track"."Composer" DESC NULLS LAST, "Track"."TrackId" LIMIT 3;
+```
+
+Keys may be any orderable expression (numbers, strings, dates and times), such as `.Name.len()`
+or `.Bytes ?? 0`. Ordering by a `bool` is E0316. Ordering keys must depend on the row:
+`.order_by(1)` would mean "the first column" in SQL, so YQL rejects it (E0320). Ordering keys
+cannot refer to output columns by their `as` names; repeat the expression instead.
+
+### 9.5 Limits
 
 ```yql
 Music.Track.all_rows().order_by(.TrackId).offset(20).limit(10).select(.Name)!;
 ```
 
-`.first()` is `.limit(1)` and marks the result as *at most one row*. That matters for exported
-functions (§12.3). After `.first()`, only `.select(...)` / `.all_cols()` may follow.
+```sql
+SELECT "Track"."Name" FROM "Track" ORDER BY "Track"."TrackId" LIMIT 10 OFFSET 20;
+```
 
-### 8.5 Distinct
+`.limit(n)` and `.offset(n)` take an `i64` that is either a non-negative constant or a non-null
+`i64` parameter of an exported function. A negative constant is E0313; a computed value such as
+`page * 20` is not supported yet (E0110). An `.offset` without a `.limit` is emitted as
+`LIMIT -1 OFFSET n`, SQLite's spelling of "no limit".
+
+A parameter is emitted as `max(?N, 0)`: in SQLite a negative `LIMIT` means "no limit", and YQL
+makes sure a bad argument can never turn a limited query into a full table scan (§13.2).
+
+`.first()` is `.limit(1)` and marks the result as *at most one row*. That matters for exported
+functions (§13.5). `.first()` cannot be combined with `.limit` (E0311), but it can follow
+`.offset`. After `.first()`, only `.select(...)` / `.all_cols()` may follow.
+
+### 9.6 Distinct
 
 `.distinct()` removes duplicate output rows. It must come before row limits, because removing
-duplicates after limiting would return fewer rows than asked for.
+duplicates after limiting would return fewer rows than asked for. With `.distinct()`, every
+ordering key must also be selected (E0331): after duplicates are merged, an unselected key could
+have several values per output row, so the order would be undefined.
+
+```yql
+Music.Track.all_rows().distinct().order_by(.Composer).select(.Composer)!;
+```
+
+```yql error=E0331
+Music.Track.all_rows().distinct().order_by(.Name).select(.Composer)!;
+```
 
 ---
 
-## 9. Joining Tables
+### 9.7 Subqueries
 
-### 9.1 Joining by foreign key
+A query can be used inside another one. `q.exists()` is `true` when `q` has at least one row, and
+`x.in(q)` is `true` when `x` is one of the values of `q`'s single column:
+
+```yql
+Music.Track.where(.GenreId.is_some() && (.GenreId ?? 0).in(Music.Genre.where((.Name ?? "") == "Jazz").select(.GenreId))).select(.Name)!;
+```
+
+A subquery can refer to the row of the query around it through **lambda parameters**. This is a
+*correlated* subquery: albums that have a track longer than ten minutes:
+
+```yql
+Music.Album.where(a => Music.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId && t.Milliseconds > 600000).exists()).select(.Title)!;
+```
+
+```sql
+SELECT "Album"."Title" FROM "Album" WHERE EXISTS (SELECT 1 FROM "Track" WHERE (COALESCE("Track"."AlbumId", 0) = "Album"."AlbumId") AND ("Track"."Milliseconds" > 600000));
+```
+
+`.Col` always means the innermost query; the enclosing row is reached only through its lambda
+name. When the same table appears at several levels, yqlc gives each its own SQL name (`Track_2`).
+Subqueries follow the usual rules: they need `.where(...)` or `.all_rows()`, run on the same
+database as the query around them (E0204), and an `.exists()` that does not refer to the row is
+the same for every row, so it cannot be a filter on its own (E0320).
+
+**No `NOT IN` trap.** In SQL, `x NOT IN (…)` is never true when the list contains a NULL, a classic
+source of empty results. YQL ignores NULLs in the subquery's column, so `!x.in(q)` simply means
+"none of the values":
+
+```yql
+Music.Genre.where(!.GenreId.in(Music.Track.where(.TrackId < 100).select(.GenreId))).select(.Name)!;
+```
+
+### 9.8 Combining queries
+
+`.union`, `.union_all`, `.intersect` and `.except` combine the rows of two queries. Both sides
+return the same number of columns with the same types, matched by position; the names come from
+the left side. Ordering and limits apply to the combination, so they come after it, and order by
+output columns:
+
+```yql
+Music.Genre.where(.GenreId < 4).select(.Name).union(Music.MediaType.where(.MediaTypeId < 3).select(.Name)).order_by(.Name)!;
+```
+
+To filter or reshape combined rows, name the combination with `let` (§12.1) and query that.
+
+## 10. Joining Tables
+
+### 10.1 Joining by foreign key
 
 Chinook declares `Track.AlbumId → Album.AlbumId`. Because there is exactly one foreign key
 between the two tables, `.join` can work out the condition:
@@ -599,12 +1229,37 @@ between the two tables, `.join` can work out the condition:
 Music.Track.join(Music.Album).where(.Track.TrackId < 10).select(.Track.Name, .Album.Title as album)!;
 ```
 
+Joins can be chained. Each new table is matched against **all** tables already in the query, so
+`InvoiceLine` can be joined with `Track` and then with `Invoice`:
+
+```yql
+Music.InvoiceLine.join(Music.Track).join(Music.Invoice).where(.Invoice.InvoiceId == 1).select(.Track.Name)!;
+```
+
+```sql
+SELECT "Track"."Name" FROM "InvoiceLine" JOIN "Track" ON "InvoiceLine"."TrackId" = "Track"."TrackId"
+  JOIN "Invoice" ON "InvoiceLine"."InvoiceId" = "Invoice"."InvoiceId" WHERE "Invoice"."InvoiceId" = 1;
+```
+
 If there is no foreign key, or more than one (as when joining a table to itself), YQL asks you
-to write the condition (E0503).
+to write the condition (E0503) and lists the candidates. Foreign keys are matched without regard
+to letter case, as SQLite does, and a foreign key without target columns refers to the primary
+key.
 
-### 9.2 Naming columns in a join
+Joins come directly after the table (and `.all_rows()`), before every other clause. A query that
+joins still needs `.where` or `.all_rows()`:
 
-With several tables, `.Name` is ambiguous. There are two ways to say which table you mean:
+```yql
+Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.Title as album)!;
+```
+
+Only tables of the same database can be joined (E0204), and joining a query (a subquery) is
+planned (E0110).
+
+### 10.2 Naming columns in a join
+
+With several tables, `.Name` is ambiguous (E0323, with a fix when only one table has the column).
+There are two ways to say which table you mean:
 
 - **Qualify**: `.Track.Name`, `.Album.Title`.
 - **Use a lambda** that names the tables in order, one parameter per table:
@@ -615,28 +1270,16 @@ Music.Track.join(Music.Album).join(Music.Artist)
   .select((t, al, ar) => (t.Name, al.Title as album))!;
 ```
 
-A lambda body may be a tuple `(a, b as x)` in `.select`, `.order_by` and `.group_by`.
+A lambda must have exactly one parameter per table (E0329), with distinct names (E0205). Its body
+may be a tuple `(a, b as x)` in `.select`, `.order_by`, `.group_by` and `.returning`. A lambda
+parameter is a whole row: `t.Name` is a value, `t` alone is not (E0312). Lambdas work with a single
+table too: `.select(t => t.Name)`.
 
-### 9.3 Outer joins
+### 10.3 Self-joins
 
-| Method | Rows kept | Becomes nullable |
-|---|---|---|
-| `.join(T)` | only matching pairs | nothing |
-| `.left_join(T)` | every row on the left | the columns of `T` |
-| `.right_join(T)` | every row of `T` | the columns already in the query |
-| `.full_join(T)` | every row on both sides | everything |
-| `.cross_join(T)` | every combination | nothing (denied by a lint, §14) |
-
-Nullability follows the data: after a `left_join`, a track may have no genre, so `Genre.Name` is
-a `String<120>?` and must be handled:
-
-```yql
-Music.Track.all_rows().left_join(Music.Genre).select(.Track.Name, (.Genre.Name ?? "unknown") as genre)!;
-```
-
-### 9.4 Explicit conditions and self-joins
-
-A second argument gives the condition. To join a table to itself, name both copies with a lambda:
+To join a table to itself, give the condition and name both copies with a lambda. Qualifying with
+`.Employee.LastName` would be ambiguous, so only lambdas can tell the copies apart. In the SQL, the
+second copy is aliased `Employee_2`:
 
 ```yql
 Music.Employee.all_rows()
@@ -644,11 +1287,42 @@ Music.Employee.all_rows()
   .select((e, m) => (e.LastName, m.LastName as boss))!;
 ```
 
-`ReportsTo` is nullable, yet `e.ReportsTo == m.EmployeeId` is accepted. Inside a **join
-condition**, comparing two bare columns with `==` is allowed even when they are nullable,
-because SQL never matches NULL keys, which is exactly what a join should do. The exception
-covers only the comparisons at the top of the condition, alone or joined with `&&`. Under `!`
-or `||`, NULL would change the meaning, so the strict rules of chapter 6 apply again:
+```sql
+SELECT "Employee"."LastName", "Employee_2"."LastName" AS "boss" FROM "Employee"
+  LEFT JOIN "Employee" AS "Employee_2" ON "Employee"."ReportsTo" = "Employee_2"."EmployeeId";
+```
+
+### 10.4 Join kinds and nullability
+
+| Method | Rows kept | Becomes nullable |
+|---|---|---|
+| `.join(T)` | only matching pairs | nothing |
+| `.left_join(T)` | every row on the left | the columns of `T` |
+| `.right_join(T)` | every row of `T` | the columns of the tables already in the query |
+| `.full_join(T)` | every row on both sides | everything |
+| `.cross_join(T)` | every combination | nothing; denied by the `cross_join` lint |
+
+Nullability follows the data: after a `left_join`, a track may have no genre, so `.Genre.Name` is a
+`String<120>?` and `.Genre.GenreId` is an `i64?`, even though `GenreId` is `NOT NULL` in its table:
+
+```yql
+Music.Track.all_rows().left_join(Music.Genre).select(.Track.Name, (.Genre.Name ?? "unknown") as genre)!;
+```
+
+`.cross_join(T)` takes no condition. It is denied by default because it multiplies row counts; allow
+it with a reason when you mean it (§15.4).
+
+### 10.5 Explicit conditions and nullable keys
+
+A second argument gives the join condition as a lambda over all tables so far, including the new
+one. It must be a non-null `bool` that depends on the rows.
+
+`ReportsTo` in the self-join above is nullable, yet `e.ReportsTo == m.EmployeeId` is accepted.
+Inside a **join condition**, comparing two bare columns with `==` is allowed even when they are
+nullable, because SQL never matches NULL keys, which is exactly what a join should do. The exception
+covers only `==` between bare columns at the top of the condition, alone or joined with `&&`. Under
+`!` or `||`, with `!=` or `<`, or inside a larger expression, NULL would change the meaning, so the
+strict rules of chapter 7 apply again:
 
 ```yql error=E0302
 Music.Employee.all_rows()
@@ -656,13 +1330,20 @@ Music.Employee.all_rows()
   .select((e, m) => (e.LastName, m.LastName as other))!;
 ```
 
-Foreign keys are matched without regard to letter case, as SQLite does.
+```yql
+Music.Employee.all_rows()
+  .join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId && e.Title == m.Title)
+  .select((e, m) => (e.LastName, m.LastName as colleague))!;
+```
+
+The exception does not change any types: the columns of an inner join keep their declared types,
+and outer joins still make their side nullable.
 
 ---
 
-## 10. Grouping and Aggregates
+## 11. Grouping and Aggregates
 
-### 10.1 Groups
+### 11.1 Groups
 
 `.group_by(keys…)` turns the rows into **groups**, one output row per group. From then on,
 each output column must be either a grouping key or an **aggregate**:
@@ -680,46 +1361,84 @@ Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, .Name)!;
 
 ```text
 error[E0307]: `.Name` is not grouped
+ --> app.yql:7:60
+  |
+7 | Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, .Name)!;
+  |                                                            ^^^^^ neither a `.group_by(...)` key nor inside an aggregate
+  |
   = note: after `.group_by(...)` each output row is a group
   = help: add it to `.group_by(...)`, or aggregate it, e.g. `max(...)`
 ```
 
-### 10.2 Aggregate functions
+Grouping keys may be expressions. A selected expression counts as grouped when it is **the same
+expression** as a key:
+
+```yql
+Music.Track.all_rows().group_by(.Milliseconds // 60000).select(.Milliseconds // 60000 as minutes, count() as n)!;
+```
+
+Keys must depend on the row (E0320) and cannot be `Json` (E0316). Use one `.group_by(a, b)` call
+for several keys (E0311). A grouped query cannot use `.all_cols()` (E0307), and ordering keys must
+be grouped or aggregated as well.
+
+### 11.2 Aggregate functions
 
 | Function | Argument | Result |
 |---|---|---|
 | `count()` | — | `i64`, the number of rows |
-| `count(x)` | any | `i64`, the number of non-NULL `x` |
+| `count(x)` | any type except `Json` | `i64`, the number of non-NULL `x` |
 | `sum(x)` | number | same type (`i32` grows to `i64`) |
-| `avg(x)` | number | `f64` (or `Decimal` for `Decimal`) |
+| `avg(x)` | number | `f64` for `i32`, `i64` and `f64`; `Decimal` for `Decimal` |
 | `min(x)`, `max(x)` | orderable | same type |
 
-With `.group_by`, `sum`, `avg`, `min` and `max` are nullable only when their argument is,
-because every group has at least one row. Without `.group_by` the query has a single group that
-may be **empty**, so these aggregates are nullable:
+The argument must depend on the row: `count(1)` is E0320, write `count()`. `count(x)` on a
+nullable `x` raises `count_nullable`, because it silently skips NULLs; use `count()` to count rows.
+
+With `.group_by`, `sum`, `avg`, `min` and `max` are nullable only when their argument is, because
+every group has at least one row. Without `.group_by`, a `.select` with aggregates turns the whole
+query into **one group** that may be **empty**, so these aggregates are nullable:
 
 ```yql
 Music.Track.where(.Milliseconds > 600000).select(count() as n, (sum(.Milliseconds) ?? 0) as total)!;
 ```
 
+In such a one-row query, every selected column must be an aggregate (E0307), and an aggregating
+`.select` must come before `.limit`, `.offset`, `.first` and `.distinct` (E0310), because SQL
+aggregates before it limits.
+
 Aggregates may appear in `.select`, in a `.where` after `.group_by`, and in `.order_by` after
-`.group_by`. They can't be nested.
+`.group_by`. Anywhere else, and inside another aggregate, they are E0325. `sum` and `avg` of a
+`Decimal` raise `inexact_decimal` on SQLite (§17.2).
 
-### 10.3 Filtering groups
+### 11.3 Filtering groups
 
-A `.where` **after** `.group_by` filters groups (SQL's `HAVING`). It may refer to output columns
-by their names:
+A `.where` **after** `.group_by` filters groups (SQL's `HAVING`). It may use aggregates, grouping
+keys, and output columns by their names, which are inlined:
 
 ```yql
 Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks).where(.tracks > 20)!;
 ```
 
+```sql
+SELECT "Track"."AlbumId", COUNT(*) AS "tracks" FROM "Track" GROUP BY "Track"."AlbumId" HAVING COUNT(*) > 20;
+```
+
+A group filter may also come before the `.select`, and then it can only use aggregates and keys:
+
+```yql
+Music.Track.all_rows().group_by(.AlbumId).where(count() > 20).select(.AlbumId, count() as n)!;
+```
+
 A `.where` **before** `.group_by` filters rows, as usual. The two are different operations, and
-YQL keeps them apart by position.
+YQL keeps them apart by position. Two rules prevent confusion with output names:
+
+- An output name that is also a different table column (`count() as TrackId`) cannot be used in
+  a group filter (E0324). Rename it.
+- An aggregate output column cannot be used inside another aggregate, as in `max(.tracks)` (E0325).
 
 ---
 
-## 11. Naming Things: Aliases
+## 12. Naming Things: Aliases
 
 An **alias** gives a name to an expression or a query:
 
@@ -732,21 +1451,84 @@ rock.order_by(.Name).select(.Name)!;
 ```
 
 Aliases are **inlined**: `long` is replaced by its definition wherever it is used, and type-checked
-there. Two properties make them safe:
+there, against the row of the query that uses it. An alias produces no SQL of its own, and an alias
+that is never used is only reported by the `unused_alias` lint; errors in its body show up where it
+is used, pointing at both places.
+
+Three properties make aliases safe:
 
 - **Hygiene.** An alias body only sees names defined before the alias. It can't capture a
   lambda parameter or a function parameter at the place where it is used.
 - **No cycles.** An alias can only refer to earlier items, so recursion is impossible.
+- **Immutability.** A name is defined once (E0205). There is no reassignment.
 
-An alias that is never used is reported by the `unused_alias` lint.
+An alias of a query keeps its methods. When the alias already applies a `.where`, adding
+`.all_rows()` at the use site is redundant (E0306). An alias of a bare table, on the other hand,
+can be used like the table itself:
+
+```yql
+alias tracks = Music.Track;
+tracks.all_rows().select(.Name)!;
+```
+
+Aliases can use other aliases. Each use copies the definition, so a chain of aliases that each use
+the previous one twice doubles in size at every level; yqlc caps how much one statement may expand
+(E0330) and how deeply aliases may nest (32 levels, E0322).
+
+Lint attributes on an alias apply to its body wherever it is used (§15.4).
 
 ---
 
-## 12. Functions
+### 12.1 Named queries: `let`
 
-Functions come in two kinds, and the `!` decides which.
+`alias` copies an expression; `let` names a **query** and becomes a common table expression
+(`WITH … AS`). A `let` is checked once and then behaves like a read-only table whose columns are
+the query's output columns, with their names and types:
 
-### 12.1 Templates: functions without `!`
+```yql
+let long = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .AlbumId, .Name);
+long.all_rows().order_by(.Name).select(.Name)!;
+```
+
+```sql
+WITH "long" AS (SELECT "Track"."TrackId", "Track"."AlbumId", "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000) SELECT "long"."Name" FROM "long" ORDER BY "long"."Name";
+```
+
+A `let` follows the row rules (`.where(...)` or `.all_rows()`); without `.select` it keeps every
+column. Using it is a query like any other (`long.all_rows()` reads all of *its* rows), `let`s can
+build on each other, and they can be joined (with an explicit condition, since a `let` has no
+foreign keys). A `let` cannot be written to (E0336), and it cannot have the name of a table of its
+database (E0341), because in SQL it would hide that table.
+
+### 12.2 Recursive queries: `let rec`
+
+`let rec name = base.union_all(step)` defines a recursive query: the base rows, then the step
+applied to the rows found so far, until no new rows appear. The management chain of Chinook:
+
+```yql
+let rec chain = Music.Employee.where(.ReportsTo.is_null()).select(.EmployeeId, 0 as depth)
+  .union_all(Music.Employee.all_rows().join(chain, (e, c) => e.ReportsTo == c.EmployeeId).select((e, c) => (e.EmployeeId, c.depth + 1 as depth)));
+chain.all_rows().order_by(.depth, .EmployeeId).all_cols()!;
+```
+
+The step must read `chain` exactly once and directly (in a join, not in a subquery), return
+columns that fit the base's, and must not group, aggregate or use `.distinct()` (E0342). Making
+sure the recursion ends is up to the query.
+
+## 13. Functions
+
+Functions come in two kinds, and the `!` decides which:
+
+| | Template | Exported query |
+|---|---|---|
+| body ends with `!` | no | yes |
+| what it is | an alias with parameters | a named, prepared statement |
+| checked | at every call, with the real arguments | once, at its definition |
+| parameters become | the argument expressions | bound placeholders `?1`, `?2`, … |
+| can be called from YQL | yes | no (E0326) |
+| appears in the output | no | yes, with a `-- name:` header and a manifest entry |
+
+### 13.1 Templates: functions without `!`
 
 A function whose body is not fired is a **template**. Each call is inlined, just like an alias
 with arguments:
@@ -759,21 +1541,45 @@ Music.Track.where(longer_than(600000)).select(.Name)!;
 gmail(Music.Customer).select(.FirstName, .Email)!;
 ```
 
-Parameters are typed. A value parameter accepts an argument of exactly that type (a `T` also
-fits a `T?`, and a shorter `String<N>` fits a longer one, and `null` fits a `T?`). Inside the body,
-a parameter always has its **declared** type, so a body written for `i64?` handles NULL even when
-a caller passes a non-null column. A `Query<Customer>` parameter accepts a query over exactly that
-table. Arguments are checked at every call:
+```sql
+SELECT "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000;
+SELECT "Customer"."FirstName", "Customer"."Email" FROM "Customer" WHERE substr("Customer"."Email", -10) = '@gmail.com';
+```
+
+Parameters are typed, and arguments are checked at every call:
+
+- A **value** parameter accepts an argument of exactly its type. A `T` also fits a `T?`, a
+  shorter `String<N>` fits a longer one, any string fits `String`, and `null` fits a `T?`.
+- A **`Query<T>`** parameter accepts a query over exactly table `T` of one database, without
+  joins. Write `Query<Track>`, or `Query<Music.Track>` when several databases have a `Track`.
+  Queries cannot be nullable.
 
 ```yql error=E0301
 fn longer_than(ms: i64) = .Milliseconds > ms;
 Music.Track.where(longer_than(1.5)).select(.Name)!;
 ```
 
-### 12.2 Exported queries: functions with `!`
+Inside the body, a parameter always has its **declared** type, whatever the argument. A body
+written for `i64?` must handle NULL even when a caller passes a non-null value, so a template is
+correct for every caller, not only for the ones it happens to have:
+
+```yql
+fn or_zero(x: i64?) = x ?? 0;
+Music.Track.where(.Milliseconds > or_zero(.Bytes)).select(.Name)!;
+Music.Track.where(.Milliseconds > or_zero(null)).select(.Name)!;
+```
+
+A template sees the **row of the query that calls it**: in `longer_than`, `.Milliseconds` is a
+column of whatever query uses it. It does not see the caller's lambda parameters or local aliases.
+
+A query passed to a template keeps its methods. `gmail` adds a `.where`, so a caller passing
+`Music.Customer.all_rows()` gets a redundant-marker error (E0306): the safety markers are checked
+on the final, inlined statement.
+
+### 13.2 Exported queries: functions with `!`
 
 A function whose body **is** fired is an **exported query**: a named, parameterized statement
-for your application. Its parameters become bound placeholders, never text in the SQL:
+for your application. Its parameters become numbered placeholders, never text in the SQL:
 
 ```yql
 --- The longest tracks of an album.
@@ -792,14 +1598,36 @@ SELECT "Track"."Name", "Track"."Milliseconds" FROM "Track"
 ```
 
 Note `max(?2, 0)`: in SQLite a negative `LIMIT` means "no limit". YQL makes sure a bad argument
-can never turn a limited query into a full table scan.
+can never turn a limited query into a full table scan. Placeholders are numbered, so a parameter
+used twice is bound once.
+
+Parameters of exported functions must be values (E0328); a `Query<T>` parameter only makes sense
+for templates. A `String<N>` parameter raises `unguarded_length` on SQLite (§17.2), because plain
+SQL cannot reject a longer value there; the limit goes into the manifest instead. Use `String` when
+the length doesn't matter, as `tracks_starting_with` does in §8.5.
 
 Exported functions are statements, not functions you can call from YQL (E0326). To reuse their
-logic, put it in a template and call the template from both places.
+logic, put it in a template and call the template from both places. A parameter that is never used
+raises `unused_param`, and with `--pedantic` an exported function without a `---` doc comment
+raises `missing_doc`.
 
-### 12.3 Block bodies and return types
+### 13.3 Parameters and NULL
 
-A body can also be a block with local aliases. The final expression comes last, without a `;`:
+A parameter declared `T?` may receive NULL from the application. Its placeholder is typed as
+nullable in the manifest, and the body must handle it like any nullable value. This is the usual
+way to write an optional filter:
+
+```yql
+--- Tracks of a genre, or of every genre when `genre` is NULL.
+fn tracks_in_genre(genre: i64?) = Music.Track
+  .where(genre.is_null() || (.GenreId ?? 0) == (genre ?? 0))
+  .select(.Name)!;
+```
+
+### 13.4 Block bodies
+
+A body can also be a block with local aliases. The final expression comes last; a `;` after it
+is optional:
 
 ```yql
 --- Long tracks of an album.
@@ -810,53 +1638,78 @@ fn long_tracks(album: i64) {
 }
 ```
 
-An optional return type documents the result and is checked:
+Local aliases can use the parameters and the local aliases above them (E0203 otherwise), and an
+unused one raises `unused_alias`. They are visible only inside the body.
+
+### 13.5 Return types
+
+An optional return type documents the result, and the compiler checks it (E0327). For a
+**template**, it is the type of the body: a value type such as `bool` or `String<5>`, or
+`Query<T>`:
+
+```yql
+fn is_long(ms: i64) -> bool = ms > 300000;
+fn albums_of(artist: i64) -> Query<Album> = Music.Album.where(.ArtistId == artist);
+
+albums_of(1).select(.Title)!;
+Music.Track.where(is_long(.Milliseconds)).select(.Name)!;
+```
+
+For an **exported** function, it describes the rows:
+
+| Annotation | Means |
+|---|---|
+| `-> Track` | many rows with exactly the columns (names and types) of `Track` |
+| `-> Track?` | at most one row (`.first()`) with exactly the columns of `Track` |
+| `-> String<200>` | many rows of one non-null value column |
+| `-> String<220>?` | one value column whose value may be missing: there may be no row (`.first()`), or the column is nullable, or both |
 
 ```yql
 --- One track by id.
 fn track_by_id(id: i64) -> Track? = Music.Track.where(.TrackId == id).all_cols().first()!;
-```
 
-`-> Track?` means "at most one row with exactly the columns of `Track`". The `?` must match
-`.first()`. For a single value column, `?` means "the value may be missing", because there may be
-no row, or the column is nullable:
-
-```yql
 --- The composer of a track, if there is one.
 fn composer(id: i64) -> String<220>? = Music.Track.where(.TrackId == id).select(.Composer).first()!;
+
+--- All track names of an album.
+fn names(album: i64) -> String<200> = Music.Track.where((.AlbumId ?? 0) == album).select(.Name)!;
 ```
 
-### 12.4 Limits on inlining
+Some queries return **exactly one row**, so their kind is `:one` and the annotation has no `?`:
+an aggregate without `.group_by(...)` (one row even when nothing matches, e.g. a count of 0), and
+an insert of one record with `.returning(...)` (§14.10).
 
-Aliases and templates are copied where they are used. A definition that uses a parameter twice
-and is nested many times would double in size at every level, so yqlc caps how much a single
-statement may expand (E0330) and how deeply aliases and fns may nest (E0322).
-
-### 12.5 The manifest
-
-With `-o`, every `<Db>.sql` is accompanied by `<Db>.json`, which describes each exported query
-precisely enough to generate typed bindings for a host language:
-
-```text
-{"name": "track_by_id", "doc": "One track by id.", "kind": "one",
- "sql": "SELECT … WHERE \"Track\".\"TrackId\" = ?1 LIMIT 1;",
- "params":  [{"name": "id", "placeholder": "?1", "type": "i64", "nullable": false, "max_len": null}],
- "columns": [{"name": "Name", "type": "String<200>", "nullable": false, "max_len": 200}, …]}
+```yql
+--- How many invoices a customer has.
+fn invoice_count(customer: i64) -> i64 = Music.Invoice.where(.CustomerId == customer).select(count() as n)!;
 ```
 
-The manifest also lists every `#allow(lint, "reason")` in the file, so reviewers can audit
-every lint that was silenced.
+The `?` must match: `-> Track?` without `.first()`, or `-> Track` with it, is E0327, and so is a
+return type on a write without `.returning(...)`. When a single value column doesn't match, the
+error suggests the right annotation.
+
+### 13.6 Scope, recursion and limits
+
+- A function sees only items defined above it. Calling a later function is E0203, and a function
+  cannot call itself; recursion is impossible by construction.
+- Parameter names must be distinct (E0205). A parameter, local alias or lambda parameter with the
+  same name as a top-level item raises `shadowed_binding`.
+- Templates are copied where they are called, like aliases, so the same limits apply: at most
+  32 levels of nesting (E0322) and at most 100,000 expression nodes per statement (E0330).
+- A template that is never called raises `unused_fn`. Like an alias, its body is only checked
+  where it is used.
 
 ---
 
-## 13. Changing Data
+## 14. Changing Data
 
 Reading data is half the story. This chapter covers the statements that change it, and the
 checks that make sure a write does exactly what it says.
 
-### 13.1 Inserting rows
+### 14.1 Inserting rows
 
-`.insert(...)` is called directly on a table. It takes a **record**, `{ Column: value, … }`:
+`.insert(...)` is called directly on a table (or on an alias of a bare table). It takes a
+**record**, `{ Column: value, … }`:
 
 ```yql
 Music.Genre.insert({ GenreId: 30, Name: "Synthwave" })!;
@@ -866,9 +1719,15 @@ Music.Genre.insert({ GenreId: 30, Name: "Synthwave" })!;
 INSERT INTO "Genre" ("GenreId", "Name") VALUES (30, 'Synthwave');
 ```
 
-Every field is checked against the table. The column must exist, the value must have the
-column's exact type, NULL is only allowed where the column is nullable, and a string must fit
-the column's length. A column that is NOT NULL and has no default must be given a value:
+Every field is checked against the table:
+
+- the column must exist (E0202, with did-you-mean), be set only once (E0205), and be writable:
+  not a generated column (E0337) and not in a view (E0336);
+- the value must have the column's exact type (E0301);
+- NULL, or a nullable value, is only allowed where the column is nullable (E0302);
+- a string must fit the column's length (E0303).
+
+A column that is `NOT NULL` and has no default must be given a value:
 
 ```yql error=E0333
 Music.Album.insert({ AlbumId: 9999 })!;
@@ -876,24 +1735,41 @@ Music.Album.insert({ AlbumId: 9999 })!;
 
 ```text
 error[E0333]: missing values for `Title`, `ArtistId`
+ --> app.yql:8:20
+  |
+8 | Music.Album.insert({ AlbumId: 9999 })!;
+  |                    ^^^^^^^^^^^^^^^^^ `Album` requires these columns
+  |
   = note: these columns are NOT NULL and have no default
 ```
 
-An `INTEGER PRIMARY KEY` is filled in automatically, so it may be left out. A list of
-records inserts several rows. Every record must set the same columns:
+An `INTEGER PRIMARY KEY` is SQLite's row id and is filled in automatically, so it may be left out:
+
+```yql
+Music.Genre.insert({ Name: "Synthwave" })!;
+```
+
+A list of records inserts several rows in one statement. Every record must set the same columns
+(E0334), in any order, and the list must not be empty (E0318):
 
 ```yql
 Music.Genre.insert([{ GenreId: 31, Name: "Lo-fi" }, { GenreId: 32, Name: "Chiptune" }])!;
 ```
 
 To copy rows, pass a query. Its output columns are matched to the table's columns **by
-name**, so rename with `as` where needed:
+name**, so rename with `as` where needed. The same type, nullability and length rules apply to
+every column:
 
 ```yql
 Music.Genre.insert(Music.MediaType.where(.MediaTypeId < 3).select(.MediaTypeId + 100 as GenreId, .Name))!;
 ```
 
-### 13.2 Updating rows
+```sql
+INSERT INTO "Genre" ("GenreId", "Name") SELECT "MediaType"."MediaTypeId" + 100 AS "GenreId", "MediaType"."Name"
+  FROM "MediaType" WHERE "MediaType"."MediaTypeId" < 3;
+```
+
+### 14.2 Updating rows
 
 `.update(...)` takes a record of new values. Values may use the current row:
 
@@ -901,11 +1777,26 @@ Music.Genre.insert(Music.MediaType.where(.MediaTypeId < 3).select(.MediaTypeId +
 Music.Track.where(.TrackId == 5).update({ Name: "Remastered", Milliseconds: .Milliseconds + 1000 })!;
 ```
 
-Like every statement that touches rows, an update without `.where(...)` must say `.all_rows()`
-(chapter 4). An update works on the rows of **one** table, chosen by `.where(...)` or
-`.all_rows()`. It cannot be combined with joins, grouping, projection, ordering or limits (E0332).
+```sql
+UPDATE "Track" SET "Name" = 'Remastered', "Milliseconds" = "Track"."Milliseconds" + 1000 WHERE "Track"."TrackId" = 5;
+```
 
-Strings must still fit their column. Making a name longer needs an explicit cut:
+Like every statement that touches rows, an update without `.where(...)` must say `.all_rows()`
+(chapter 4):
+
+```yql error=E0304
+Music.Track.update({ Composer: null })!;
+```
+
+An update works on the rows of **one** table, chosen by `.where(...)` or `.all_rows()`. It cannot
+be combined with joins, grouping, projection, ordering or limits (E0332), and after it only
+`.returning(...)` may follow. An empty record (`{}`) is E0332 too. Changing a primary key raises
+`update_pk`, because other rows may refer to it.
+
+### 14.3 Strings must fit
+
+Every string written to a bounded column must provably fit. A longer `String<N>`, or an unbounded
+`String`, needs an explicit cut:
 
 ```yql error=E0303
 Music.Track.where(.TrackId == 5).update({ Name: .Name ++ " (live)" })!;
@@ -915,9 +1806,10 @@ Music.Track.where(.TrackId == 5).update({ Name: .Name ++ " (live)" })!;
 Music.Track.where(.TrackId == 5).update({ Name: (.Name ++ " (live)").truncate(200) })!;
 ```
 
-Changing a primary key raises `update_pk`, because other rows may refer to it.
+SQLite would store the longer value without complaint, and other databases would reject it or
+cut it silently. Making the cut explicit puts the decision in the code, where it can be reviewed.
 
-### 13.3 Deleting rows
+### 14.4 Deleting rows
 
 ```yql
 Music.InvoiceLine.where(.InvoiceLineId == 1).delete()!;
@@ -927,33 +1819,47 @@ Music.InvoiceLine.where(.InvoiceLineId == 1).delete()!;
 Music.InvoiceLine.delete()!;
 ```
 
-The database still enforces its own rules. Deleting a track that invoices refer to fails when
-foreign keys are enforced, just as it would without YQL.
+Deletes follow the same shape rules as updates. The database still enforces its own constraints:
+deleting a track that invoices refer to fails when SQLite's foreign keys are enabled, just as it
+would without YQL.
 
-### 13.4 Getting rows back
+### 14.5 Getting rows back
 
-`.returning(...)` lists the columns to return from the rows that were written, just like
-`.select(...)`:
+`.returning(...)` lists columns to return from the rows that were written, just like `.select(...)`
+(but without aggregates). It may follow any write, and is emitted with unqualified column names:
 
 ```yql
 Music.Genre.insert({ Name: "Ambient" }).returning(.GenreId)!;
+Music.Genre.where(.GenreId == 25).delete().returning(.GenreId, .Name)!;
 ```
 
-### 13.5 Upserts
+```sql
+INSERT INTO "Genre" ("Name") VALUES ('Ambient') RETURNING "GenreId";
+DELETE FROM "Genre" WHERE "Genre"."GenreId" = 25 RETURNING "GenreId", "Name";
+```
+
+### 14.6 Upserts
 
 When an insert collides with an existing row on a primary key or unique constraint,
-`.on_conflict(...)` decides what happens. `.update(...)` changes the existing row (`.Col`
-refers to its current values), and `.ignore()` keeps it unchanged:
+`.on_conflict(...)` decides what happens. `.update(...)` changes the existing row (`.Col` refers
+to its current values), and `.ignore()` keeps it unchanged:
 
 ```yql
 Music.Genre.insert({ GenreId: 1, Name: "Rock" }).on_conflict(.GenreId).update({ Name: "Rock" })!;
 Music.Genre.insert({ GenreId: 2, Name: "Jazz" }).on_conflict(.GenreId).ignore()!;
 ```
 
-The conflict target must be exactly a unique key of the table (E0335). Only those columns can
-conflict.
+```sql
+INSERT INTO "Genre" ("GenreId", "Name") VALUES (1, 'Rock') ON CONFLICT ("GenreId") DO UPDATE SET "Name" = 'Rock';
+INSERT INTO "Genre" ("GenreId", "Name") VALUES (2, 'Jazz') ON CONFLICT ("GenreId") DO NOTHING;
+```
 
-### 13.6 Transactions
+The conflict target must be exactly the columns of the primary key or of a unique constraint or
+index, in any order (E0335). Partial unique indexes don't count. Only those columns can conflict,
+so any other target would never trigger. `.on_conflict` must be followed by `.update({...})` or
+`.ignore()` (E0332) and may be followed by `.returning(...)`.
+
+### 14.7 Transactions
 
 A transaction runs several statements as one unit: either all of them take effect or none do.
 
@@ -965,20 +1871,38 @@ Music.tx {
 ```
 
 ```sql
+-- transaction
 BEGIN;
+-- statement 1
 INSERT INTO "Genre" ("GenreId", "Name") VALUES (40, 'New');
+-- statement 2
 UPDATE "Track" SET "GenreId" = 40 WHERE "Track"."TrackId" = 1;
 COMMIT;
 ```
 
-Every statement inside must be fired and must run on the transaction's database. A delete
-inside a transaction raises `delete_without_returning_in_tx` unless it has `.returning(...)`, so
-the caller can see what was removed.
+The rules:
 
-### 13.7 Knowing the impact before you run
+- every statement inside must be fired (E0105), and must run on the transaction's database
+  (E0204);
+- a transaction may not be empty (E0105) or nested, and may not contain aliases, functions or
+  directives; define those above it (E0101);
+- `tx` blocks are top-level items; they can't appear inside a function.
+
+A delete inside a transaction raises `delete_without_returning_in_tx` unless it has
+`.returning(...)`, so the caller can see what was removed:
+
+```yql
+Music.tx {
+  Music.Track.where((.GenreId ?? 0) == 25).update({ GenreId: null })!;
+  Music.Genre.where(.GenreId == 25).delete().returning(.GenreId, .Name)!;
+}
+```
+
+### 14.8 Knowing the impact before you run
 
 For every update, delete and `insert(query)`, yqlc counts at compile time how many rows the
-statement would touch. It uses read-only `COUNT(*)` queries, so it never changes anything:
+statement would touch. It uses read-only `COUNT(*)` queries, so it never changes anything, and
+reports the result as an `info` diagnostic:
 
 ```text
 info[impact]: this delete affects 3 rows of `Track`
@@ -988,57 +1912,111 @@ info[impact]: this delete affects 3 rows of `Track`
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 3 of 3503 rows (0.1%)
 ```
 
-`info` never fails the build. To set limits, use **thresholds**: `rows` is an absolute
-number, and `ratio` a share of the table:
+`info` never fails the build. To set limits, use **thresholds**: `rows` is an absolute number of
+rows, and `ratio` a share of the table's current rows, between 0 and 1. A `#warn` threshold turns
+the count into a warning (which fails the build by default), and `#deny` into an error:
 
 ```text
-#warn rows > 100;       -- more than 100 rows: a warning (which fails the build by default)
+#warn rows > 100;       -- more than 100 rows: a warning
 #deny ratio > 0.5;      -- more than half the table: an error
 ```
 
-Statements that depend on parameters can't be counted at compile time, and a count that takes
-longer than five seconds is stopped. Counting is on by default for SQLite files. `#impact off;`
-turns it off, and for server databases it will be opt-in. A statement that intentionally touches
-many rows can be exempted from the thresholds, with a reason like every `#allow`:
-
 ```text
+warning[impact]: this update affects 1069 rows of `Track`
+ --> app.yql:5:1
+  |
+5 | Music.Track.where(.Milliseconds > 300000).update({ Composer: null })!;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 1069 of 3503 rows (30.5%)
+  |
+  = note: exceeds `#warn rows > 100`
+  = help: narrow the `.where(...)`, or raise the threshold if this is intended
+```
+
+Details worth knowing:
+
+- Thresholds are file-wide, wherever they appear. `rows` takes a whole number, `ratio` a number
+  from 0 to 1 (E0338 otherwise). Inserts only use `rows`; for them the message says how many rows
+  are added.
+- Only the script's statements are counted. Exported functions are never counted, even without
+  parameters: they run later, against whatever the data is then. Plain inserts of records are
+  not counted either.
+- A count that takes longer than five seconds is stopped, and a count that fails is reported as an
+  `info` with the reason. Counts see the database as it is at compile time, not as earlier
+  statements in the same file would leave it.
+- Counting is on by default for SQLite files. `#impact off;` turns it off and `#impact on;` turns it
+  on; `#impact` may appear once per file (E0338). For server databases, counting will be opt-in.
+
+A statement that intentionally touches many rows can be exempted from the thresholds, with a
+reason like every `#allow`. Its count is still reported as `info`:
+
+```yql
+#warn rows > 100;
+
 #allow(impact, "yearly archive job")
 Music.Track.where(.Milliseconds > 300000).update({ Composer: null })!;
 ```
 
-### 13.8 Secrets
+### 14.9 Secrets
 
-Writing a literal or parameter into a column named like `password`, `secret`, `token` or
-`api_key` is an error by default (`plaintext_secret`): credentials should be hashed before they
-reach the database. If the value already is a hash, say so:
+Writing a string literal or a parameter into a column whose name contains `password`, `passwd`,
+`pwd`, `secret`, `token`, `api_key` or `apikey` (in any letter case) is an error by default
+(`plaintext_secret`): credentials should be hashed before they reach the database. The check
+follows values through `.truncate`, string methods, conversions, `++` and `??`, and it also
+checks `insert(query)` and upserts. If the value already is a hash, say so:
 
 ```text
 #allow(plaintext_secret, "the application stores an Argon2 hash")
 fn set_password(id: i64, hash: String) = DB.Users.where(.id == id).update({ password_hash: hash })!;
 ```
 
-### 13.9 Exported writes
+(Chinook has no such column, so this example uses a hypothetical `Users` table.)
 
-Writes can be exported like queries (§12.2). Their kind in the output and manifest is `:exec`
-for inserts, `:execrows` for updates and deletes (the host usually wants the number of affected
-rows), and `:one` / `:many` when they have `.returning(...)`:
+### 14.10 Exported writes
+
+Writes can be exported like queries (§13.2). Their kind in the output and manifest tells the
+host what to expect:
+
+| Statement | Kind |
+|---|---|
+| insert | `:exec` |
+| update, delete | `:execrows` (the host usually wants the number of affected rows) |
+| insert of one record with `.returning(...)` | `:one` |
+| any other write with `.returning(...)` | `:many` |
 
 ```yql
 --- Renames a genre.
 fn rename_genre(id: i64, name: String) = Music.Genre.where(.GenreId == id).update({ Name: name.truncate(120) })!;
+
+--- Adds a genre and returns its id.
+fn add_genre(name: String) -> i64 = Music.Genre.insert({ Name: name.truncate(120) }).returning(.GenreId)!;
 ```
+
+```sql
+-- name: rename_genre :execrows
+-- params: ?1 id i64, ?2 name String
+UPDATE "Genre" SET "Name" = substr(?2, 1, 120) WHERE "Genre"."GenreId" = ?1;
+
+-- name: add_genre :one
+-- params: ?1 name String
+INSERT INTO "Genre" ("Name") VALUES (substr(?1, 1, 120)) RETURNING "GenreId";
+```
+
+Inserting one record returns **exactly** one row (or fails with an error), so its return
+annotation has no `?`: `-> i64`, or `-> Genre` when it returns every column. With
+`.on_conflict(...).ignore()` the insert may be skipped, so the result is "at most one row" and the
+annotation ends in `?`, like `.first()` (§13.5).
 
 ---
 
-## 14. Diagnostics and Lints
+## 15. Diagnostics and Lints
 
-### 14.1 Reading an error
+### 15.1 Reading a diagnostic
 
 Every diagnostic follows the same layout:
 
 ```text
-error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison   ← code and summary
- --> app.yql:4:19                                                             ← where
+error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison   ← severity, code, summary
+ --> app.yql:4:19                                                             ← file:line:column
   |
 4 | Music.Track.where(.Composer == "AC/DC").select(.Name)!;
   |                   ^^^^^^^^^ this is `String<220>?`                       ← what, exactly
@@ -1050,27 +2028,80 @@ error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison   �
   |                   ~~~~~~~~~~~~~~~~~
 ```
 
-`+++` marks inserted text, `~~~` replaced text, and `---` removed text. The compiler reports
-**all** errors in one run, and leaves out follow-on errors caused by an earlier one.
+`^^^` marks the primary location and `---` secondary ones. In a suggested fix, `+++` marks
+inserted text, `~~~` replaced text, and `---` removed text. When the problem is inside an alias or
+a template, the snippet shows both the definition and the use (`in this use of alias …`).
+
+There are three severities:
+
+| Severity | Code | Fails the build |
+|---|---|---|
+| `error` | `Ennnn`, or a lint at level deny, or `impact` past a `#deny` threshold | yes |
+| `warning` | a lint name, or `impact` past a `#warn` threshold | yes, unless `--allow-warnings` |
+| `info` | `impact` | never |
+
+The compiler reports **all** errors in one run. It recovers at the next `;` or `}`, and leaves out
+follow-on errors caused by an earlier one. Names get did-you-mean suggestions everywhere, and a
+difference only in letter case is always suggested:
+
+```yql error=E0202
+Music.Track.where(.trackid == 1).select(.Name)!;
+```
+
 `yqlc explain E0302` prints a longer explanation with examples. Appendix C lists every code.
 
-### 14.2 Lints
+### 15.2 Machine-readable diagnostics
 
-Errors are rules of the language. **Lints** are warnings about code that is legal but
-suspicious, such as `count(x)` on a nullable column (which skips NULLs) or `==` on floating
-point. Each lint has a name and a level:
+`--format json` prints one JSON object per diagnostic and per line (JSON Lines) on standard error,
+for editors and CI:
+
+```text
+{"severity":"error","code":"E0302","message":"`String<220>?` may be NULL and cannot be used in a comparison",
+ "spans":[{"file":"app.yql","byte_start":152,"byte_end":161,"line_start":2,"column_start":19,"line_end":2,
+           "column_end":28,"label":"this is `String<220>?`","primary":true}],
+ "notes":["NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL"],
+ "helps":[{"message":"provide a default for NULL","replacement":"(.Composer ?? \"\")","file":"app.yql",
+           "byte_start":152,"byte_end":161,"line_start":2,"column_start":19,"line_end":2,"column_end":28,
+           "applicability":"maybe-incorrect"},
+          {"message":"or filter NULLs out first with `.is_some()`"}]}
+```
+
+(Shown wrapped here; each object is on one line.) `code` is the error code or lint name; `severity`
+is `error`, `warning` or `info`. Lines and columns start at 1, byte offsets at 0, and `column_end`
+and `byte_end` are exclusive. A help with a `replacement` is a suggested edit, with an
+**applicability**:
+
+- `machine-applicable`: certainly right, safe to apply automatically;
+- `maybe-incorrect`: probably right, but a human should look (for example, choosing `0` as the
+  default for NULL);
+- `has-placeholders`: contains a placeholder such as `<condition>` that must be filled in.
+
+A suggestion whose edit lies outside the statement being checked (inside a shared alias or
+template) is never machine-applicable, because it would change every other use too.
+
+### 15.3 Lints
+
+Errors are rules of the language. **Lints** are checks for code that is legal but suspicious,
+such as `count(x)` on a nullable column (which skips NULLs) or `==` on floating point. Each lint has
+a name and a level:
 
 - `allow`: silent;
-- `warn`: reported, and by default it **fails the build**;
-- `deny`: an error.
+- `warn`: reported as a warning, which by default **fails the build**;
+- `deny`: reported as an error.
 
-Warnings fail the build unless you pass `--allow-warnings`. Pedantic lints, such as `missing_doc` on
-exported functions, are off unless you pass `--pedantic`. Appendix D lists every lint.
+Warnings fail the build unless you pass `--allow-warnings`, so a clean build has no warnings at
+all. A few lints are **denied** by default (`plaintext_secret`, `cross_join` and the planned
+`not_in_nullable`). Pedantic lints, such as `missing_doc` on exported functions, are off unless you
+pass `--pedantic` or write `#pedantic;` in the file. Appendix D lists every lint with an example.
 
-### 14.3 Changing a lint's level
+The always-on rules of the language (strict types, NULL handling, safety markers, injection safety)
+are errors, not lints, and cannot be allowed.
 
-Lint attributes work like Rust's. With a `;` an attribute applies to the whole file. Without
-one, it applies to the next item:
+### 15.4 Changing a lint's level
+
+Lint attributes work like Rust's. With a `;` an attribute applies to the whole file, wherever it
+appears. Without one, it applies to the next item: a statement, alias, function or transaction.
+The item's attribute wins over a file-wide one:
 
 ```yql
 #deny(float_equality);
@@ -1081,64 +2112,407 @@ alias pairs = Music.Genre.all_rows().cross_join(Music.MediaType);
 pairs.select(.Genre.Name, .MediaType.Name as media)!;
 ```
 
-Every `#allow` **must** give a reason (E0701). The reasons are copied into the manifest. Inside an
-alias or function, lints follow the attributes on that alias or function, where the code is
-written.
+- `#allow(lint, "reason")` silences a lint. The reason is **required** (E0701) and may not be
+  blank. Reasons are copied into the manifest with their line numbers, so reviewers can audit
+  every lint that was silenced. Lints that are denied by default can be allowed too.
+- `#warn(lint)` and `#deny(lint)` set the level, and need no reason. `#warn(missing_doc);` turns on
+  a single pedantic lint without `--pedantic`.
+- An unknown lint name is E0702 (with did-you-mean), and an item attribute with nothing after it
+  is E0703.
+- Several attributes may precede one item.
+
+Inside an alias or a template, lints follow the attributes on **that** alias or template, where
+the code is written, not the attributes of the statement that uses it. An allow on the use site
+does not silence a lint inside the definition:
+
+```yql
+#allow(float_equality, "milliseconds are whole numbers, so f64 is exact here")
+alias exactly_one_second = f64(.Milliseconds) == 1000.0;
+
+Music.Track.where(exactly_one_second).select(.Name)!;
+```
+
+`#deny(...)` with parentheses is a lint level; `#deny rows > N;` without them is a threshold
+(§14.8).
 
 ---
 
-## 15. The Compiler
+## 16. The Compiler
 
-### 15.1 Command line
+### 16.1 Command line
 
 ```text
-yqlc -c FILE [-o PATH] [-O0|-O1|-O2] [--allow-warnings] [--pedantic] [--format human|json]
-yqlc explain CODE
+yqlc -c FILE [-o PATH] [-t sqlite] [-O0|-O1|-O2] [--allow-warnings] [--pedantic] [--impact]
+        [--explain-opt] [--format human|json]
+yqlc fix FILE [--dry-run] [--pedantic]
+yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
+yqlc lsp
+yqlc explain CODE|LINT
+yqlc --help | --version
 ```
 
 | Flag | Meaning |
 |---|---|
-| `-c FILE` | the program to compile |
-| `-o PATH` | a file, or a directory ending in `/` for one `.sql` + `.json` per database |
-| `-O0` … `-O2` | optimizer level (default `-O1`) |
+| `-c`, `--compile FILE` | the program to compile |
+| `-o`, `--output PATH` | a file, or a directory (existing, or ending in `/`) for one `.sql` + `.json` per database |
+| `-t`, `--target DIALECT` | override the dialect of every database; only `sqlite` is implemented |
+| `-O0`, `-O1`, `-O2` | optimizer level (default `-O1`) |
 | `--allow-warnings` | warnings no longer fail the build |
-| `--pedantic` | enables the pedantic lints |
-| `--format json` | machine-readable diagnostics, one JSON object per line |
+| `--pedantic` | enables the pedantic lints (same as `#pedantic;` in the file) |
+| `--impact` | count affected rows on server databases too; SQLite files are always counted unless the file says `#impact off;` |
+| `--explain-opt` | report every optimizer rewrite as an `info[opt]` note |
+| `--format human\|json` | diagnostic format (default `human`) |
+| `-v`, `--version` | print the version |
+| `-h`, `--help` | print the usage |
 
-Exit codes: `0` success, `1` the program has errors (or warnings), `2` a usage or I/O
-problem. No output file is written unless compilation succeeds. yqlc also refuses to
-overwrite the input file or a database it read.
+`-c`, `-o`, `-t`, `--format` and the optimizer level may each be given once. `yqlc explain CODE`
+accepts the code in any letter case and prints the long explanation of an error code;
+`yqlc explain cross_join` explains a lint, with its default level.
 
-### 15.2 The optimizer
+`yqlc fix FILE` applies every **machine-applicable** suggestion (a misspelled column with one
+obvious match, a missing `;`, a redundant marker, …) to the file in place, re-checks it, and repeats
+until no such fix is left. It lists what it changed, then prints the diagnostics that remain.
+Suggestions marked *maybe incorrect* are never applied. With `--dry-run` it prints the changes as
+a line diff and leaves the file alone.
 
-The optimizer only makes rewrites that **cannot change the result**: folding constants
-(`1000 * 60` → `60000`), simplifying booleans (`x && true` → `x`), and removing duplicate
-filters. Every diagnostic is produced before it runs, so optimization can never hide a problem.
-All levels produce the same results, and the test suite checks that on real data.
+`yqlc connect sqlite app.db -o app.yql` starts a program for an existing database. It writes the
+`#App = sqlite("…")` directive, with the path made relative to the new file, one example query,
+and at the bottom a comment that lists every table with its YQL column types:
 
-### 15.3 What the output looks like
+```text
+table Album {
+    AlbumId:  i64 @pk @auto,
+    Title:    String<160>,
+    ArtistId: i64 @ref(Artist.ArtistId),
+    @index(ArtistId),
+}
+```
 
-Generated SQL is meant to be correct before it is pretty. Every column is qualified with its
-table, every identifier and string is quoted, operations are parenthesized whenever SQLite's
-precedence differs from YQL's, and expressions that would repeat a complex operand bind it
-once instead.
+The comment is only a reference for you: the compiler always reads the live schema. The handle
+name comes from the file name unless you pass `--name`; without `-o` the file is printed, and an
+existing file is only replaced with `--force`. The database is opened read-only.
+
+`yqlc lsp` runs the language server that editors talk to over standard input and output. It
+shows the compiler's diagnostics as you type, offers suggestions as quick fixes, and explains error
+codes and lint names on hover. Row counts are skipped in the editor unless the file says
+`#impact on;`. Plugins for VS Code and Neovim are in `editors/`.
+
+Human diagnostics are colored when standard error is a terminal; set `NO_COLOR` to turn colors
+off. The summary line at the end counts errors and warnings.
+
+### 16.2 Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | success (warnings were allowed, if any) |
+| `1` | the program has errors, or warnings without `--allow-warnings` (for `fix`: errors remain after fixing) |
+| `2` | a usage problem, an unreadable input file, a refused output path, or a failure to write output |
+
+### 16.3 Output files
+
+No output is written unless compilation succeeds: with any error, or any warning without
+`--allow-warnings`, nothing is written at all.
+
+- Without `-o`, the SQL of every database is printed to standard output.
+- With `-o file.sql`, the SQL goes to that file and the manifest to `file.json`. This needs a
+  program with exactly one database. A path ending in `.json` is refused, because that name is
+  reserved for the manifest.
+- With `-o out/`, each database gets `out/<Name>.sql` and `out/<Name>.json`. Directories are
+  created as needed. Two database names that differ only in letter case are refused, because they
+  would collide on case-insensitive file systems.
+
+yqlc refuses to overwrite the input file or any database file it read. Text from the file name is
+sanitized before it goes into SQL comments.
+
+Each SQL file starts with a header, and each statement with a comment:
+
+```sql
+-- Generated by yqlc 0.1.0 from app.yql. Do not edit.
+-- database: Music (sqlite)
+
+-- statement 1
+SELECT "Genre"."Name" FROM "Genre";
+
+-- name: track_by_id :one
+-- params: ?1 id i64
+SELECT "Track"."TrackId", … FROM "Track" WHERE "Track"."TrackId" = ?1 LIMIT 1;
+```
+
+Fired statements are numbered per database. Exported functions get sqlc-style `-- name: f :kind`
+headers, where the kind is `:one` (at most one row: `.first()`, an aggregate without `group_by`,
+or an insert of one record with `.returning`), `:many` (rows), `:exec` (an insert without
+`.returning`) or `:execrows` (an update or delete without `.returning`), and a `-- params:` line
+when they have parameters. Statements of a transaction are wrapped in `BEGIN;` … `COMMIT;`.
+
+### 16.4 The manifest
+
+Every `<Db>.sql` written with `-o` is accompanied by `<Db>.json`. It describes each exported
+query precisely enough to generate typed bindings for a host language. This is the manifest of
+`track_by_id` and `composer` from §13.5, formatted:
+
+```text
+{
+  "yqlc": "0.1.0",
+  "source": "app.yql",
+  "database": "Music",
+  "dialect": "sqlite",
+  "queries": [
+    {
+      "name": "track_by_id",
+      "doc": "One track by id.",
+      "kind": "one",
+      "sql": "SELECT \"Track\".\"TrackId\", … FROM \"Track\" WHERE \"Track\".\"TrackId\" = ?1 LIMIT 1;",
+      "params": [
+        { "name": "id", "placeholder": "?1", "type": "i64", "nullable": false, "max_len": null }
+      ],
+      "columns": [
+        { "name": "TrackId", "type": "i64", "nullable": false, "max_len": null },
+        { "name": "Name", "type": "String<200>", "nullable": false, "max_len": 200 },
+        { "name": "AlbumId", "type": "i64", "nullable": true, "max_len": null },
+        …
+      ]
+    },
+    {
+      "name": "composer",
+      "doc": "The composer of a track, if there is one.",
+      "kind": "one",
+      "sql": "SELECT \"Track\".\"Composer\" FROM \"Track\" WHERE \"Track\".\"TrackId\" = ?1 LIMIT 1;",
+      "params": [
+        { "name": "id", "placeholder": "?1", "type": "i64", "nullable": false, "max_len": null }
+      ],
+      "columns": [
+        { "name": "Composer", "type": "String<220>", "nullable": true, "max_len": 220 }
+      ]
+    }
+  ],
+  "allows": []
+}
+```
+
+When the file contains `#allow` attributes, each one is listed with its reason and line:
+
+```text
+"allows": [{ "lint": "unguarded_length", "reason": "bindings check the manifest", "line": 21 }]
+```
+
+- `type` is the base type; nullability is a separate field. `max_len` is the `N` of a `String<N>`,
+  and `null` otherwise. Bindings should reject longer parameter values, because SQLite can't.
+- `doc` is the `---` comment (lines joined with `\n`), or `null`.
+- `columns` is empty for writes without `.returning`.
+- `allows` lists every `#allow(lint, "reason")` in the file, with its line.
+
+The manifest is written even when a database has no exported queries.
+
+### 16.5 The optimizer
+
+The optimizer rewrites the typed program between checking and SQL generation. Its guarantees:
+
+- it only makes rewrites that **cannot change the result**, including NULL behaviour and row
+  counts;
+- every diagnostic is produced **before** it runs, so optimization can never hide a problem;
+- exported signatures (parameters, columns, kinds) never change;
+- the output is deterministic: the same input always gives byte-identical SQL.
+
+Today it simplifies booleans (`x && true` → `x`, `x || false` → `x`, `!!x` → `x`), removes
+duplicate filters, and folds integer and string constants that remain. `-O0` turns these rewrites
+off. `-O2` is accepted and currently behaves like `-O1`. Constant folding of integers and
+decimals done by the type checker (§8.3) happens at every level, because it is needed to detect
+overflow and division by zero. The test suite runs real queries at every level and checks that
+the results are identical.
+
+### 16.6 What the output looks like
+
+Generated SQL is meant to be correct before it is pretty:
+
+- every column is qualified with its table, and every identifier is quoted (`"Track"."Name"`), so
+  keywords and odd names are always safe;
+- every string is quoted with its quotes doubled, and byte strings become hex literals;
+- operations are parenthesized whenever SQLite's precedence differs from YQL's (for example `||`
+  binds tighter than `*` in SQLite), and often when it doesn't;
+- expressions that would have to repeat a complex operand, such as `//` with a complex divisor,
+  bind it once in a small subquery instead, so the SQL never grows exponentially.
+
+Parameters are always bound placeholders. Nothing from a parameter is ever pasted into SQL text,
+and identifiers are always static, so a YQL program cannot produce an injectable query.
 
 ---
 
-## 16. Notes on SQLite
+## 17. Notes on SQLite
 
 SQLite is a small, dynamically typed database, and YQL works around several of its quirks.
 
+### 17.1 What yqlc does for you
+
 | Quirk | What YQL does |
 |---|---|
-| `LIKE` ignores case | `.like` compiles to a case-sensitive `GLOB`, and `.contains` & co. to `instr`/`substr` |
-| Whole numbers in `NUMERIC` columns are stored as integers, so `/` truncates | Decimal division is done in floating point |
-| `NUMERIC` arithmetic is floating point | constants are computed exactly, and column arithmetic raises `inexact_decimal` |
-| `lower`/`upper` only change ASCII letters | `.lower()`/`.upper()` raise `ascii_case_mapping`, except on ASCII literals |
-| `trim(x)` only strips spaces | YQL's `.trim()` strips all ASCII whitespace |
-| A negative `LIMIT` means no limit | parameter limits are emitted as `max(?N, 0)` |
-| No way to reject a too-long parameter in plain SQL | `String<N>` parameters raise `unguarded_length`, and the limit goes in the manifest |
-| Integer overflow at run time silently becomes floating point | constant overflow is a compile error. Runtime overflow on columns is a known limitation |
+| `LIKE` ignores case for ASCII | `.like` compiles to a case-sensitive `GLOB`, and `.contains` & co. to `instr`/`substr` |
+| Whole numbers in `NUMERIC` columns are stored as integers, so `/` truncates | Decimal division is done in floating point (`CAST(a AS REAL) / b`) |
+| `trim(x)` only strips spaces | `.trim()` strips spaces, tabs, line feeds, vertical tabs, form feeds and carriage returns |
+| A negative `LIMIT` means no limit | parameter limits and offsets are emitted as `max(?N, 0)` |
+| Integer overflow at run time silently becomes floating point | constant overflow is a compile error |
+| Bad text silently converts to `0` | text-to-number conversions are refused |
+| Dates and times are stored as text | literals are normalized to SQLite's text format (§5.4) |
+| `INSERT … SELECT … ON CONFLICT` is ambiguous to SQLite's parser | yqlc adds `WHERE 1` when the select has no filter |
+
+### 17.2 What it can't fix, and the lints that say so
+
+Some differences can't be hidden in plain SQL. For each, yqlc raises a lint (a warning, so an error
+by default), and you decide:
+
+- **`inexact_decimal`.** SQLite has no exact decimal type, so `Decimal` arithmetic on columns, and
+  `sum`/`avg` of `Decimal` columns, run in floating point (`0.1 + 0.2 = 0.30000000000000004`).
+  Constant arithmetic is exact (§8.3). Remedies: store whole cents in an `i64` column, compare
+  with a tolerance using `.between`, or `#allow` it with a reason when small rounding errors are
+  fine. Decimal constants with more than about 15 significant digits also lose precision in SQLite.
+- **`ascii_case_mapping`.** `lower` and `upper` only change ASCII letters, so `"É".lower()` stays
+  `É`. Raised for every `.lower()` / `.upper()`, except on ASCII-only literals.
+- **`unguarded_length`.** SQLite can't reject a too-long `String<N>` parameter in plain SQL (it has
+  no `RAISE` outside triggers), so the limit is only in the manifest.
+
+### 17.3 Known limitations
+
+- Integer arithmetic on columns that overflows at run time silently becomes floating point.
+- Comparing date and time columns compares text, so it is only correct when the stored values
+  use the canonical format of the literals.
+- `Uuid` values are compared as text, exactly as written: `uuid"0F8F…"` and `uuid"0f8f…"` are
+  different values.
+- The generated SQL uses `NULLS LAST` (SQLite 3.30 or newer), `RETURNING` (3.35) and
+  `RIGHT`/`FULL JOIN` (3.39).
+
+---
+
+## 18. Cookbook
+
+This chapter collects complete programs for common tasks. Each one compiles as shown.
+
+### 18.1 A page of results
+
+Paging needs a stable order, a page size and an offset. Both come from the application, so they
+are parameters; YQL clamps them at zero.
+
+```yql
+--- One page of an album's tracks, in track order.
+fn album_page(album: i64, size: i64, skip: i64) = Music.Track
+  .where((.AlbumId ?? 0) == album)
+  .order_by(.TrackId)
+  .offset(skip)
+  .limit(size)
+  .select(.TrackId, .Name, .Milliseconds // 1000 as seconds)!;
+```
+
+```sql
+-- name: album_page :many
+-- params: ?1 album i64, ?2 size i64, ?3 skip i64
+SELECT "Track"."TrackId", "Track"."Name", "Track"."Milliseconds" / 1000 - (…) AS "seconds" FROM "Track"
+  WHERE COALESCE("Track"."AlbumId", 0) = ?1 ORDER BY "Track"."TrackId" LIMIT max(?2, 0) OFFSET max(?3, 0);
+```
+
+### 18.2 A search box
+
+User input is matched as plain text, never as a pattern. The parameter is an unbounded `String`,
+so there is no length to guard; to limit what the application may send, declare `String<N>` and
+allow `unguarded_length` with a reason (§13.2, Appendix D).
+
+```yql
+--- Tracks whose name or composer contains the search text.
+fn search(text: String, max_rows: i64) = Music.Track
+  .where(.Name.contains(text) || (.Composer ?? "").contains(text))
+  .order_by(.Name)
+  .limit(max_rows)
+  .select(.TrackId, .Name, .Composer)!;
+```
+
+### 18.3 Optional filters
+
+A nullable parameter means "no filter" when it is NULL:
+
+```yql
+--- Tracks, optionally of one media type, no longer than a maximum length.
+fn short_tracks(media: i64?, max_ms: i64) = Music.Track
+  .where(.Milliseconds <= max_ms)
+  .where(media.is_null() || .MediaTypeId == (media ?? 0))
+  .select(.Name, .Milliseconds)!;
+```
+
+### 18.4 Reusable building blocks
+
+Templates over `Query<T>` compose like functions, and each use is checked in place:
+
+```yql
+fn on_album(q: Query<Track>, album: i64) = q.where((.AlbumId ?? 0) == album);
+fn longest_first(q: Query<Track>) = q.order_by(.Milliseconds.desc());
+
+--- The three longest tracks of an album.
+fn top_three(album: i64) = longest_first(on_album(Music.Track, album)).limit(3).select(.Name)!;
+
+longest_first(Music.Track.all_rows()).limit(10).select(.Name)!;
+```
+
+### 18.5 A sales report
+
+Grouping across joins, with a group filter and an explicit decision about decimal rounding:
+
+```yql
+--- Revenue per genre, best first, for genres with more than 100 sales.
+#allow(inexact_decimal, "report values are rounded to cents for display")
+fn revenue_by_genre() = Music.InvoiceLine
+  .all_rows()
+  .join(Music.Track)
+  .left_join(Music.Genre)
+  .group_by(.Genre.Name)
+  .select(.Genre.Name as genre, count() as sales, sum(.InvoiceLine.UnitPrice * Decimal(.InvoiceLine.Quantity)) as revenue)
+  .where(.sales > 100)
+  .order_by(sum(.InvoiceLine.UnitPrice * Decimal(.InvoiceLine.Quantity)).desc())!;
+```
+
+Note the `Decimal(...)` conversion: `UnitPrice` is a `Decimal` and `Quantity` an `i64`, and YQL
+does not multiply them without being told.
+
+### 18.6 Customers and their support representative
+
+A `left_join` keeps customers without a representative; the nullable columns are given defaults:
+
+```yql
+--- Every customer with the name of their support representative, if any.
+fn customers_with_rep() = Music.Customer
+  .all_rows()
+  .left_join(Music.Employee)
+  .order_by(.Customer.LastName, .Customer.FirstName)
+  .select(
+    .Customer.FirstName,
+    .Customer.LastName,
+    (.Employee.LastName ?? "(none)") as rep
+  )!;
+```
+
+### 18.7 Save or update
+
+An upsert keyed by the primary key, exported for the application:
+
+```yql
+--- Creates a genre, or renames it if the id exists.
+fn save_genre(id: i64, name: String) = Music.Genre
+  .insert({ GenreId: id, Name: name.truncate(120) })
+  .on_conflict(.GenreId)
+  .update({ Name: name.truncate(120) })!;
+```
+
+### 18.8 A careful cleanup script
+
+A maintenance script that moves tracks out of a genre and removes it, in one transaction, with a
+threshold that stops the build if the update would touch more rows than expected:
+
+```yql
+#deny rows > 500;
+
+Music.tx {
+  Music.Track.where((.GenreId ?? 0) == 25).update({ GenreId: 1 })!;
+  Music.Genre.where(.GenreId == 25).delete().returning(.GenreId, .Name)!;
+}
+```
+
+If the data changes and the update would affect more than 500 rows, compilation fails with
+`error[impact]` and no SQL is written.
 
 ---
 
@@ -1149,12 +2523,13 @@ optional.
 
 ```text
 program     = { item } ;
-item        = directive | alias | function | statement | transaction ;
-transaction = IDENT ".tx" "{" { expr "!" ";" } "}" ;
-directive   = "#" IDENT "=" IDENT "(" STRING ")" ";"
-            | "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" [ ";" ]
-            | "#" ( "warn" | "deny" ) ( "rows" | "ratio" ) ">" NUMBER ";"
-            | "#impact" ( "on" | "off" ) ";" ;
+item        = { attribute } ( directive | alias | let | function | statement | transaction ) ;
+let         = "let" [ "rec" ] IDENT "=" expr ";" ;
+attribute   = "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" ;      (* no ";": next item *)
+directive   = "#" IDENT "=" IDENT "(" STRING ")" ";"                               (* database *)
+            | attribute ";"                                                        (* file-wide lint *)
+            | "#" ( "warn" | "deny" ) ( "rows" | "ratio" ) ">" NUMBER ";"           (* threshold *)
+            | "#" "impact" ( "on" | "off" ) ";" ;
 alias       = "alias" IDENT "=" expr ";" ;
 function    = "fn" IDENT "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] body ;
 param       = IDENT ":" type ;
@@ -1163,12 +2538,16 @@ type_arg    = INTEGER | type ;
 path        = IDENT { "." NAME } ;
 body        = "=" expr [ "!" ] ";"
             | "{" { "alias" IDENT "=" expr ";" } expr [ "!" ] [ ";" ] "}" ;
-statement   = expr [ "!" ] ";" ;
+statement   = expr [ "!" ] ";" ;                                       (* without "!": E0105 *)
+transaction = IDENT "." "tx" "{" { expr "!" ";" } "}" [ ";" ] ;
 
-expr        = unary { binop unary } ;              (* see Appendix B *)
+expr        = unary { binop unary } ;                                  (* see Appendix B *)
 unary       = { "-" | "!" | "not" } postfix ;
 postfix     = primary { "." NAME [ args ] } ;
-primary     = literal | "." NAME | IDENT [ args ] | "(" expr ")" | "[" [ expr { "," expr } ] "]" | lambda | record ;
+primary     = literal | "." NAME | IDENT [ args ] | "(" expr ")"
+            | "[" [ expr { "," expr } [ "," ] ] "]" | lambda | record | if | match ;
+if          = "if" expr "{" expr "}" { "else" "if" expr "{" expr "}" } "else" "{" expr "}" ;
+match       = "match" expr "{" [ ( expr | "_" ) "=>" expr { "," ( expr | "_" ) "=>" expr } [ "," ] ] "}" ;
 record      = "{" [ NAME ":" expr { "," NAME ":" expr } [ "," ] ] "}" ;
 args        = "(" [ arg { "," arg } [ "," ] ] ")" ;
 arg         = expr [ "as" NAME ] ;
@@ -1177,8 +2556,10 @@ literal     = INTEGER | FLOAT | DECIMAL | STRING | "true" | "false" | "null"
             | ( "date" | "time" | "datetime" | "uuid" | "b" ) STRING ;
 ```
 
-`NAME` is an identifier or a keyword. After `.`, keywords are allowed, so a column may be called
-`type` or `match`. Numbers take the suffixes `i32`, `i64`, `f64` and `d`.
+`NAME` is an identifier or a keyword. After `.`, and after `as`, keywords are allowed, so a column
+may be called `type` or `match`. Numbers take the suffixes `i32`, `i64`, `f64` and `d`. A literal
+prefix (`date`, `b`, …) must be directly followed by the quote. The two characters of an operator
+such as `==` may be separated by spaces on the same line.
 
 ---
 
@@ -1192,66 +2573,191 @@ From tightest to loosest:
 | 2 | unary `-`, `!`, `not` | right |
 | 3 | `*` `/` `//` `%` | left |
 | 4 | `+` `-` `++` | left |
-| 5 | `==` `!=` `<` `<=` `>` `>=` | none (cannot chain) |
+| 5 | `==` `!=` `<` `<=` `>` `>=` | none (cannot chain, E0104) |
 | 6 | `&&` `and` | left |
 | 7 | `\|\|` `or` | left |
 | 8 | `??` | right |
 
-`as` is not an operator. It names a column in `.select(…)`. The firing `!` is not an operator
-either. It can only end a statement.
+`??` binds loosest, so `a ?? b == c` means `a ?? (b == c)`: parenthesize defaults. `as` is not an
+operator; it names a column in `.select(…)` and `.returning(…)`. The firing `!` is not an operator
+either; it can only end a statement.
 
 ---
 
 ## Appendix C. Error Codes
 
-Run `yqlc explain CODE` for a full explanation with examples.
+Run `yqlc explain CODE` for a longer explanation with examples. Lints and `impact` use their
+names instead of codes (Appendix D, §14.8).
 
-| Range | Area |
+**E00xx: characters and literals**
+
+| Code | Meaning |
 |---|---|
-| E00xx | characters and literals: invalid characters, unterminated strings and comments, bad numbers, escapes, dates |
-| E01xx | syntax: unexpected tokens, misplaced `!`, chained comparisons, statements that do nothing, unsupported features (E0110) |
-| E02xx | names: unknown tables, columns, names and types, use before definition, duplicates, cross-database queries |
-| E03xx | types and rules: mismatches, nullability, safety markers, clause order, grouping, aggregates, functions |
-| E05xx | databases: schema cannot be read, unmappable column types, join inference |
-| `impact` | row counts of writes: `info`, or a warning/error past a `#warn` / `#deny` threshold |
-| E07xx | lint attributes: missing reasons, unknown lints, dangling attributes |
-| E0999 | internal compiler error: a statement produced no SQL and no error. Please report it |
+| E0001 | invalid character (`&`, `\|`, `$`, a backtick, …) |
+| E0002 | unterminated string literal |
+| E0003 | invalid number suffix, exponent or digit separator |
+| E0004 | unknown escape sequence in a string |
+| E0005 | unterminated block comment |
+| E0006 | invalid literal contents: date, time, datetime, uuid, or like pattern |
+
+**E01xx: syntax**
+
+| Code | Meaning |
+|---|---|
+| E0101 | syntax error (expected something else), including misplaced items in `tx { }` |
+| E0102 | `!` in the wrong place: on an alias, inside an expression, or twice |
+| E0104 | chained comparison (`a < b < c`) |
+| E0105 | a statement that does nothing: a query that is never fired, a bare value, an empty transaction |
+| E0106 | `as` outside `.select(...)` / `.returning(...)` |
+| E0110 | a feature of the language design that is not implemented yet (Appendix E) |
+
+**E02xx: names**
+
+| Code | Meaning |
+|---|---|
+| E0201 | unknown table, or a table that is not part of this query |
+| E0202 | unknown column |
+| E0203 | unknown name, or a name used before it is defined, or a recursive call |
+| E0204 | tables from different databases in one query, insert or transaction |
+| E0205 | a name, parameter, lambda parameter or record field defined twice |
+| E0206 | unknown method or field (including `.unwrap()`) |
+| E0207 | unknown dialect |
+| E0208 | unknown or malformed type |
+
+**E03xx: types and rules**
+
+| Code | Meaning |
+|---|---|
+| E0301 | mismatched types |
+| E0302 | a nullable value where a non-null one is required, or `null` where none is expected |
+| E0303 | a string that may be too long for its column |
+| E0304 | missing `.all_rows()` |
+| E0305 | missing `.all_cols()` |
+| E0306 | redundant safety marker |
+| E0307 | a column that is neither grouped nor aggregated |
+| E0308 | wrong number of arguments |
+| E0309 | `.all_rows()` not directly on the table |
+| E0310 | query methods in the wrong order |
+| E0311 | a query method applied twice |
+| E0312 | a value of the wrong kind: firing a non-query, a query where a value is expected, a lambda or record in the wrong place |
+| E0313 | literal or constant out of range or invalid (overflow, NUL in a string, negative row count) |
+| E0314 | a column used outside a query method |
+| E0315 | an unnamed computed column, or duplicate output column names |
+| E0316 | an operation not defined for this type, or an unsupported conversion |
+| E0317 | division by a constant zero |
+| E0318 | empty list in `.in([])` or `.insert([])` |
+| E0319 | conversion to the type the value already has |
+| E0320 | a filter, ordering key, grouping key, join condition or aggregate argument that does not depend on the row |
+| E0321 | a condition that is always true |
+| E0322 | aliases or functions nested too deeply |
+| E0323 | ambiguous column in a query over several tables |
+| E0324 | an output column name that is also a table column, used in a group filter |
+| E0325 | aggregate not allowed here, or nested |
+| E0326 | calling an exported function |
+| E0327 | return type does not match the body |
+| E0328 | query parameter on an exported function |
+| E0329 | wrong number of lambda parameters |
+| E0330 | a statement that expands to too large an expression |
+| E0331 | `.distinct()` with an unselected ordering key |
+| E0332 | a write combined with methods it can't have |
+| E0333 | missing required column in an insert, or an insert of no columns |
+| E0334 | records of one insert set different columns |
+| E0335 | conflict target is not a unique key |
+| E0336 | writing to a view |
+| E0337 | writing to a generated column |
+| E0338 | malformed threshold, or `#impact` set twice |
+| E0339 | an unreachable `match` arm |
+| E0340 | a `match` that does not cover every value |
+| E0341 | a `let` with the name of a table of its database |
+| E0342 | a malformed `let rec` |
+| E0343 | a set operation whose right side is itself combined |
+| E0344 | an `.in(...)` subquery that does not return exactly one column |
+| E0345 | an aggregate in a subquery over only the enclosing query's columns |
+
+**E05xx: databases**
+
+| Code | Meaning |
+|---|---|
+| E0501 | the schema of a database cannot be read |
+| E0502 | a column type with no YQL equivalent |
+| E0503 | a join condition that cannot be inferred from foreign keys |
+
+**E07xx: lint attributes**
+
+| Code | Meaning |
+|---|---|
+| E0701 | `#allow` without a reason |
+| E0702 | unknown lint name |
+| E0703 | item attribute with no item after it |
+
+**E09xx: internal**
+
+| Code | Meaning |
+|---|---|
+| E0999 | internal compiler error: a statement produced neither SQL nor an error. Please report it |
+
+The language design also reserves E04xx (injection rules for `raw`) and E06xx (dialect support);
+no implemented feature reports them yet.
 
 ---
 
 ## Appendix D. Lints
 
-| Lint | Default | Fires on |
-|---|---|---|
-| `float_equality` | warn | `==` / `!=` / `.in` on `f64` |
-| `useless_default` | warn | `x ?? d` where `x` is never NULL |
-| `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
-| `contradiction` | warn | a `.where` that can never be true |
-| `count_nullable` | warn | `count(x)` on a nullable `x` |
-| `inexact_decimal` | warn | Decimal arithmetic on columns on SQLite |
-| `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite |
-| `unguarded_length` | warn | `String<N>` parameters of exported fns on SQLite |
-| `update_pk` | warn | an update that changes a primary key |
-| `delete_without_returning_in_tx` | warn | a delete inside `tx { }` without `.returning(...)` |
-| `plaintext_secret` | **deny** | a literal or parameter written to a column named like a password or token |
-| `unused_alias`, `unused_fn`, `unused_param`, `unused_db` | warn | definitions that are never used |
-| `shadowed_binding` | warn | a parameter or lambda parameter that hides a top-level name |
-| `cross_join` | **deny** | any `.cross_join` |
-| `missing_doc` | pedantic | an exported fn without a `---` doc comment |
+These lints are implemented. Every one can be set with `#allow(lint, "reason")`, `#warn(lint)` and
+`#deny(lint)` (§15.4).
 
-The full catalogue in `docs/SPEC.md` §13.3 also lists lints planned for later milestones.
+| Lint | Default | Fires on | Example |
+|---|---|---|---|
+| `float_equality` | warn | `==`, `!=` or `.in` on `f64` | `f64(.Milliseconds) == 1.5` |
+| `useless_default` | warn | `x ?? d` where `x` is never NULL | `.Name ?? ""` |
+| `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL | `.Name.is_null()` |
+| `contradiction` | warn | a `.where` that folds to `false` | `.TrackId == 1 && false` |
+| `count_nullable` | warn | `count(x)` on a nullable `x` | `count(.Composer)` |
+| `inexact_decimal` | warn | `Decimal` arithmetic on columns, `sum`/`avg` of `Decimal`, on SQLite | `.UnitPrice * 2d` |
+| `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite, except on ASCII literals | `.Name.lower()` |
+| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite | `fn f(s: String<50>) = …!` |
+| `update_pk` | warn | an update that sets a primary key column | `.update({ TrackId: 6 })` |
+| `delete_without_returning_in_tx` | warn | a delete inside `tx { }` without `.returning(...)` | §14.7 |
+| `plaintext_secret` | **deny** | a literal or parameter written to a column named like a password or token | §14.9 |
+| `cross_join` | **deny** | any `.cross_join` | §10.4 |
+| `unused_alias` | warn | an alias (top-level or local) that is never used | `alias x = 1;` |
+| `unused_fn` | warn | a template that is never called | |
+| `unused_param` | warn | a parameter that is never used | `fn f(x: i64) = 1;` |
+| `unused_db` | warn | a database that is never used | |
+| `shadowed_binding` | warn | a parameter, local alias or lambda parameter that hides a top-level name | `fn f(Music: i64)` |
+| `missing_doc` | pedantic | an exported fn without a `---` doc comment | |
+| `impact` | — | not a lint, but `#allow(impact, "reason")` exempts an item from thresholds | §14.8 |
+
+The "unused" lints are skipped when the file has syntax errors, or when an expansion limit stopped
+the compiler from looking at every use.
+
+The full catalogue in `docs/SPEC.md` §13.3 also names lints planned for later milestones:
+`non_sargable`, `leading_wildcard`, `unindexed_filter`, `unindexed_join`, `large_offset`,
+`select_without_limit`, `not_in_nullable` (deny), `float_money`, `distinct_after_join`,
+`order_by_in_subquery`, `tautology`, `like_param`, `drop_in_script`, `raw_sql`,
+`unused_type`, and the pedantic `magic_number`, `long_chain`, `mixed_logic` and `implicit_order`.
+Their names are already accepted in attributes, but they never fire yet.
 
 ---
 
 ## Appendix E. What Is Not Implemented Yet
 
-The language design (`docs/SPEC.md`) is larger than what yqlc implements today. These parts
-are designed but not built. Using them gives error **E0110** rather than a confusing message:
+The language design (`docs/SPEC.md`) is larger than what yqlc implements today. These parts are
+designed but not built. Using them gives error **E0110** (or a usage error on the command line)
+rather than a confusing message:
 
-- `let` (common table expressions) and recursive `let rec`;
+- `let` inside fn bodies, and scalar subqueries (a query used as a single value);
 - `type` declarations for named record types, and `use` for modules;
-- `if` / `match` expressions, subqueries, `.exists()`, set operations, window functions, `raw<T>`;
-- date/time functions and intervals, `round`, `ceil`, `floor`;
-- `create table` and other DDL;
-- the `postgres`, `mysql` and `tsql` dialects;
-- `yqlc fix`.
+- joining a query (rather than a table or a `let`), window functions, `raw<T>`;
+- named arguments (`f(x: 1)`);
+- `.like(...)` with a non-literal pattern, computed row counts in `.limit` / `.offset`, and a
+  non-literal length in `.truncate`;
+- the string methods `.substr` and `.repeat`;
+- date and time functions and intervals (`now`, `today`, `.year()`, `days(n)`, …), `round`, `ceil`,
+  `floor`, `greatest`, `least`, and the conversions `Date(…)`, `Time(…)`, `DateTime(…)`,
+  `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is refused for now
+  (E0316), because SQLite cannot detect the overflow;
+- `create table` and other DDL (`drop`, `truncate`, `add_column`, …);
+- the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
+- the join, projection and dialect-aware optimizer passes of `-O2` (the flag is accepted and
+  behaves like `-O1`).

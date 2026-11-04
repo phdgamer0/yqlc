@@ -524,8 +524,11 @@ yqlc -c file.yql -o out.sql         # allowed when the file uses exactly one DB
      -O0 | -O1 | -O2                # optimizer level (default -O1), see §15
      --explain-opt                  # print optimizer rewrites as notes
      --format human|json            # diagnostic format
-yqlc fix file.yql                   # apply machine-applicable suggestions
+yqlc fix file.yql [--dry-run]       # apply machine-applicable suggestions
+yqlc connect sqlite app.db -o app.yql  # starter file: directive, example query, schema comment
+yqlc lsp                            # language server over stdio (editors/ has the clients)
 yqlc explain E0304                  # long-form explanation of an error code
+yqlc explain cross_join             # what a lint fires on, and its default level
 ```
 
 Output format (`out/Music.sql`):
@@ -728,7 +731,7 @@ Rules:
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
 | E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns |
 | E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
@@ -747,7 +750,9 @@ Invariants:
 - Output must be deterministic: the same input always gives byte-identical SQL.
 - Levels: `-O0` (no rewrites, SQL mirrors the source), `-O1` (default: expression and CTE passes),
   `-O2` (adds join/projection and dialect-aware passes).
-- `--explain-opt` prints each rewrite as a `note:` with the before and after.
+- `--explain-opt` prints each rewrite as an `info[opt]` diagnostic on the rewritten span, saying
+  what was done. Folding that the checker does at every level (integer and Decimal constants) is
+  not an optimizer rewrite and is not listed.
 
 ### Passes
 **Expression simplification** (`-O1`)
@@ -824,8 +829,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
   refuses database names that collide on case-insensitive file systems. Text from file names is
   sanitized before it goes into SQL comments.
 - **Known SQLite limitations** (not fixable in plain SQLite; may need a design decision):
-  - `Decimal` arithmetic on columns is floating point. yqlc computes **constant** Decimal `+ - *` exactly
-    at compile time, at every optimizer level (`0.1d + 0.2d` becomes the literal `0.3`). Arithmetic that
+  - `Decimal` arithmetic on columns is floating point. yqlc computes **constant** Decimal `+ - * /` exactly
+    at compile time, at every optimizer level (`0.1d + 0.2d` becomes the literal `0.3`, `1d / 4d` becomes
+    `0.25`). A constant quotient that never ends (`1d / 3d`) raises `inexact_decimal`. Arithmetic that
     involves a column raises the `inexact_decimal` lint (warn, so an error by default), with hints:
     store whole cents as `i64`, compare with a tolerance, or `#allow` it with a reason.
   - `.lower()` / `.upper()` only change ASCII letters. This raises `ascii_case_mapping` (warn) unless the
@@ -959,13 +965,70 @@ These rules were not spelled out above and were fixed while implementing the SQL
 
 **Exports**
 - Exported writes are `:exec` (insert) / `:execrows` (update, delete), or `:one` / `:many` with
-  `.returning` (`:one` for an insert of a single record).
+  `.returning` (`:one` for an insert of a single record). That insert returns exactly one row, so
+  its `-> T` annotation has no `?`, unless `.on_conflict(...).ignore()` may skip it (then `-> T?`).
+  A select that aggregates without `group_by` returns exactly one row, so it is `:one` with `-> T`.
 
-## 19. Open questions
+## 19. Semantics decided during implementation (milestone 4)
+
+**`if` / `match`** (→ `CASE`)
+- `if c { a } else if d { b } else { e }` needs the `else` (an `if` is a value). Conditions are non-null `bool`.
+- `match x { lit => a, …, _ => z }`: `x` must be non-null and comparable. Patterns are literals of `x`'s
+  type, or `_`. A duplicate pattern or an arm after `_` is unreachable (E0339). Without `_`, the
+  arms must cover `true` and `false` of a `bool` (E0340), because an unmatched value would silently be NULL.
+- All branches have one type (E0301). Strings take the longest length. A `null` branch takes the others'
+  type and makes the result nullable (a branch list of only `null` is E0302). `match` on `f64` raises `float_equality`.
+
+**Subqueries**
+- A query used inside a row context (a query method's argument) is a subquery. Its lambda
+  parameters, and those of the enclosing queries, are visible inside it (correlation). `.Col` always
+  refers to the innermost query. Alias and fn bodies cannot see their caller's lambda parameters
+  (hygiene). Repeated tables get distinct SQL aliases (`Track_2`) across nesting levels.
+- `q.exists()` → `bool`. The query follows the usual row rules (`.where` / `.all_rows()`), but needs no
+  projection (`EXISTS (SELECT 1 …)`). An `.exists()` that does not refer to the enclosing row is the same
+  for every row (E0320 in a filter).
+- `x.in(q)`: `q` must return exactly one column (E0344) of `x`'s type. NULLs in that column are
+  ignored (`… IN (SELECT c FROM (q) WHERE c IS NOT NULL)`), so the result is a plain `bool`, and `!x.in(q)`
+  means "none of the values". This avoids SQL's `NOT IN (… NULL …)` trap, which makes `not_in_nullable` moot.
+- Scalar subqueries (a query used as a single value) are not supported.
+- Subqueries run on the database of the query around them (E0204). An aggregate inside a subquery
+  must aggregate a column of that subquery, not only of an enclosing query (E0345): SQL would compute
+  it in the enclosing query. Columns of a grouped query used inside its correlated subqueries must be
+  grouping keys (E0307). `.exists()` needs no projection (`SELECT 1`), and keeps the full query when it
+  has a projection, set operation or aggregate. Queries with DISTINCT/LIMIT/OFFSET/set operations are
+  wrapped (`EXISTS (SELECT 1 FROM (…))`), because inside EXISTS SQLite ignores DISTINCT when OFFSET is present.
+- A `Query<T>` fn argument used under enclosing rows is renamed (`Track_2`) where its SQL names would clash.
+- Patterns are compared by value (`1.0d` and `1d` are the same; E0339). `_` after a complete `true`/`false`
+  match is unreachable. After a set operation, `.order_by` takes output columns only (E0332).
+- A `let rec` step must read the `let rec` directly in FROM/JOIN, not inside a subquery (E0342).
+
+**Set operations**
+- `.union`, `.union_all`, `.intersect`, `.except` combine two checked queries. The column count must match,
+  and types must be the same by position (E0301). Names come from the left; the result is nullable where
+  either side is, and string lengths widen.
+- Ordering and limits belong after the combination. The parts may not use them (E0310). After a set
+  operation, only `.order_by` (by output column name), `.limit`, `.offset`, `.first`, `.exists()` and further
+  set operations may follow (E0332). The right side cannot itself be combined (E0343); chain left to right.
+
+**`let`**
+- `let name = query;` defines a CTE. It is checked once, and is usable later as a read-only table whose
+  columns are the query's output, with names and types. The body follows the row rules (`.where` / `.all_rows()`).
+  Without `.select`, it keeps all columns. Statements emit `WITH` for the `let`s they use (transitively,
+  in definition order). The same holds for writes and impact counts.
+- Uses of a `let` are queries like any table: `long.all_rows().select(…)`. Joins need an explicit
+  condition (a `let` has no foreign keys). Writing to a `let` is E0336.
+- A `let` may not have the name of a table of its database, case-insensitively (E0341: in SQL it would
+  hide the table). `let` is not allowed inside fn bodies yet.
+- `let rec name = base.union_all(step)` (or `.union`) defines a recursive CTE. The step refers to
+  `name` exactly once, runs on the same database, returns columns that fit the base's, and does not
+  group, aggregate or use `.distinct()` (E0342). Termination is the query's responsibility.
+- Unused `let`s raise `unused_let`. A `let` that fails to check does not cause follow-on errors at its uses.
+
+## 20. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 20. Implementation notes
+## 21. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split
@@ -979,6 +1042,8 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - Milestone 3 (done): insert (records, lists, queries), update, delete, `.returning`, upserts,
   `tx { }`, row-impact `info` diagnostics with `#warn` / `#deny` thresholds and `#impact`, and the
   data-safety lints `plaintext_secret`, `update_pk` and `delete_without_returning_in_tx`.
-- Everything else in this spec currently reports E0110 "not supported yet". In particular: `let`
-  (CTEs), `type`, `if`/`match`, subqueries, set operations, window functions, `raw`, date functions,
-  DDL, `use`, and the other dialects.
+- Milestone 4 (done): `if` / `match`, correlated subqueries (`.exists()`, `.in(query)`), set
+  operations, `let` and `let rec` CTEs.
+- Everything else in this spec currently reports E0110 "not supported yet". In particular: `type`,
+  `let` inside fns, scalar subqueries, window functions, `raw`, date functions, DDL, `use`, and the
+  other dialects.

@@ -1,0 +1,54 @@
+{
+  "comments": {
+    "lineComment": "--",
+    "blockComment": ["/*", "*/"]
+  },
+  "brackets": [
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"]
+  ],
+  "autoClosingPairs": [
+    { "open": "{", "close": "}" },
+    { "open": "[", "close": "]" },
+    { "open": "(", "close": ")" },
+    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "date\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "time\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "datetime\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "uuid\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "b\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "date'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "time'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "datetime'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "uuid'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "b'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "/*", "close": " */", "notIn": ["string"] }
+  ],
+  "autoCloseBefore": ";:.,=}])>!? \n\t",
+  "surroundingPairs": [
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"],
+    ["\"", "\""],
+    ["'", "'"]
+  ],
+  "folding": {
+    "markers": {
+      "start": "^\\s*/\\*",
+      "end": "^\\s*\\*/"
+    }
+  },
+  "wordPattern": "(-?\\d+(?:\\.\\d+)?(?:i32|i64|f64|d)?)|([A-Za-z_][A-Za-z0-9_]*)",
+  "indentationRules": {
+    "increaseIndentPattern": "^.*(\\{[^}\"'`]*|\\([^)\"'`]*|\\[[^\\]\"'`]*)$",
+    "decreaseIndentPattern": "^\\s*[}\\])]"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*---(?!-).*$",
+      "action": { "indent": "none", "appendText": "--- " }
+    }
+  ]
+}

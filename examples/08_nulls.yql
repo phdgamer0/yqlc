@@ -1,0 +1,19 @@
+-- 08: Handling NULL.
+-- A nullable column has a `T?` type and cannot be compared or computed with until you decide what
+-- NULL means: `??` gives a default (COALESCE), `.is_null()` / `.is_some()` test for it.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- tracks with a known composer
+Music.Track.where(.Composer.is_some() && .TrackId < 50).select(.Name, (.Composer ?? "") as composer)!;
+
+-- tracks without one
+Music.Track.where(.Composer.is_null() && .TrackId < 200).select(.TrackId, .Name)!;
+
+-- comparing a nullable column needs a default
+Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
+
+-- defaults can chain; `.Name` is never NULL, so the result is a plain String<220>
+Music.Track.where(.TrackId.between(60, 70)).select((.Composer ?? .Name) as credit)!;
+
+-- nullable values may be selected as they are
+Music.Customer.where((.Country ?? "") == "Brazil").select(.FirstName, .LastName, .Company, .Fax)!;
