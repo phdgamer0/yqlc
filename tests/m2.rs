@@ -279,9 +279,13 @@ fn missing_doc_is_pedantic() {
 fn manifest_describes_exports() {
     let (c, _) = comp("--- One track.\nfn t(id: i64) -> Track? = M.Track.where(.TrackId == id).all_cols().first()!;", 1);
     let m = &c.outputs[0].manifest;
-    assert!(m.contains("\"name\":\"t\"") && m.contains("\"kind\":\"one\"") && m.contains("\"doc\":\"One track.\""), "{m}");
-    assert!(m.contains("\"placeholder\":\"?1\""), "{m}");
-    assert!(m.contains("{\"name\":\"Composer\",\"type\":\"String<220>\",\"nullable\":true,\"max_len\":220}"), "{m}");
+    assert!(m.starts_with("{\n  \"yqlc\": "), "the manifest is indented, with keys in order:\n{m}");
+    let v: serde_json::Value = serde_json::from_str(m).unwrap();
+    let q = &v["queries"][0];
+    assert_eq!((q["name"].as_str(), q["kind"].as_str(), q["doc"].as_str()), (Some("t"), Some("one"), Some("One track.")));
+    assert_eq!(q["params"][0]["placeholder"], "?1");
+    let composer = q["columns"].as_array().unwrap().iter().find(|c| c["name"] == "Composer").unwrap();
+    assert_eq!(*composer, serde_json::json!({ "name": "Composer", "type": "String<220>", "nullable": true, "max_len": 220 }));
 }
 
 // ----- findings of the milestone-2 reviews ---------------------------------------------------

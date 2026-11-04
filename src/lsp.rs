@@ -109,6 +109,9 @@ pub struct Server {
     docs: HashMap<String, Doc>,
     enc: Encoding,
     out: Box<dyn Write>,
+    snippets: bool,
+    /// Introspected schemas by database file, with the modification time they were read at.
+    schemas: HashMap<PathBuf, (Option<std::time::SystemTime>, crate::schema::Schema)>,
 }
 
 fn severity(s: Severity) -> u8 {
@@ -121,7 +124,7 @@ fn severity(s: Severity) -> u8 {
 
 impl Server {
     pub fn new(out: Box<dyn Write>) -> Self {
-        Server { docs: HashMap::new(), enc: Encoding::Utf16, out }
+        Server { docs: HashMap::new(), enc: Encoding::Utf16, out, snippets: false, schemas: HashMap::new() }
     }
 
     fn send(&mut self, msg: Value) {
@@ -151,6 +154,7 @@ impl Server {
                     self.enc = Encoding::Utf8;
                 }
                 let enc = if self.enc == Encoding::Utf8 { "utf-8" } else { "utf-16" };
+                self.snippets = params["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"] == true;
                 self.reply(
                     &id,
                     json!({
@@ -159,6 +163,7 @@ impl Server {
                             "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": true } },
                             "codeActionProvider": { "codeActionKinds": ["quickfix"] },
                             "hoverProvider": true,
+                            "completionProvider": { "triggerCharacters": [".", "#", "("] },
                         },
                         "serverInfo": { "name": "yqlc", "version": crate::cli::VERSION },
                     }),
@@ -197,6 +202,10 @@ impl Server {
             }
             ("textDocument/codeAction", Some(id)) => {
                 let r = self.code_actions(params);
+                self.reply(&id, r);
+            }
+            ("textDocument/completion", Some(id)) => {
+                let r = self.completion(params);
                 self.reply(&id, r);
             }
             ("textDocument/hover", Some(id)) => {
@@ -261,11 +270,70 @@ impl Server {
         Value::Array(actions)
     }
 
-    fn hover(&self, params: &Value) -> Value {
-        let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
-        let Some(doc) = self.docs.get(uri) else { return Value::Null };
+    /// What the document declares, with schemas read through the cache.
+    fn ctx(&mut self, uri: &str) -> Option<crate::ide::Ctx> {
+        let text = self.docs.get(uri)?.text.clone();
+        let base_dir = uri_to_path(uri).and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
+        let schemas = &mut self.schemas;
+        Some(crate::ide::Ctx::new(&text, &mut |dialect, conn| {
+            if dialect != "sqlite" {
+                return None;
+            }
+            let path = base_dir.join(conn);
+            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if let Some((t, s)) = schemas.get(&path)
+                && *t == mtime
+            {
+                return Some(s.clone());
+            }
+            let s = crate::schema::introspect_sqlite(&path).ok()?;
+            schemas.insert(path, (mtime, s.clone()));
+            Some(s)
+        }))
+    }
+
+    fn completion(&mut self, params: &Value) -> Value {
+        use crate::ide::Kind;
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        let Some(ctx) = self.ctx(&uri) else { return json!([]) };
+        let Some(doc) = self.docs.get(&uri) else { return json!([]) };
+        let at = Lines::new(&doc.text, self.enc).offset(&params["position"]);
+        let items: Vec<Value> = crate::ide::complete(&doc.text, at, &ctx)
+            .into_iter()
+            .map(|it| {
+                let kind = match it.kind {
+                    Kind::Keyword | Kind::Directive => 14,
+                    Kind::Database => 9,
+                    Kind::Table => 22,
+                    Kind::Column => 5,
+                    Kind::Method => 2,
+                    Kind::Function => 3,
+                    Kind::Type => 7,
+                    Kind::Alias => 6,
+                    Kind::Lint => 21,
+                };
+                let mut v = json!({ "label": it.label, "kind": kind, "detail": it.detail });
+                if let Some(d) = it.doc {
+                    v["documentation"] = json!({ "kind": "markdown", "value": d });
+                }
+                if let (true, Some(s)) = (self.snippets, it.snippet) {
+                    v["insertText"] = json!(s);
+                    v["insertTextFormat"] = json!(2);
+                }
+                v
+            })
+            .collect();
+        Value::Array(items)
+    }
+
+    fn hover(&mut self, params: &Value) -> Value {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        let ctx = self.ctx(&uri);
+        let Some(doc) = self.docs.get(&uri) else { return Value::Null };
         let lines = Lines::new(&doc.text, self.enc);
         let at = lines.offset(&params["position"]);
+        // the meaning of the name under the cursor, then any diagnostic there
+        let info = ctx.as_ref().and_then(|c| crate::ide::hover(&doc.text, at, c));
         // the innermost diagnostic under the cursor
         let hit = doc.diags.iter().filter_map(|d| d.primary_span().map(|s| (d, s))).filter(|(_, s)| s.start <= at && at <= s.end).min_by_key(|(_, s)| s.end - s.start);
         if let Some((d, s)) = hit {
@@ -275,7 +343,13 @@ impl Server {
             if let Some(l) = long {
                 md.push_str(&format!("\n\n```text\n{l}\n```"));
             }
+            if let Some((_, i)) = &info {
+                md = format!("{i}\n\n---\n\n{md}");
+            }
             return json!({ "contents": { "kind": "markdown", "value": md }, "range": lines.range(&s) });
+        }
+        if let Some((s, i)) = info {
+            return json!({ "contents": { "kind": "markdown", "value": i }, "range": lines.range(&s) });
         }
         // a lint name or error code written in the source, e.g. in `#allow(cross_join, "…")`
         let bytes = doc.text.as_bytes();
