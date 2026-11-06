@@ -594,3 +594,67 @@ fn shadowed_builtins_need_an_allow() {
     let out = yqlc::render_human(&c, "t.yql", &src, false, false);
     assert!(out.contains("calls the fn `days` of this file"), "{out}");
 }
+
+// ----- findings of the date-safety review --------------------------------------------------------
+
+#[test]
+fn unchecked_dates_through_set_operations_lets_and_databases() {
+    let lint = "unchecked_date_format".to_string();
+    let db = temp_db(
+        "review",
+        "CREATE TABLE E (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d IS date(d)));
+         CREATE TABLE U (id INTEGER PRIMARY KEY, d DATE NOT NULL, eid INTEGER NOT NULL REFERENCES E(id));",
+    );
+    for body in [
+        // every part of a set operation counts, in any order
+        "let l = M.E.all_rows().select(.d).union(M.U.all_rows().select(.d));\nl.all_rows().select(.d.year() as y)!;",
+        "let l = M.E.all_rows().select(.d).union_all(M.U.all_rows().select(.d));\nlet l2 = l.all_rows().select(.d);\nl2.all_rows().select(.d.year() as y)!;",
+        // the step of a recursive `let` too
+        "let rec r = M.E.where(.id == 1).select(.id, .d).union_all(M.U.all_rows().join(r, (u, x) => u.eid == x.id).select((u, x) => (u.id + 100 as id, u.d)));\nr.all_rows().select(.d.year() as y)!;",
+    ] {
+        assert!(codes_on(&db, body).contains(&lint), "{body}");
+    }
+    // a `let` over a self-join of a checked table is checked
+    assert_eq!(codes_on(&db, "let l = M.E.all_rows().join(M.E, (a, b) => a.id == b.id).select((a, b) => (a.id, b.d));\nl.all_rows().select(.d.year() as y)!;"), Vec::<String>::new());
+    // a table of the same name in another database does not count
+    let other = temp_db("review_other", "CREATE TABLE U (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d IS date(d)));");
+    let body = format!("#G = sqlite(\"{other}\");\nlet l = M.U.all_rows().select(.d);\nl.all_rows().select(.d.year() as y)!;\nG.U.all_rows().select(.d)!;");
+    assert!(codes_on(&db, &body).contains(&lint));
+}
+
+#[test]
+fn only_exact_format_checks_count() {
+    let lint = "unchecked_date_format".to_string();
+    for (name, ddl) in [
+        ("or", "CREATE TABLE T (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d IS date(d) OR length(d) > 0));"),
+        ("comment", "CREATE TABLE T (id INTEGER PRIMARY KEY, d DATE NOT NULL -- TODO CHECK (d IS date(d))\n);"),
+        ("string", "CREATE TABLE T (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'check(d is date(d))', d DATE NOT NULL);"),
+        ("other_col", "CREATE TABLE T (id INTEGER PRIMARY KEY, d DATE NOT NULL, dd DATE NOT NULL CHECK (dd IS date(dd)));"),
+    ] {
+        let db = temp_db(&format!("exact_{name}"), ddl);
+        assert!(codes_on(&db, "M.T.all_rows().select(.d.year() as y)!;").contains(&lint), "{name}");
+    }
+    // a DateTime column suggests the right function
+    let c = compile(&format!("#M = sqlite(\"{}\");\nM.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.hour() as h)!;\n", chinook()), "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    assert!(c.diags.iter().any(|d| format!("{d:?}").contains("IS datetime(")));
+}
+
+#[test]
+fn literal_date_shifts_out_of_range_and_negated_params() {
+    for body in [
+        "M.Genre.where(.GenreId == 1).select((date\"9999-12-31\" + days(1)) as d)!;",
+        "M.Genre.where(.GenreId == 1).select((date\"0000-01-01\" - days(1)) as d)!;",
+        "M.Genre.where(.GenreId == 1).select((datetime\"9999-12-31T23:59:59\" + seconds(1)) as d)!;",
+        "M.Genre.where(.GenreId == 1).select((date\"9999-01-31\" + months(12)) as d)!;",
+    ] {
+        assert!(codes(body).contains(&"E0313".to_string()), "{body}");
+    }
+    assert_eq!(codes("M.Genre.where(.GenreId == 1).select((date\"9999-01-31\" + months(11)) as d, (date\"2024-01-31\" - years(2024)) as e)!;"), Vec::<String>::new());
+    // `-n` is a parameter count as well: a range, and a non-null result
+    let (c, _) = comp("fn f(n: i64) = M.Invoice.where(.InvoiceId == 1).select((.InvoiceDate + days(-n)) as d).first()!;", 1);
+    let v: serde_json::Value = serde_json::from_str(&c.outputs[0].manifest).unwrap();
+    assert_eq!(v["queries"][0]["params"][0]["max"].as_i64(), Some(3_652_425));
+    assert_eq!(v["queries"][0]["columns"][0]["nullable"], false);
+    // built-ins that are planned can't be taken over either
+    assert!(codes("fn raw(n: i64) = n + 1;\nM.Genre.where(.GenreId == raw(1)).select(.Name)!;").contains(&"shadowed_builtin".to_string()));
+}

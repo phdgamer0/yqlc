@@ -2984,7 +2984,9 @@ functions (§8.10) compile to them, and a few of their rules show through:
 - **Years 0000 to 9999.** Outside them SQLite's date functions return NULL. A constant shift that
   leaves the range, like `+ years(10000)`, is E0313. A parameter count gets `min`/`max` in the
   manifest (§17.4) for the application to check, and a count computed any other way (from a column,
-  `n * 7`) makes the result nullable: `.InvoiceDate + days(.CustomerId)` is `DateTime?`.
+  `n * 7`) makes the result nullable: `.InvoiceDate + days(.CustomerId)` is `DateTime?`. The range
+  bounds the shift, not the result: a stored date close to 9999-12-31 shifted forward still gives
+  NULL, like an integer overflow.
 - **Stored text must be canonical.** A date column without a CHECK on its format raises
   `unchecked_date_format` when a date function reads it (§8.10).
 - **Parts of a date are `i32`.** `.year()` and the other parts return `i32`, so a comparison needs

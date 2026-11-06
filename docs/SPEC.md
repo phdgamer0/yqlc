@@ -1123,15 +1123,20 @@ These rules were not spelled out above and were fixed while implementing the SQL
   - On SQLite, results of `DateTime` arithmetic have whole seconds (fractions are dropped).
   - Month and year arithmetic follows SQLite: the day overflows into the next month
     (`date"2024-01-31" + months(1)` is `2024-03-02`).
-  - SQLite's dates span the years 0000–9999. A constant count that leaves that range is E0313. A
-    parameter count gets `min`/`max` in the manifest (bindings must check them). Any other
-    non-constant count (a column, `n * 7`) makes the result nullable.
+  - SQLite's dates span the years 0000–9999. A constant count larger than that span, or a literal
+    date shifted out of it, is E0313. A parameter count (`n` or `-n`) gets `min`/`max` in the
+    manifest (bindings must check them), and any other non-constant count (a column, `n * 7`) makes
+    the result nullable. The range bounds the shift, not its result: a stored date near 0000-01-01
+    or 9999-12-31 can still be shifted out of range and give NULL, like integer overflow (§16).
 - **Checked formats.** Date functions parse the stored text, and SQLite returns NULL for any other
   format than the canonical one, which a non-null type would hide. So a date function on a column
   needs a CHECK on the column's format: introspection recognizes `CHECK (c IS date(c))` (or `=`, and
   `datetime` / `time`), and `create table` writes it for every date column (§20). Without one, the
   deny-by-default lint `unchecked_date_format` fires; `#allow(unchecked_date_format, "<why>");` states
-  that the stored dates are canonical. Columns of `let`s and set operations inherit the property of
+  that the stored dates are canonical. Only a constraint that is exactly that comparison counts
+  (one that adds `OR …` does not enforce the format); comments and string literals are ignored.
+  Date-typed fn parameters are not checked in SQL: the manifest's type states the format, and
+  bindings must send canonical text. Columns of `let`s and set operations inherit the property of
   the columns they come from. Literals, `now()`, `today()`, date-function results and parameters
   (whose format the manifest's type states) are canonical.
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
