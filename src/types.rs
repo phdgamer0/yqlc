@@ -94,6 +94,32 @@ impl fmt::Display for Base {
     }
 }
 
+impl Ty {
+    /// Reads a type written by `Display` (`String<200>?`, `i64` …), as `let view` records them.
+    pub fn parse(s: &str) -> Option<Ty> {
+        let (s, nullable) = match s.strip_suffix('?') {
+            Some(b) => (b, true),
+            None => (s, false),
+        };
+        let base = match s {
+            "i32" => Base::I32,
+            "i64" => Base::I64,
+            "f64" => Base::F64,
+            "Decimal" => Base::Decimal,
+            "bool" => Base::Bool,
+            "String" => Base::Str(None),
+            "Date" => Base::Date,
+            "Time" => Base::Time,
+            "DateTime" => Base::DateTime,
+            "Bytes" => Base::Bytes,
+            "Uuid" => Base::Uuid,
+            "Json" => Base::Json,
+            _ => Base::Str(Some(s.strip_prefix("String<")?.strip_suffix('>')?.parse().ok()?)),
+        };
+        Some(Ty { base, nullable })
+    }
+}
+
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}{}", self.base, if self.nullable { "?" } else { "" })

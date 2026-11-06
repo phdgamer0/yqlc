@@ -201,6 +201,10 @@ pub struct Checker<'p, 'l> {
     param_ranges: HashMap<usize, i64>,
     /// The file-wide level of `unenforced_types`, known before any item is checked.
     file_trust: Option<crate::diag::Level>,
+    /// `let view` / `let temp` names: database, item index, definition.
+    views: HashMap<String, (String, usize, Span)>,
+    /// The statement of the `let view` / `let temp` just checked.
+    pending_view: Option<Stmt>,
     /// Only `outer[outer_visible..]` may be referred to (alias and fn bodies cannot see their caller's rows).
     outer_visible: usize,
     /// Number of references to enclosing rows so far, to tell correlated subqueries apart.
@@ -314,6 +318,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             outer: Vec::new(),
             param_ranges: HashMap::new(),
             file_trust: None,
+            views: HashMap::new(),
+            pending_view: None,
             outer_visible: 0,
             outer_hits: 0,
             unresolved: std::collections::HashSet::new(),
@@ -454,7 +460,12 @@ impl<'p, 'l> Checker<'p, 'l> {
                 },
                 ItemKind::Tx { db, stmts: body, close } => self.tx_item(i, db, body, close, &mut stmts),
                 ItemKind::Threshold { level, metric, value, value_span } => self.threshold_item(level, metric, value, value_span),
-                ItemKind::Let { name, value, rec } => self.let_item(i, name, value, *rec),
+                ItemKind::Let { name, value, rec, life } => {
+                    self.let_item(i, name, value, *rec, *life);
+                    if let Some(s) = self.pending_view.take() {
+                        stmts.push(s);
+                    }
+                }
                 ItemKind::Impact { on } => {
                     if self.impact.is_some() {
                         self.emit(Diagnostic::error("E0338", "`#impact` is set more than once").primary(item.span.clone(), "second `#impact`").help("keep one `#impact on;` or `#impact off;`"));
@@ -949,10 +960,10 @@ impl<'p, 'l> Checker<'p, 'l> {
 
     /// `let name = query;` and `let rec name = base.union_all(step);`: a named query (CTE), usable
     /// like a read-only table by later statements.
-    fn let_item(&mut self, index: usize, name: &Ident, value: &'p Expr, rec: bool) {
+    fn let_item(&mut self, index: usize, name: &Ident, value: &'p Expr, rec: bool, life: LetLife) {
         let before = self.diags.len();
-        self.let_inner(index, name, value, rec);
-        if !self.ctes.contains_key(&name.name) && self.global_span(&name.name).is_none() {
+        self.let_inner(index, name, value, rec, life);
+        if !self.ctes.contains_key(&name.name) && !self.views.contains_key(&name.name) && self.global_span(&name.name).is_none() {
             // the `let` failed: later uses of its name are follow-on errors and stay quiet, but
             // the failure itself must have been reported
             self.ensure_error(before, &(name.span.start..value.span.end));
@@ -960,7 +971,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
     }
 
-    fn let_inner(&mut self, index: usize, name: &Ident, value: &'p Expr, rec: bool) {
+    fn let_inner(&mut self, index: usize, name: &Ident, value: &'p Expr, rec: bool, life: LetLife) {
         if self.duplicate_name(name) {
             return;
         }
@@ -988,6 +999,16 @@ impl<'p, 'l> Checker<'p, 'l> {
                     .primary(name.span.clone(), "in SQL this name would hide the table")
                     .help("choose a different name"),
             );
+            return;
+        }
+        if life != LetLife::Cte {
+            // a view: a schema change, run by the script; later statements read it like a table
+            self.used_ctes = deps;
+            let ctes = self.take_ctes();
+            let ddl = Ddl::CreateView { name: name.name.clone(), select: Box::new(base), temp: life == LetLife::Temp, ctes };
+            self.apply_ddl(&db, &ddl);
+            self.views.insert(name.name.clone(), (db.clone(), index, name.span.clone()));
+            self.pending_view = Some(Stmt { db, kind: StmtKind::Ddl(ddl), item: index, span: name.span.start..value.span.end, export: None, tx: None, one: false, ctes: Vec::new() });
             return;
         }
         let table = |sel: &Select| {
@@ -1709,6 +1730,21 @@ impl<'p, 'l> Checker<'p, 'l> {
             }
             return Self::at_use_site(v, &id.name, &id.span);
         }
+        if let Some((db, index, span)) = self.views.get(&id.name).cloned() {
+            if index >= self.visible {
+                self.emit(Diagnostic::error("E0203", format!("`{}` is used before it is defined", id.name)).primary(id.span.clone(), "used here").secondary(span, "defined later here"));
+                return Val::Error;
+            }
+            let Some(table) = self.dbs.get(&db).and_then(|d| d.tables.as_ref()?.get(&id.name).cloned()) else {
+                // dropped by a later change
+                self.emit(Diagnostic::error("E0201", format!("the view `{}` no longer exists here", id.name)).primary(id.span.clone(), "dropped earlier in the script").secondary(span, "created here"));
+                return Val::Error;
+            };
+            if !self.temp_view_ok(&table, &id.span) {
+                return Val::Error;
+            }
+            return Val::Table { db, table, span: id.span.clone() };
+        }
         if let Some(c) = self.ctes.get(&id.name) {
             c.used.set(true);
             if c.index >= self.visible {
@@ -1792,6 +1828,21 @@ impl<'p, 'l> Checker<'p, 'l> {
         // CASE drops the column's collation; comparisons, ordering and grouping need it
         let collate = Some(c.collation.clone());
         texpr(TKind::guard(col, check, format!("{}.{} holds a value that is not {}", src.table.name, c.name, c.ty.base), collate), ty, sp)
+    }
+
+    /// A `let temp` view exists only on the connection that runs the script; an exported fn runs
+    /// on the application's connection, where it does not exist.
+    fn temp_view_ok(&mut self, t: &Table, sp: &Span) -> bool {
+        if !t.temp_view || !self.exporting {
+            return true;
+        }
+        self.emit(
+            Diagnostic::error("E0349", format!("an exported fn cannot read `let temp {}`", t.name))
+                .primary(sp.clone(), "a temporary view")
+                .note("a TEMP VIEW exists only on the connection that runs the script, and the application runs exported fns on its own connection")
+                .help(format!("make it permanent with `let view {} = …!;`", t.name)),
+        );
+        false
     }
 
     /// The file states that its data has the declared types: `#allow(unenforced_types, "…")`.
@@ -1968,6 +2019,11 @@ impl<'p, 'l> Checker<'p, 'l> {
                                 .note("SQLite rewrites or invalidates views when the tables they read change")
                                 .help("run the schema changes first; then the view's new columns are read from the database"),
                         );
+                        Val::Error
+                    }
+                    Some(t) if t.temp_view && self.exporting => {
+                        let t = t.clone();
+                        self.temp_view_ok(&t, &e.span);
                         Val::Error
                     }
                     Some(t) => Val::Table { db, table: t.clone(), span: e.span.clone() },
