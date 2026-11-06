@@ -151,3 +151,58 @@ fn level_one_does_none_of_this() {
     assert!(sql.contains("LEFT JOIN") && sql.contains("DISTINCT"), "{sql}");
     assert!(notes.is_empty());
 }
+
+// ----- findings of the -O2 review ----------------------------------------------------------------
+
+#[test]
+fn collations_of_other_text_types_and_casts_keep_the_join() {
+    // a NOCASE Uuid column on the left compares the BINARY key without case: two matches
+    let db = temp_db(
+        "uuid",
+        "CREATE TABLE Customer (id UUID PRIMARY KEY NOT NULL, name TEXT NOT NULL);
+         CREATE TABLE Orders (id INTEGER PRIMARY KEY, customer UUID NOT NULL COLLATE NOCASE REFERENCES Customer(id));
+         INSERT INTO Customer VALUES ('a0000000-0000-0000-0000-000000000000', 'x'), ('A0000000-0000-0000-0000-000000000000', 'y');
+         INSERT INTO Orders VALUES (1, 'a0000000-0000-0000-0000-000000000000');",
+    );
+    let (sql, _) = o2(&db, "M.Orders.all_rows().left_join(M.Customer).select(.Orders.id)!;");
+    assert!(sql.contains("LEFT JOIN"), "{sql}");
+    // a CAST keeps the column's collation
+    let db = temp_db(
+        "cast",
+        "CREATE TABLE U (id INTEGER PRIMARY KEY, u UUID NOT NULL COLLATE NOCASE);
+         INSERT INTO U VALUES (1, 'a0000000-0000-0000-0000-000000000000');
+         CREATE TABLE S (id INTEGER PRIMARY KEY, s TEXT NOT NULL UNIQUE);
+         INSERT INTO S VALUES (1, 'a0000000-0000-0000-0000-000000000000'), (2, 'A0000000-0000-0000-0000-000000000000');",
+    );
+    let (sql, _) = o2(&db, "M.U.all_rows().left_join(M.S, (l, r) => String(l.u) == r.s).select((l, r) => l.id)!;");
+    assert!(sql.contains("LEFT JOIN"), "{sql}");
+}
+
+#[test]
+fn text_keys_of_tables_with_collations_are_not_trusted() {
+    for (name, ddl) in [
+        ("pk", "CREATE TABLE P (k TEXT NOT NULL COLLATE NOCASE, v INTEGER NOT NULL, PRIMARY KEY (k COLLATE BINARY)); INSERT INTO P VALUES ('x', 1), ('X', 1);"),
+        ("idx", "CREATE TABLE P (k TEXT NOT NULL COLLATE NOCASE, v INTEGER NOT NULL); CREATE UNIQUE INDEX pk ON P (k COLLATE BINARY); INSERT INTO P VALUES ('x', 1), ('X', 1);"),
+    ] {
+        let db = temp_db(name, &format!("{ddl} CREATE TABLE L (id INTEGER PRIMARY KEY, s TEXT NOT NULL); INSERT INTO L VALUES (1, 'x');"));
+        let (sql, _) = o2(&db, "M.P.all_rows().select(.k, .v).distinct()!;");
+        assert!(sql.contains("DISTINCT"), "{name}: {sql}");
+        let (sql, _) = o2(&db, "M.L.all_rows().left_join(M.P, (l, p) => p.k == l.s).select((l, p) => l.id)!;");
+        assert!(sql.contains("LEFT JOIN"), "{name}: {sql}");
+    }
+}
+
+#[test]
+fn unordered_limits_are_left_alone() {
+    let db = chinook();
+    for body in [
+        "M.Track.all_rows().left_join(M.Album).select(.Track.GenreId).limit(5).offset(3000)!;",
+        "let d = M.Track.all_rows().select(.TrackId, .Name, .GenreId).limit(5).offset(3000);\nd.all_rows().select(.GenreId)!;",
+    ] {
+        let (_, notes) = o2(&db, body);
+        assert!(notes.is_empty(), "{body}: {notes:?}");
+    }
+    // with an order, the rows are determined and the rewrite is safe
+    let (_, notes) = o2(&db, "M.Track.all_rows().left_join(M.Album).order_by(.Track.TrackId).select(.Track.GenreId).limit(5).offset(3000)!;");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+}

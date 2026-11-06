@@ -1839,6 +1839,14 @@ impl<'p> Checker<'p, '_> {
 /// A query source in the IR, with the table's unique keys for the optimizer.
 fn ir_from(s: &Source) -> From {
     let t = &s.table;
-    let keys = t.unique_keys.iter().map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable)))).collect();
+    // a text key is only used when no collation is declared: a NOCASE column with a BINARY key
+    // compares (and de-duplicates) differently from what the key guarantees
+    let text = |c: &str| t.column(c).is_none_or(|c| crate::optimizer::stored_as_text(&c.ty.base));
+    let keys = t
+        .unique_keys
+        .iter()
+        .filter(|k| !t.has_collate || !k.iter().any(|c| text(c)))
+        .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
+        .collect();
     From { table: t.name.clone(), alias: s.alias.clone(), keys }
 }

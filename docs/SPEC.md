@@ -776,9 +776,13 @@ Invariants:
   `let rec`. Writes are left alone.
 - Join elimination: a `left_join` none of whose columns are used anywhere (projection, filters,
   grouping, ordering, other joins, subqueries) is removed when its condition fixes every column of a
-  unique key of the joined table with `=` conjuncts. For text keys, the key column must be the left
-  operand or the other side must not be a column, because SQLite compares with the left column's
-  collation and keys are BINARY.
+  unique key of the joined table with `=` conjuncts. Collations: for values stored as text (strings,
+  dates, `Uuid`, `Json`), the key column must be the left operand, or the other side must not carry a
+  collation (a column, also through `CAST` or a unary operator), because SQLite compares with the
+  left column's collation and keys are BINARY. Text keys of a table whose SQL declares any `COLLATE`
+  are not used at all (the compiler does not track column collations).
+- No `-O2` rewrite touches a select with `.limit` / `.offset` but no `.order_by`: which rows it
+  keeps depends on the plan, and the rows must be the same at every level.
 - An inner join is never removed on SQLite: foreign keys are enforced only on connections with
   `PRAGMA foreign_keys = ON`, so an FK does not guarantee a match.
 - `.distinct()` is removed when the projection includes, as bare columns, a NOT NULL unique key
