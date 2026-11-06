@@ -610,7 +610,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
 | `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
-| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged) |
+| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce) |
 | `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
@@ -631,7 +631,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | Lint | Default | Fires on |
 |---|---|---|
 | `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` / `unused_fn` | warn | unused bindings, databases and fns |
-| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL, when its text can reach a result column or be written into a `String<N>` column without a `CHECK (length(c) <= N)` (tables made with `create table` have one). Used only in filters, a longer value just fails to match |
+| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL, when its text can reach a result column or be written into a `String<N>` column without a `CHECK (length(c) <= N)` (tables made with `create table` have one). Used only in filters or conditions, a longer value just fails to match; `.truncate(n)` and `.substr` with a literal length bound it. SQLite's `length()` stops at a NUL character, so a CHECK on it does not bound text containing NUL |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
 | `unchecked_date_format` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |

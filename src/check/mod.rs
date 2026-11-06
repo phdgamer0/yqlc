@@ -29,6 +29,24 @@ fn cte_dates_checked(sel: &Select, i: usize) -> bool {
     std::iter::once(sel).chain(sel.compound.iter().map(|(_, s)| s)).all(|s| s.cols.get(i).is_none_or(|c| Checker::unchecked_date_column(&c.expr).is_none()))
 }
 
+/// Whether the text of parameter `i` can become (part of) the value of `e`: through `++`, `??`,
+/// the result branches of `if` / `match`, case mapping, trimming, `.repeat`, `min` / `max` and
+/// window functions. Comparisons, lengths and conditions only use it, and `.truncate(n)` and
+/// `.substr` with a literal length bound it by construction.
+fn param_text_flows(e: &TExpr, i: usize) -> bool {
+    match &e.kind {
+        TKind::Param { index, .. } => *index == i,
+        TKind::Binary { op: BinOp::Concat | BinOp::Coalesce, lhs, rhs } => param_text_flows(lhs, i) || param_text_flows(rhs, i),
+        TKind::Case { whens, otherwise, .. } => whens.iter().any(|(_, v)| param_text_flows(v, i)) || otherwise.as_ref().is_some_and(|o| param_text_flows(o, i)),
+        TKind::Func { func: Func::Lower | Func::Upper | Func::Trim | Func::Greatest | Func::Least | Func::Repeat, args } => args.iter().any(|a| param_text_flows(a, i)),
+        TKind::Func { func: Func::Substr, args } => !matches!(args[2].kind, TKind::Int(_)) && param_text_flows(&args[0], i),
+        TKind::Agg { arg: Some(a), .. } => param_text_flows(a, i),
+        TKind::Window(w) => w.args.iter().any(|a| param_text_flows(a, i)),
+        TKind::Cast { expr, .. } => param_text_flows(expr, i),
+        _ => false,
+    }
+}
+
 /// Loads the schema for `#Name = dialect("conn")`.
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
@@ -817,21 +835,25 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// column without a length CHECK: only then does a value longer than its `String<N>` matter.
     /// In filters, a longer value only fails to match.
     fn param_text_escapes(&self, db: &str, kind: &StmtKind, i: usize) -> bool {
-        let text_with_param = |e: &TExpr| e.ty.base.is_str() && e.has_param_index(i);
+        // only text with a declared length claims something a longer parameter could break
+        let text_with_param = |e: &TExpr| matches!(e.ty.base, Base::Str(Some(_))) && param_text_flows(e, i);
         let table = |name: &str| self.dbs.get(db).and_then(|d| d.tables.as_ref()?.get(name).cloned());
         let unchecked = |t: &Option<Rc<Table>>, col: &str| t.as_ref().and_then(|t| t.column(col).map(|c| matches!(c.ty.base, Base::Str(Some(_))) && !c.length_checked)).unwrap_or(true);
         let outputs = |cols: &[OutCol]| cols.iter().any(|c| text_with_param(&c.expr));
+        // the parts of a set operation whose rows reach the result (`except` only removes rows)
+        let parts = |s: &Select| -> Vec<Vec<OutCol>> { std::iter::once(s.cols.clone()).chain(s.compound.iter().filter(|(op, _)| *op != SetOp::Except).map(|(_, p)| p.cols.clone())).collect() };
+        let query_outputs = |s: &Select| parts(s).iter().any(|cols| outputs(cols));
         // a `let`'s columns may reach the result through the query that reads it
-        if self.used_ctes.iter().filter_map(|n| self.ctes.get(n)).any(|c| outputs(&c.select.cols) || c.select.compound.iter().any(|(_, p)| outputs(&p.cols))) {
+        if self.used_ctes.iter().filter_map(|n| self.ctes.get(n)).any(|c| query_outputs(&c.select)) {
             return true;
         }
         match kind {
-            StmtKind::Select(s) => outputs(&s.cols) || s.compound.iter().any(|(_, p)| outputs(&p.cols)),
+            StmtKind::Select(s) => query_outputs(s),
             StmtKind::Insert(ins) => {
                 let t = table(&ins.table);
                 let written = match &ins.source {
                     InsertSource::Values(rows) => rows.iter().any(|r| r.iter().zip(&ins.cols).any(|(e, c)| text_with_param(e) && unchecked(&t, c))),
-                    InsertSource::Query(q) => q.cols.iter().zip(&ins.cols).any(|(e, c)| text_with_param(&e.expr) && unchecked(&t, c)),
+                    InsertSource::Query(q) => parts(q).iter().any(|cols| cols.iter().zip(&ins.cols).any(|(e, c)| text_with_param(&e.expr) && unchecked(&t, c))),
                 };
                 let upsert = match &ins.conflict {
                     Some(Conflict { action: ConflictAction::Update(sets), .. }) => sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)),

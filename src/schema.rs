@@ -448,8 +448,21 @@ fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
             }
             i += 1;
         }
+        // a quoted identifier (or a double-quoted string, which SQLite also accepts) keeps its
+        // text without the quotes, but is not code: no constraint starts inside it
+        else if matches!(c, '"' | '`' | '[') {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < cs.len() && cs[i] != close {
+                if !cs[i].is_whitespace() {
+                    push(&mut out, &mut in_str, cs[i], true);
+                }
+                i += 1;
+            }
+            i += 1;
+        }
         else {
-            if !(c.is_whitespace() || matches!(c, '"' | '`' | '[' | ']')) {
+            if !c.is_whitespace() {
                 push(&mut out, &mut in_str, c, false);
             }
             i += 1;
