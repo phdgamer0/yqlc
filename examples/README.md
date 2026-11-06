@@ -30,7 +30,7 @@ of them and runs the SQL they produce on Chinook (programs that write run on a p
 | [16_templates.yql](16_templates.yql) | Unfired fns as templates, `Query<T>` parameters and composition |
 | [17_exported_reads.yql](17_exported_reads.yql) | Exported queries (`:one`, `:many`), return types, parameter limits and offsets |
 | [18_exported_writes.yql](18_exported_writes.yql) | Exported writes (`:exec`, `:execrows`, `:one`, `:many`) |
-| [19_string_params.yql](19_string_params.yql) | `String<N>` parameters, `unguarded_length`, length arithmetic under `++` |
+| [19_string_params.yql](19_string_params.yql) | `String<N>` parameters, their runtime length check, length arithmetic under `++` |
 | [20_if_case.yql](20_if_case.yql) | `if` / `else if` / `else` as CASE expressions |
 | [21_match.yql](21_match.yql) | `match` on numbers, strings and booleans |
 | [22_dynamic_sort.yql](22_dynamic_sort.yql) | Run-time sort order through `match` / `if` instead of dynamic SQL |

@@ -33,7 +33,7 @@ Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check/` (types, safety ru
 6. `alias` is inline substitution with no SQL. `let` becomes a CTE, and `let rec` a recursive CTE.
 7. `fn f(x: i64) = expr;` or `fn f(x: i64) -> T { …; q! }`. A fired fn is an exported prepared statement. An unfired fn returns a `Query<T>` and is inlined.
 8. Types: `i32 i64 f64 bool String<N> String Decimal Date Time DateTime Bytes Uuid Json`, `T?`, `Query<T>`, table row types (`Track`), and structural records `type X = { a: T, … };`.
-   `String<N>` is length-checked: a too-long literal is a compile error, lengths add under `++`, narrowing requires `.truncate(n)`, and `String<N>` fn params get a manifest entry plus a SQL guard where the dialect allows it.
+   `String<N>` is length-checked: a too-long literal is a compile error, lengths add under `++`, narrowing requires `.truncate(n)`, and `String<N>` fn params get a manifest entry, and every value the database does not enforce (fn params, columns without type CHECKs) is checked at run time by a SQL guard (SPEC §22).
 9. **Always strict**: no implicit conversions at all, not even i64 to f64. Casts use constructors (`f64(x)`). `as` is used only for aliases.
 10. Nulls: `T?`, handled only with `??`, `.is_null()`, and `.is_some()`. There is **no unwrap**. The only exception: `==` between bare columns inside a join's ON condition allows `T?`.
 11. Literals: `18` i64, `18i32`, `1.5` f64, `0.99d` Decimal, `date"…"`, `datetime"…"`, `uuid"…"`, `b"…"`.

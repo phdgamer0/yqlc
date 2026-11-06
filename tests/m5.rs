@@ -18,7 +18,7 @@ fn fresh_db() -> PathBuf {
 }
 
 fn comp_on(db: &Path, body: &str) -> (Compiled, String) {
-    let src = format!("#M = sqlite(\"{}\");\n{body}\n", db.display());
+    let src = format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n", db.display());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     (c, src)
 }

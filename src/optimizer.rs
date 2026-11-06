@@ -221,16 +221,16 @@ fn push_into_grouped_ctes(s: &mut Stmt, log: &mut Log) {
         }
         let cols = s.ctes[i].select.cols.clone();
         let keys = s.ctes[i].select.group_by.clone();
-        let collate = s.ctes[i].select.from.collate || s.ctes[i].select.joins.iter().any(|j| j.source.collate);
+        let sources: Vec<From> = std::iter::once(s.ctes[i].select.from.clone()).chain(s.ctes[i].select.joins.iter().map(|j| j.source.clone())).collect();
         let Some(outer) = main_select(s) else { return };
         if outer.from.table != name || !outer.compound.is_empty() || !joins_keep_main_rows(outer) {
             continue;
         }
         let alias = outer.from.alias.clone();
-        // columns of the `let` that are group keys. With a collation declared, a text key's group may
-        // hold values that a BINARY comparison (`starts_with`, `++` …) tells apart, so a filter on it
-        // is not a filter on groups.
-        let key_cols: Vec<&str> = cols.iter().filter(|c| keys.iter().any(|k| k.same(&c.expr)) && !(collate && stored_as_text(&c.expr.ty.base))).map(|c| c.name.as_str()).collect();
+        // columns of the `let` that are group keys. A key with another collation than BINARY groups
+        // values that a BINARY comparison (`starts_with`, `++` …) tells apart, so a filter on it is
+        // not a filter on groups.
+        let key_cols: Vec<&str> = cols.iter().filter(|c| keys.iter().any(|k| k.same(&c.expr)) && (!stored_as_text(&c.expr.ty.base) || expr_collation(&c.expr, &sources) == "BINARY")).map(|c| c.name.as_str()).collect();
         let movable = |w: &TExpr| -> bool {
             fn only_keys(e: &TExpr, alias: &str, keys: &[&str]) -> bool {
                 match &e.kind {
@@ -286,7 +286,7 @@ fn in_to_exists(e: &mut TExpr, log: &mut Log) {
     }
     let mut sel = (**select).clone();
     let col = sel.cols[0].expr.clone();
-    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone(), unchecked_date: false };
+    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone() };
     sel.wheres.push(eq);
     sel.distinct = false;
     log.push((e.span.clone(), "rewrote `.in(subquery)` as EXISTS: the column is never NULL, and EXISTS stops at the first match".to_string()));
@@ -353,6 +353,16 @@ fn conjuncts(e: &TExpr) -> Vec<&TExpr> {
     }
 }
 
+/// The collation SQLite gives `e`: a column's own (through guards and casts), else BINARY.
+fn expr_collation<'a>(e: &'a TExpr, sources: &'a [From]) -> &'a str {
+    match &e.kind {
+        TKind::Guard { how, .. } if how.collate.is_some() => how.collate.as_deref().unwrap_or("BINARY"),
+        TKind::Guard { expr, .. } | TKind::Cast { expr, .. } => expr_collation(expr, sources),
+        TKind::Column { table, name } => sources.iter().find(|s| s.alias == *table).map_or("BINARY", |s| s.collation(name)),
+        _ => "BINARY",
+    }
+}
+
 /// Values SQLite stores and compares as text, so a collation applies to them.
 pub fn stored_as_text(b: &crate::types::Base) -> bool {
     use crate::types::Base;
@@ -363,7 +373,8 @@ pub fn stored_as_text(b: &crate::types::Base) -> bool {
 fn carries_collation(e: &TExpr) -> bool {
     match &e.kind {
         TKind::Column { .. } => true,
-        TKind::Cast { expr, .. } | TKind::Unary { expr, .. } => carries_collation(expr),
+        TKind::Guard { how, .. } if how.collate.is_some() => true,
+        TKind::Cast { expr, .. } | TKind::Unary { expr, .. } | TKind::Guard { expr, .. } => carries_collation(expr),
         _ => false,
     }
 }
@@ -372,18 +383,20 @@ fn carries_collation(e: &TExpr) -> bool {
 /// where `x` does not depend on `alias`. SQLite compares text with the collation of the left
 /// operand when it is a column, so for text `alias.c` must be on the left, or `x` must not be a
 /// column (the key is BINARY; another collation could match several rows).
-fn pinned_columns<'a>(on: &'a TExpr, alias: &str) -> Vec<&'a str> {
+fn pinned_columns<'a>(on: &'a TExpr, alias: &str, sources: &[From]) -> Vec<&'a str> {
     conjuncts(on)
         .into_iter()
         .filter_map(|c| {
             let TKind::Binary { op: BinOp::Eq, lhs, rhs } = &c.kind else { return None };
-            let col = |e: &'a TExpr| match &e.kind {
+            let col = |e: &'a TExpr| match &e.unguarded().kind {
                 TKind::Column { table, name } if table == alias => Some(name.as_str()),
                 _ => None,
             };
+            // the key is BINARY; with the key on the right, a column on the left decides
+            let binary_left = |l: &TExpr| !stored_as_text(&l.ty.base) || !carries_collation(l) || expr_collation(l, sources) == "BINARY";
             match (col(lhs), col(rhs)) {
                 (Some(n), None) if !mentions(rhs, alias) => Some(n),
-                (None, Some(n)) if !mentions(lhs, alias) && !(stored_as_text(&rhs.ty.base) && carries_collation(lhs)) => Some(n),
+                (None, Some(n)) if !mentions(lhs, alias) && binary_left(lhs) => Some(n),
                 _ => None,
             }
         })
@@ -411,7 +424,8 @@ fn eliminate_left_joins(sel: &mut Select, log: &mut Log) {
         }
         let alias = j.source.alias.as_str();
         let Some(on) = &j.on else { continue };
-        let pinned = pinned_columns(on, alias);
+        let sources: Vec<From> = std::iter::once(sel.from.clone()).chain(sel.joins.iter().map(|j| j.source.clone())).collect();
+        let pinned = pinned_columns(on, alias, &sources);
         if !j.source.keys.iter().any(|(k, _)| k.iter().all(|c| pinned.contains(&c.as_str()))) {
             continue;
         }
@@ -435,7 +449,7 @@ fn drop_distinct(sel: &mut Select, log: &mut Log) {
     let selected: Vec<(&str, &str)> = sel
         .cols
         .iter()
-        .filter_map(|c| match &c.expr.kind {
+        .filter_map(|c| match &c.expr.unguarded().kind {
             TKind::Column { table, name } => Some((table.as_str(), name.as_str())),
             _ => None,
         })
@@ -572,6 +586,7 @@ fn simplify(e: &mut TExpr, log: &mut Log) {
         }
         TKind::Agg { arg: Some(a), .. } => rec(a),
         TKind::Window(w) => w.exprs_mut().for_each(rec),
+        TKind::Guard { expr: inner, .. } => rec(inner),
         TKind::Case { scrutinee, whens, otherwise } => {
             if let Some(x) = scrutinee {
                 rec(x);
@@ -637,17 +652,17 @@ mod tests {
     use crate::types::{Base, Ty};
 
     fn int(v: i64) -> TExpr {
-        TExpr { kind: TKind::Int(v), ty: Ty::new(Base::I64), span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Int(v), ty: Ty::new(Base::I64), span: 0..0 }
     }
     fn b(v: bool) -> TExpr {
-        TExpr { kind: TKind::Bool(v), ty: Ty::bool(), span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Bool(v), ty: Ty::bool(), span: 0..0 }
     }
     fn col() -> TExpr {
-        TExpr { kind: TKind::Column { table: "T".into(), name: "c".into() }, ty: Ty::bool(), span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Column { table: "T".into(), name: "c".into() }, ty: Ty::bool(), span: 0..0 }
     }
     fn bin(op: BinOp, l: TExpr, r: TExpr) -> TExpr {
         let ty = l.ty.clone();
-        TExpr { kind: TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, span: 0..0 }
     }
 
     #[test]
@@ -675,7 +690,7 @@ mod tests {
         let mut e = bin(BinOp::Or, col(), b(true));
         expr(&mut e);
         assert_eq!(e.kind, TKind::Bool(true));
-        let mut e = TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(col()) }, ty: Ty::bool(), span: 0..0, unchecked_date: false }) }, ty: Ty::bool(), span: 0..0, unchecked_date: false };
+        let mut e = TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(col()) }, ty: Ty::bool(), span: 0..0 }) }, ty: Ty::bool(), span: 0..0 };
         expr(&mut e);
         assert_eq!(e.kind, col().kind);
     }

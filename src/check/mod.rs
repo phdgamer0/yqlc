@@ -23,30 +23,6 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Whether output column `i` of a query (every part of a set operation) holds only date text in
-/// the canonical format.
-fn cte_dates_checked(sel: &Select, i: usize) -> bool {
-    std::iter::once(sel).chain(sel.compound.iter().map(|(_, s)| s)).all(|s| s.cols.get(i).is_none_or(|c| Checker::unchecked_date_column(&c.expr).is_none()))
-}
-
-/// Whether the text of parameter `i` can become (part of) the value of `e`: through `++`, `??`,
-/// the result branches of `if` / `match`, case mapping, trimming, `.repeat`, `min` / `max` and
-/// window functions. Comparisons, lengths and conditions only use it, and `.truncate(n)` and
-/// `.substr` with a literal length bound it by construction.
-fn param_text_flows(e: &TExpr, i: usize) -> bool {
-    match &e.kind {
-        TKind::Param { index, .. } => *index == i,
-        TKind::Binary { op: BinOp::Concat | BinOp::Coalesce, lhs, rhs } => param_text_flows(lhs, i) || param_text_flows(rhs, i),
-        TKind::Case { whens, otherwise, .. } => whens.iter().any(|(_, v)| param_text_flows(v, i)) || otherwise.as_ref().is_some_and(|o| param_text_flows(o, i)),
-        TKind::Func { func: Func::Lower | Func::Upper | Func::Trim | Func::Greatest | Func::Least | Func::Repeat, args } => args.iter().any(|a| param_text_flows(a, i)),
-        TKind::Func { func: Func::Substr, args } => !matches!(args[2].kind, TKind::Int(_)) && param_text_flows(&args[0], i),
-        TKind::Agg { arg: Some(a), .. } => param_text_flows(a, i),
-        TKind::Window(w) => w.args.iter().any(|a| param_text_flows(a, i)),
-        TKind::Cast { expr, .. } => param_text_flows(expr, i),
-        _ => false,
-    }
-}
-
 /// Loads the schema for `#Name = dialect("conn")`.
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
@@ -223,6 +199,8 @@ pub struct Checker<'p, 'l> {
     outer: Vec<Row>,
     /// Exported-fn parameters used as interval counts: index -> largest allowed magnitude.
     param_ranges: HashMap<usize, i64>,
+    /// The file-wide level of `unenforced_types`, known before any item is checked.
+    file_trust: Option<crate::diag::Level>,
     /// Only `outer[outer_visible..]` may be referred to (alias and fn bodies cannot see their caller's rows).
     outer_visible: usize,
     /// Number of references to enclosing rows so far, to tell correlated subqueries apart.
@@ -303,7 +281,7 @@ fn is_lit(e: &TExpr) -> bool {
 }
 
 fn texpr(kind: TKind, ty: Ty, span: Span) -> TExpr {
-    TExpr { kind, ty, span, unchecked_date: false }
+    TExpr { kind, ty, span }
 }
 
 /// Whether a value of type `actual` may be passed where `expected` is required: same type,
@@ -335,6 +313,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             used_ctes: Vec::new(),
             outer: Vec::new(),
             param_ranges: HashMap::new(),
+            file_trust: None,
             outer_visible: 0,
             outer_hits: 0,
             unresolved: std::collections::HashSet::new(),
@@ -437,6 +416,18 @@ impl<'p, 'l> Checker<'p, 'l> {
         let syntax_errors = !syntax_errors.is_empty();
         let mut stmts = Vec::new();
         let mut exports: Vec<(usize, &'p FnDef)> = Vec::new();
+        // whether the file trusts its data decides how columns are read, before the first item
+        for item in &prog.items {
+            if let ItemKind::FileLint(a) = &item.kind
+                && a.lint.name == "unenforced_types"
+            {
+                self.file_trust = match a.level.name.as_str() {
+                    "allow" => Some(crate::diag::Level::Allow),
+                    "deny" => Some(crate::diag::Level::Deny),
+                    _ => Some(crate::diag::Level::Warn),
+                };
+            }
+        }
         for (i, item) in prog.items.iter().enumerate() {
             self.visible = i;
             self.used_ctes.clear();
@@ -831,45 +822,6 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// `registered`: the name was entered when the item was reached (exported fns are checked later).
-    /// Whether the text of parameter `i` can reach a result column or be written into a `String<N>`
-    /// column without a length CHECK: only then does a value longer than its `String<N>` matter.
-    /// In filters, a longer value only fails to match.
-    fn param_text_escapes(&self, db: &str, kind: &StmtKind, i: usize) -> bool {
-        // only text with a declared length claims something a longer parameter could break
-        let text_with_param = |e: &TExpr| matches!(e.ty.base, Base::Str(Some(_))) && param_text_flows(e, i);
-        let table = |name: &str| self.dbs.get(db).and_then(|d| d.tables.as_ref()?.get(name).cloned());
-        let unchecked = |t: &Option<Rc<Table>>, col: &str| t.as_ref().and_then(|t| t.column(col).map(|c| matches!(c.ty.base, Base::Str(Some(_))) && !c.length_checked)).unwrap_or(true);
-        let outputs = |cols: &[OutCol]| cols.iter().any(|c| text_with_param(&c.expr));
-        // the parts of a set operation whose rows reach the result (`except` only removes rows)
-        let parts = |s: &Select| -> Vec<Vec<OutCol>> { std::iter::once(s.cols.clone()).chain(s.compound.iter().filter(|(op, _)| *op != SetOp::Except).map(|(_, p)| p.cols.clone())).collect() };
-        let query_outputs = |s: &Select| parts(s).iter().any(|cols| outputs(cols));
-        // a `let`'s columns may reach the result through the query that reads it
-        if self.used_ctes.iter().filter_map(|n| self.ctes.get(n)).any(|c| query_outputs(&c.select)) {
-            return true;
-        }
-        match kind {
-            StmtKind::Select(s) => query_outputs(s),
-            StmtKind::Insert(ins) => {
-                let t = table(&ins.table);
-                let written = match &ins.source {
-                    InsertSource::Values(rows) => rows.iter().any(|r| r.iter().zip(&ins.cols).any(|(e, c)| text_with_param(e) && unchecked(&t, c))),
-                    InsertSource::Query(q) => parts(q).iter().any(|cols| cols.iter().zip(&ins.cols).any(|(e, c)| text_with_param(&e.expr) && unchecked(&t, c))),
-                };
-                let upsert = match &ins.conflict {
-                    Some(Conflict { action: ConflictAction::Update(sets), .. }) => sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)),
-                    _ => false,
-                };
-                written || upsert || outputs(&ins.returning)
-            }
-            StmtKind::Update(u) => {
-                let t = table(&u.table);
-                u.sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)) || outputs(&u.returning)
-            }
-            StmtKind::Delete(d) => outputs(&d.returning),
-            StmtKind::Ddl(_) => false,
-        }
-    }
-
     /// `shadowed_builtin`: an fn named like a built-in function.
     fn lint_shadowed_builtin(&mut self, def: &FnDef) {
         if FUNCTIONS.contains(&def.name.name.as_str()) || FUTURE_FUNCTIONS.contains(&def.name.name.as_str()) {
@@ -939,7 +891,12 @@ impl<'p, 'l> Checker<'p, 'l> {
                 );
                 return None;
             };
-            let value = texpr(TKind::Param { index: i, name: p.name.name.clone() }, ty.clone(), p.name.span.clone());
+            let mut value = texpr(TKind::Param { index: i, name: p.name.name.clone() }, ty.clone(), p.name.span.clone());
+            // the application binds the value: its type is checked when the statement runs
+            if let Some(check) = Check::for_type(&ty.base) {
+                let msg = format!("parameter {} is not a valid {}", p.name.name, ty.base);
+                value = texpr(TKind::guard(value, check, msg, None), ty.clone(), p.name.span.clone());
+            }
             frame.insert(p.name.name.clone(), Local { kind: LocalKind::Value(value), span: p.name.span.clone(), used: Cell::new(false) });
             export_params.push(ExportParam { name: p.name.name.clone(), ty: ty.clone(), range: None });
         }
@@ -966,20 +923,6 @@ impl<'p, 'l> Checker<'p, 'l> {
             }
             _ => (one, false),
         };
-        if self.is_sqlite(&db) {
-            for (i, (t, p)) in params.iter().enumerate() {
-                if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t
-                    && self.param_text_escapes(&db, &kind, i)
-                {
-                    self.emit(
-                        Diagnostic::lint(Lint::UnguardedLength, format!("SQLite cannot check that `{}` is at most {n} characters", p.name.name))
-                            .primary(p.ty.span.clone(), "only enforced by the manifest")
-                            .note("the limit is recorded in the JSON manifest so generated bindings can validate it; the SQL itself cannot reject longer values on SQLite")
-                            .help("if the limit does not matter for this query, use `String`; otherwise silence this with `#allow(unguarded_length, \"<why>\")`".to_string()),
-                    );
-                }
-            }
-        }
         if def.doc.is_none() {
             self.emit(Diagnostic::lint(Lint::MissingDoc, format!("exported fn `{}` has no doc comment", def.name.name)).primary(def.name.span.clone(), "add `--- what it returns` above it"));
         }
@@ -1053,8 +996,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 columns: sel
                     .cols
                     .iter()
-                    .enumerate()
-                    .map(|(i, c)| crate::schema::Column {
+                    .map(|c| crate::schema::Column {
                         name: c.name.clone(),
                         ty: c.expr.ty.clone(),
                         decl: String::new(),
@@ -1062,8 +1004,10 @@ impl<'p, 'l> Checker<'p, 'l> {
                         has_default: false,
                         generated: false,
                         rowid_alias: false,
-                        format_checked: cte_dates_checked(sel, i),
-                        length_checked: false,
+                        format_checked: true,
+                        length_checked: true,
+                        type_checked: true,
+                        collation: "BINARY".into(),
                     })
                     .collect(),
                 fks: Vec::new(),
@@ -1131,15 +1075,6 @@ impl<'p, 'l> Checker<'p, 'l> {
         let e = self.ctes.get_mut(&name.name).expect("inserted above");
         e.select.compound.push((op, step_sel));
         e.deps = deps;
-        // the step's rows may hold unchecked date text the base does not
-        let checked: Vec<bool> = (0..e.select.cols.len()).map(|i| cte_dates_checked(&e.select, i)).collect();
-        if checked.iter().zip(&e.table.columns).any(|(c, col)| *c != col.format_checked) {
-            let mut t = (*e.table).clone();
-            for (col, c) in t.columns.iter_mut().zip(checked) {
-                col.format_checked = c;
-            }
-            e.table = Rc::new(t);
-        }
     }
 
     /// The query of a `let`: rows must be chosen explicitly (`.where` / `.all_rows()`); all
@@ -1840,6 +1775,40 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// A column of one of the query's tables, typed with the table's outer-join nullability.
+    /// A column read in a query. When nothing in the database enforces the column's type (format,
+    /// length), the value is checked at run time, unless the file allows `unenforced_types`.
+    fn column_value(&mut self, src: &Source, c: &crate::schema::Column, ty: Ty, sp: Span) -> TExpr {
+        let col = texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty.clone(), sp.clone());
+        if c.type_checked || src.table.is_cte || !self.is_sqlite_db(&src.table) || self.trusts_types() {
+            return col;
+        }
+        let Some(check) = Check::for_type(&c.ty.base) else { return col };
+        let what = if src.table.is_view { "view" } else { "table" };
+        self.emit(
+            Diagnostic::lint(Lint::UnenforcedTypes, format!("`{}.{}` is checked at run time", src.table.name, c.name))
+                .primary(sp.clone(), format!("nothing in the database enforces that it is `{}`", c.ty.base))
+                .note(format!("the {what} `{}` has no CHECK constraint for this column (and is not STRICT)", src.table.name)),
+        );
+        // CASE drops the column's collation; comparisons, ordering and grouping need it
+        let collate = Some(c.collation.clone());
+        texpr(TKind::guard(col, check, format!("{}.{} holds a value that is not {}", src.table.name, c.name, c.ty.base), collate), ty, sp)
+    }
+
+    /// The file states that its data has the declared types: `#allow(unenforced_types, "…")`.
+    fn trusts_types(&self) -> bool {
+        let item = self.expanding.last().map(|e| e.2).unwrap_or(self.visible);
+        let level = |l: &[(Lint, crate::diag::Level)]| l.iter().rev().find(|(x, _)| *x == Lint::UnenforcedTypes).map(|(_, lv)| *lv);
+        match self.item_lints.get(&item).and_then(|l| level(l)).or(self.file_trust) {
+            Some(lv) => lv == crate::diag::Level::Allow,
+            None => false,
+        }
+    }
+
+    fn is_sqlite_db(&self, _t: &Table) -> bool {
+        // SQLite is the only dialect implemented
+        true
+    }
+
     fn source_column(&mut self, src: &Source, name: &Ident, sp: &Span) -> Option<TExpr> {
         let t = &src.table;
         match t.column(&name.name) {
@@ -1854,9 +1823,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                     return None;
                 }
                 let ty = c.ty.with_nullable(c.ty.nullable || src.nullable);
-                let mut t = texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty, sp.clone());
-                t.unchecked_date = matches!(c.ty.base, Base::Date | Base::Time | Base::DateTime) && !c.format_checked;
-                Some(t)
+                Some(self.column_value(src, c, ty, sp.clone()))
             }
             None => {
                 let mut d = if t.name.is_empty() {
@@ -1891,7 +1858,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // after `.group_by`, a `.where` (HAVING) may refer to output columns by name
         if let Some(out) = row.outputs.iter().find(|o| o.name == id.name) {
             let shadows = row.sources.len() == 1 && row.sources[0].table.column(&id.name).is_some();
-            let same = matches!(&out.expr.kind, TKind::Column { name, .. } if *name == id.name);
+            let same = matches!(&out.expr.unguarded().kind, TKind::Column { name, .. } if *name == id.name);
             if shadows && !same {
                 self.emit(
                     Diagnostic::error("E0324", format!("`.{}` is both a table column and an output column", id.name))

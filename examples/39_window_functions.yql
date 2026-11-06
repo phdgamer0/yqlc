@@ -6,7 +6,7 @@
 -- the query with `let` and filter that.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 -- `.diff_days` below needs Chinook's dates to be canonical text (see example 38)
-#allow(unchecked_date_format, "Chinook stores every date as canonical text, YYYY-MM-DD HH:MM:SS");
+#allow(unenforced_types, "Chinook stores every date as canonical text, YYYY-MM-DD HH:MM:SS");
 
 -- position of each track within its album, and the album's size, without collapsing rows
 Music.Track.where(.TrackId <= 30).order_by(.TrackId).select(
