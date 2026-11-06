@@ -112,14 +112,15 @@ fn random_input_never_panics() {
         "r.where(.rn < 3)", ".Invoice", ".InvoiceDate", "datetime\"2020-01-01T00:00:00\"",
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for _ in 0..6000 {
+    for i in 0..6000 {
         let n = (rng.next() % 30) as usize;
         let mut body = String::new();
         for _ in 0..n {
             body.push_str(pieces[(rng.next() % pieces.len() as u64) as usize]);
         }
         let src = format!("{HEADER}{body}");
-        let c = compile(&src, "fuzz.yql", &loader(), &Options::default());
+        // every optimizer level, so the passes see the odd programs too
+        let c = compile(&src, "fuzz.yql", &loader(), &Options { opt_level: (i % 3) as u8, ..Options::default() });
         // a statement must never be dropped without an explanation
         assert!(c.diags.iter().all(|d| d.code_str() != "E0999"), "internal error for:\n{src}\n{}", render_human(&c, "fuzz.yql", &src, false, false));
         // rendering must not panic either, including spans at the very end of the input

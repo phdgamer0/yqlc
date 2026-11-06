@@ -1775,8 +1775,8 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         let limit = q.limit.map(|l| l.0).or_else(|| q.first.as_ref().map(|s| texpr(TKind::Int(1), Ty::new(Base::I64), s.clone())));
-        let from = From { table: q.sources[0].table.name.clone(), alias: q.sources[0].alias.clone() };
-        let joins = q.joins.into_iter().zip(&q.sources[1..]).map(|((kind, on, _), s)| Join { kind, source: From { table: s.table.name.clone(), alias: s.alias.clone() }, on }).collect();
+        let from = ir_from(&q.sources[0]);
+        let joins = q.joins.into_iter().zip(&q.sources[1..]).map(|((kind, on, _), s)| Join { kind, source: ir_from(s), on }).collect();
         Some(
             Select {
                 compound: Vec::new(),
@@ -1834,4 +1834,19 @@ impl<'p> Checker<'p, '_> {
         }
         Some(cols)
     }
+}
+
+/// A query source in the IR, with the table's unique keys for the optimizer.
+fn ir_from(s: &Source) -> From {
+    let t = &s.table;
+    // a text key is only used when no collation is declared: a NOCASE column with a BINARY key
+    // compares (and de-duplicates) differently from what the key guarantees
+    let text = |c: &str| t.column(c).is_none_or(|c| crate::optimizer::stored_as_text(&c.ty.base));
+    let keys = t
+        .unique_keys
+        .iter()
+        .filter(|k| !t.has_collate || !k.iter().any(|c| text(c)))
+        .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
+        .collect();
+    From { table: t.name.clone(), alias: s.alias.clone(), keys }
 }

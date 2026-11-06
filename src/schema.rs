@@ -49,6 +49,9 @@ pub struct Table {
     /// For a view: the tables (and views) it may read. A superset: every name of the database
     /// that occurs as a word in its SQL.
     pub view_reads: Vec<String>,
+    /// The table's SQL declares a collation somewhere, so a text column may compare with
+    /// another collation than its unique keys (the optimizer then ignores those keys).
+    pub has_collate: bool,
 }
 
 impl Table {
@@ -306,13 +309,16 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             }
         }
         let strict = conn.query_row("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'", [&name], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        let mut has_collate = false;
         if !is_view {
             let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
             if let Some(sql) = sql {
                 mark_format_checks(&mut columns, &sql);
+                let (flat, in_str) = flatten_sql(&sql);
+                has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new() });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();

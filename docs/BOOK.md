@@ -2902,9 +2902,29 @@ The optimizer rewrites the typed program between checking and SQL generation. It
 - exported signatures (parameters, columns, kinds) never change;
 - the output is deterministic: the same input always gives byte-identical SQL.
 
-Today it simplifies booleans (`x && true` → `x`, `x || false` → `x`, `!!x` → `x`), removes
-duplicate filters, and folds integer and string constants that remain. `-O0` turns these rewrites
-off. `-O2` is accepted and currently behaves like `-O1`. Constant folding of integers and
+At `-O1`, the default, it simplifies booleans (`x && true` → `x`, `x || false` → `x`, `!!x` → `x`),
+removes duplicate filters, and folds integer and string constants that remain. `-O0` turns these
+rewrites off. `-O2` adds three passes over joins and projections:
+
+- **Left join elimination.** A `left_join` none of whose columns are used, joined on a unique key
+  of its table, matches at most one row, so it neither adds nor removes rows and is dropped.
+  An inner join is never dropped: on SQLite, foreign keys are only enforced on connections that
+  turn them on, so a matching row is not guaranteed.
+- **`.distinct()` removal**, when the selected columns include a NOT NULL unique key of every
+  table, so the rows already differ.
+- **Projection pruning.** Output columns of a `let` that nothing in the statement reads are
+  dropped (not for `let`s with `.distinct()`, set operations or `let rec`, which depend on every
+  column).
+
+```text
+$ yqlc -c report.yql -O2 --explain-opt
+info[opt]: removed `left_join` of `Album`: none of its columns are used, and it matches at most one row
+```
+
+`-O2` does not reorder joins: SQLite's query planner chooses the order of inner joins itself, from
+its indexes and statistics, and a `left_join` cannot be reordered without changing the result.
+SQLite's planner also skips some of the work these passes remove, so their main gain is SQL that
+says only what it needs. Constant folding of integers and
 decimals done by the type checker (§8.3) happens at every level, because it is needed to detect
 overflow and division by zero. The test suite runs real queries at every level and checks that
 the results are identical.
@@ -3466,5 +3486,5 @@ rather than a confusing message:
 - the conversions `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is
   refused for now (E0316), because SQLite cannot detect the overflow;
 - the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
-- the join, projection and dialect-aware optimizer passes of `-O2` (the flag is accepted and
-  behaves like `-O1`).
+- the `let` inlining, predicate pushdown and `.in` → `EXISTS` passes listed for `-O1` in the
+  spec, and the dialect-aware passes of `-O2`.
