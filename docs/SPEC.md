@@ -105,6 +105,10 @@ Music.Track.all_rows().where(.TrackId > 1).select(.Name)!; -- ERROR: redundant .
   Works for predicates, expressions, and query fragments.
 - `let name = query;` — becomes a CTE (`WITH name AS (...)`) in every statement that uses it.
 - `let rec name = base.union_all(<query that references name>);` — recursive CTE.
+- Lifetimes: `let view name = query!;` creates a VIEW (it stays in the database) and
+  `let temp name = query!;` a TEMP VIEW (it lives until the connection that runs the script closes).
+  Both are schema changes, so they are fired, and later statements read them by name (`name` or
+  `DB.name`) like a read-only table. Details in §23.
 - All bindings are immutable.
 
 ```
@@ -1266,11 +1270,31 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   values a table claims to refuse. Reading such values unguarded is then wrong, which is why only
   enforced columns are read without guards and `unenforced_types` must be allowed explicitly.
 
-## 23. Open questions
+## 23. `let` lifetimes
+
+- `let x = q;` is a CTE in each statement that uses it (unchanged). `let view x = q!;` emits
+  `CREATE VIEW "x" AS … ;`, `let temp x = q!;` emits `CREATE TEMP VIEW`. Without `!` it is E0105;
+  `let x = q!;` stays E0102. `view` / `temp` are lifetimes only when a name follows, so `let view = q;`
+  is still a CTE named `view`. `let rec view` is not supported yet (E0110).
+- The `let`s a view reads are emitted inside it (`CREATE VIEW "x" AS WITH "a" AS (…) SELECT …`): a
+  view cannot see a statement's `WITH`.
+- The schema model gains the view in order (§20): later statements read it by its bare name or as
+  `DB.x`; using it before its `let` is E0203; a name that is already a table or view is E0341.
+- An exported fn cannot read a `let temp` (E0349): the application runs exported fns on its own
+  connection, where the temporary view does not exist. A `let view` can be read.
+- SQLite knows no types for a view's computed columns, so the view records its YQL types in its SQL:
+  `CREATE VIEW "x" AS /* yqlc: {"Name":"String<200>"} */ …`. Introspection reads them back. Columns
+  of an introspected view are always checked when read (§22), so a wrong comment can only make a
+  statement fail.
+- Within the file that creates it, a view's columns need no checks unless the file trusts its data:
+  the view's own SQL checks the values.
+- Dropping a view with `.drop()` is not supported yet (E0336).
+
+## 24. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 24. Implementation notes
+## 25. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split

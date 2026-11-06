@@ -413,6 +413,8 @@ pub enum Ddl {
     AddIndex { table: String, name: String, cols: Vec<String> },
     Drop { table: String },
     Truncate { table: String },
+    /// `let view` / `let temp`: `CREATE [TEMP] VIEW name AS [WITH …] select`.
+    CreateView { name: String, select: Box<Select>, temp: bool, ctes: Vec<Cte> },
 }
 
 impl Ddl {
@@ -420,6 +422,7 @@ impl Ddl {
     pub fn table(&self) -> &str {
         match self {
             Ddl::CreateTable(t) => &t.name,
+            Ddl::CreateView { name, .. } => name,
             Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } => table,
         }
     }

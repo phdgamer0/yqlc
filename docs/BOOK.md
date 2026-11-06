@@ -722,7 +722,7 @@ output columns.
 | Conversion | Allowed from | SQL |
 |---|---|---|
 | `f64(x)` | `i32`, `i64`, `Decimal` | `CAST(x AS REAL)` |
-| `i64(x)` | `i32`, `f64`, `Decimal`, `bool` (0 or 1) | `CAST(x AS INTEGER)`, which truncates toward zero |
+| `i64(x)` | `i32`, `f64`, `Decimal`, `bool` (0 or 1) | `CAST(x AS INTEGER)`, which truncates toward zero; from `f64` / `Decimal`, a value outside the `i64` range fails the statement |
 | `Decimal(x)` | `i32`, `i64`, `f64` | `CAST(x AS NUMERIC)` |
 | `String(x)` | every type except `bool` and `Bytes` | `CAST(x AS TEXT)`, an unbounded `String` |
 | `bool(x)` | `i32`, `i64` (0 is false, anything else true) | `(x <> 0)` |
@@ -738,7 +738,10 @@ Music.Track.where(.TrackId == 1).select(f64(.Milliseconds) / 1000.0 as seconds, 
 ```
 
 ```sql
-SELECT CAST("Track"."Milliseconds" AS REAL) / 1000.0 AS "seconds", CAST("Track"."UnitPrice" AS INTEGER) AS "whole"
+SELECT CAST("Track"."Milliseconds" AS REAL) / 1000.0 AS "seconds",
+  CASE WHEN ("Track"."UnitPrice" >= -9223372036854775808.0 AND "Track"."UnitPrice" < 9223372036854775808.0)
+    THEN CAST("Track"."UnitPrice" AS INTEGER)
+    ELSE json_extract('{}', 'yqlc: a number outside the range of i64') END AS "whole"
   FROM "Track" WHERE "Track"."TrackId" = 1;
 ```
 
@@ -914,10 +917,19 @@ Music.Track.where(.TrackId == 1).select(.Milliseconds / 1000 as a, .Milliseconds
 ```
 
 ```sql
-SELECT "Track"."Milliseconds" / 1000 AS "a",
-       "Track"."Milliseconds" / 1000 - ("Track"."Milliseconds" % 1000 <> 0 AND "Track"."Milliseconds" < 0) AS "b",
+SELECT CASE WHEN (typeof(("Track"."Milliseconds" / 1000)) = 'integer')
+         THEN ("Track"."Milliseconds" / 1000)
+         ELSE json_extract('{}', 'yqlc: integer overflow') END AS "a",
+       CASE WHEN (typeof(("Track"."Milliseconds" / 1000 - ("Track"."Milliseconds" % 1000 <> 0 AND "Track"."Milliseconds" < 0))) = 'integer')
+         THEN ("Track"."Milliseconds" / 1000 - ("Track"."Milliseconds" % 1000 <> 0 AND "Track"."Milliseconds" < 0))
+         ELSE json_extract('{}', 'yqlc: integer overflow') END AS "b",
        "Track"."Milliseconds" % 1000 AS "c" FROM "Track" WHERE "Track"."TrackId" = 1;
 ```
+
+The `CASE … typeof(…) = 'integer'` around `/` and `//` is an overflow check: SQLite turns an
+integer overflow (here only `i64::MIN / -1`) into a real instead of failing, so YQL checks the
+result and stops the statement with `yqlc: integer overflow`. `%` cannot overflow. Section 18.5
+lists all the arithmetic checks.
 
 **Division and NULL.** SQL returns NULL when dividing by zero. YQL therefore types `a / b`,
 `a // b` and `a % b` as `T?` unless the divisor is a constant, and dividing by a constant zero,
@@ -1161,13 +1173,20 @@ Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate + days(30) as due, .Inv
 ```
 
 ```sql
-SELECT coalesce(datetime("Invoice"."InvoiceDate", '+30 days'), json_extract('{}', 'yqlc: a date shifted outside the years 0000-9999')) AS "due",
-       coalesce(date(date("Invoice"."InvoiceDate"), '+1 months'), json_extract('{}', 'yqlc: a date shifted outside the years 0000-9999')) AS "next_month"
+SELECT (SELECT CASE WHEN typeof(v) = 'text' AND v GLOB '[0-9][0-9][0-9][0-9]-*'
+                    AND (v IS datetime(v) OR (v IS strftime('%Y-%m-%d %H:%M:%f', v) AND v NOT GLOB '*.000'))
+               THEN v ELSE json_extract('{}', 'yqlc: a date shifted outside the years 0000-9999') END
+          FROM (SELECT datetime("Invoice"."InvoiceDate", '+30 days') AS v)) AS "due",
+       (SELECT CASE WHEN typeof(v) = 'text' AND v GLOB '[0-9][0-9][0-9][0-9]-*' AND v IS date(v)
+               THEN v ELSE json_extract('{}', 'yqlc: a date shifted outside the years 0000-9999') END
+          FROM (SELECT date(date("Invoice"."InvoiceDate"), '+1 months') AS v)) AS "next_month"
   FROM "Invoice" WHERE "Invoice"."InvoiceId" = 1;
 ```
 
 SQLite's dates span the years 0000 to 9999, and its date functions return NULL for a result
-outside them. YQL wraps each shift in a check (the `coalesce`), so the statement fails with
+outside them (and can write a negative year). YQL wraps each shift in a check (the
+`(SELECT CASE … FROM (SELECT … AS v))`, which computes the shifted date once and checks it like
+any `Date` / `DateTime` value), so the statement fails with
 `yqlc: a date shifted outside the years 0000-9999` instead, and the result of date arithmetic is
 never nullable (§18.4).
 
@@ -1184,14 +1203,16 @@ fn older_than(n: i64) = Music.Invoice.where(.InvoiceDate + days(n) < now()).sele
 ```sql
 -- name: week_before :many
 -- params: ?1 since DateTime
-SELECT "Invoice"."InvoiceId", "Invoice"."Total" FROM "Invoice" WHERE "Invoice"."InvoiceDate" >= coalesce(datetime(
-  CASE WHEN (?1 IS datetime(?1) OR ?1 IS strftime('%Y-%m-%d %H:%M:%f', ?1)) THEN ?1
-       ELSE json_extract('{}', 'yqlc: parameter since is not a valid DateTime') END, '-7 days'), json_extract(…));
+SELECT "Invoice"."InvoiceId", "Invoice"."Total" FROM "Invoice" WHERE "Invoice"."InvoiceDate" >= (SELECT CASE WHEN … END
+  FROM (SELECT datetime(
+    CASE WHEN typeof(?1) = 'text' AND ?1 GLOB '[0-9][0-9][0-9][0-9]-*'
+          AND (?1 IS datetime(?1) OR (?1 IS strftime('%Y-%m-%d %H:%M:%f', ?1) AND ?1 NOT GLOB '*.000')) THEN ?1
+         ELSE json_extract('{}', 'yqlc: parameter since is not a valid DateTime') END, '-7 days') AS v));
 
 -- name: older_than :many
 -- params: ?1 n i64
-SELECT "Invoice"."InvoiceId" FROM "Invoice" WHERE coalesce(datetime("Invoice"."InvoiceDate",
-  (CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END) || ' days'), json_extract(…)) < datetime('now');
+SELECT "Invoice"."InvoiceId" FROM "Invoice" WHERE (SELECT CASE WHEN … END FROM (SELECT datetime("Invoice"."InvoiceDate",
+  (CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END) || ' days') AS v)) < datetime('now');
 ```
 
 A `DateTime` parameter is checked like every parameter: the application must bind text in the
@@ -1901,6 +1922,43 @@ The step must read `chain` exactly once and directly (in a join, not in a subque
 columns that fit the base's, and must not group, aggregate or use `.distinct()` (E0342). Making
 sure the recursion ends is up to the query.
 
+### 12.3 How long a `let` lives: `let view` and `let temp`
+
+A plain `let` lives for one statement: it is a CTE in each statement that uses it. Two keywords
+after `let` make it last longer:
+
+| Written | Lives | SQL |
+|---|---|---|
+| `let x = q;` | the statement that uses it | `WITH "x" AS (…)` |
+| `let view x = q!;` | in the database, until dropped | `CREATE VIEW "x" AS …` |
+| `let temp x = q!;` | until the connection that runs the script closes | `CREATE TEMP VIEW "x" AS …` |
+
+Creating a view is a schema change (chapter 15), so it is fired with `!`, and later statements
+read it by name like a read-only table:
+
+```yql
+let long = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .Name);
+let view long_tracks = long.where(.TrackId < 1000).select(.TrackId, .Name)!;
+
+long_tracks.all_rows().order_by(.Name).select(.Name)!;
+```
+
+```sql
+CREATE VIEW "long_tracks" AS /* yqlc: {"TrackId":"i64","Name":"String<200>"} */
+  WITH "long" AS (SELECT "Track"."TrackId", "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000)
+  SELECT "long"."TrackId", "long"."Name" FROM "long" WHERE "long"."TrackId" < 1000;
+SELECT "long_tracks"."Name" FROM "long_tracks" ORDER BY "long_tracks"."Name";
+```
+
+- The `let`s a view reads go inside it, because a view cannot see the `WITH` of a statement.
+- The comment records the YQL types of the view's columns. SQLite does not know the types of
+  computed columns, so a later program that reads the view from the database gets them from there.
+  Such reads are checked at run time (§18.5), so a wrong comment can only make a statement fail.
+- An exported function cannot read a `let temp` (E0349): the application runs it on its own
+  connection, where the temporary view does not exist. Make it a `let view` instead.
+- `view` and `temp` are lifetimes only before a name: `let view = q;` is a plain `let` called `view`.
+- Dropping a view with `.drop()` is not supported yet (E0336).
+
 ## 13. Functions
 
 Functions come in two kinds, and the `!` decides which:
@@ -2162,7 +2220,9 @@ Music.Genre.insert(Music.MediaType.where(.MediaTypeId < 3).select(.MediaTypeId +
 ```
 
 ```sql
-INSERT INTO "Genre" ("GenreId", "Name") SELECT "MediaType"."MediaTypeId" + 100 AS "GenreId", "MediaType"."Name"
+INSERT INTO "Genre" ("GenreId", "Name")
+  SELECT CASE WHEN (typeof(("MediaType"."MediaTypeId" + 100)) = 'integer') THEN ("MediaType"."MediaTypeId" + 100)
+              ELSE json_extract('{}', 'yqlc: integer overflow') END AS "GenreId", "MediaType"."Name"
   FROM "MediaType" WHERE "MediaType"."MediaTypeId" < 3;
 ```
 
@@ -2175,7 +2235,10 @@ Music.Track.where(.TrackId == 5).update({ Name: "Remastered", Milliseconds: .Mil
 ```
 
 ```sql
-UPDATE "Track" SET "Name" = 'Remastered', "Milliseconds" = "Track"."Milliseconds" + 1000 WHERE "Track"."TrackId" = 5;
+UPDATE "Track" SET "Name" = 'Remastered',
+  "Milliseconds" = CASE WHEN (typeof(("Track"."Milliseconds" + 1000)) = 'integer') THEN ("Track"."Milliseconds" + 1000)
+                        ELSE json_extract('{}', 'yqlc: integer overflow') END
+  WHERE "Track"."TrackId" = 5;
 ```
 
 Like every statement that touches rows, an update without `.where(...)` must say `.all_rows()`
@@ -2444,7 +2507,9 @@ CREATE TABLE "Review" (
   "body" TEXT CHECK (typeof("body") IN ('text', 'null')) CHECK (instr(CAST("body" AS BLOB), x'00') = 0),
   "verified" BOOLEAN NOT NULL DEFAULT 0 CHECK ("verified" IN (0, 1)),
   "created" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    CHECK ("created" IS datetime("created") OR "created" IS strftime('%Y-%m-%d %H:%M:%f', "created"))
+    CHECK ("created" IS datetime("created")
+           OR ("created" IS strftime('%Y-%m-%d %H:%M:%f', "created") AND "created" NOT GLOB '*.000'))
+    CHECK ("created" GLOB '[0-9][0-9][0-9][0-9]-*')
 );
 CREATE INDEX "Review_track_stars_idx" ON "Review" ("track", "stars");
 ```
@@ -2459,9 +2524,13 @@ compiler looks at the database. SQLite itself checks almost none of them: a colu
 `INTEGER` stores the text `'abc'` without complaint. So yqlc adds **CHECK constraints** that make
 the column hold exactly what its type says: an `i64` is always an integer, a `String<N>` is text of
 at most N characters, a `bool` is always 0 or 1, and a `Date`, `Time` or `DateTime` is always text
-in the canonical format (`CHECK ("d" IS date("d"))`), so the date functions of §8.10 never return
-NULL on it. Text columns also refuse the NUL character, at which SQLite's `length()` stops
-counting. A nullable column accepts NULL as well (`typeof(x) IN ('integer', 'null')`). This holds
+in the canonical format (`CHECK ("d" IS date("d"))`) with a four-digit year
+(`CHECK ("d" GLOB '[0-9][0-9][0-9][0-9]-*')`; SQLite can also write negative years), so the date
+functions of §8.10 never return NULL on it. A `DateTime` with fractional seconds may not end in
+`.000`: SQLite does not write a zero fraction, and two spellings of one moment would compare
+unequal. Text columns, and `Uuid` and `Json` columns, also refuse the NUL character, at which
+SQLite's `length()` stops counting; a `Json` column is declared `JSON TEXT`, so a JSON number stays
+text. A nullable column accepts NULL as well (`typeof(x) IN ('integer', 'null')`). This holds
 even when another program writes to the table, and it is why reading the table needs no runtime
 checks (§18.5).
 
@@ -2473,10 +2542,10 @@ checks (§18.5).
 | `bool` | `BOOLEAN` | `x IN (0, 1)` |
 | `String<N>` | `VARCHAR(N)` | `typeof(x) = 'text'`, `length(x) <= N`, no NUL |
 | `String` | `TEXT` | `typeof(x) = 'text'`, no NUL |
-| `Date`, `Time`, `DateTime` | `DATE`, `TIME`, `DATETIME` | `x IS date(x)`, `x IS time(x) OR …`, `x IS datetime(x) OR …` |
+| `Date`, `Time`, `DateTime` | `DATE`, `TIME`, `DATETIME` | `x IS date(x)`, `x IS time(x) OR …`, `x IS datetime(x) OR …` (no `.000` fraction); dates also `x GLOB '[0-9][0-9][0-9][0-9]-*'` |
 | `Bytes` | `BLOB` | `typeof(x) = 'blob'` |
-| `Uuid` | `UUID` | `typeof(x) = 'text'`, `x GLOB '<lowercase 8-4-4-4-12 hex>'` |
-| `Json` | `JSON` | `typeof(x) = 'text'`, `json_valid(x)` |
+| `Uuid` | `UUID` | `typeof(x) = 'text'`, no NUL, `x GLOB '<lowercase 8-4-4-4-12 hex>'` |
+| `Json` | `JSON TEXT` | `typeof(x) = 'text'`, no NUL, `json_valid(x)` |
 
 The `@auto` primary key needs no CHECK: it is SQLite's rowid, which is always an integer.
 
@@ -3162,6 +3231,9 @@ Look for `yqlc:` in the error text to tell these failures apart from others. Thi
   too, while columns of a `let` are not: their values were checked where the `let` read them.
 - **Date arithmetic.** A shifted date outside the years 0000 to 9999 fails the statement with
   `yqlc: a date shifted outside the years 0000-9999` instead of becoming NULL (§18.4).
+- **Arithmetic.** SQLite does not fail on a bad result: an integer overflow quietly becomes a
+  real, and an `f64` computation with no numeric answer (`inf - inf`) becomes NULL. YQL checks
+  instead (below).
 
 Without the book's usual `#allow` (see the preface), a query on Chinook shows the column checks:
 
@@ -3172,13 +3244,17 @@ Music.Invoice.where(.Total > 20.0d).select(.InvoiceId, .InvoiceDate)!;
 
 ```sql
 SELECT "Invoice"."InvoiceId",
-       CASE WHEN ("Invoice"."InvoiceDate" IS datetime("Invoice"."InvoiceDate")
-                  OR "Invoice"."InvoiceDate" IS strftime('%Y-%m-%d %H:%M:%f', "Invoice"."InvoiceDate"))
+       CASE WHEN typeof("Invoice"."InvoiceDate") = 'text'
+                 AND "Invoice"."InvoiceDate" GLOB '[0-9][0-9][0-9][0-9]-*'
+                 AND ("Invoice"."InvoiceDate" IS datetime("Invoice"."InvoiceDate")
+                      OR ("Invoice"."InvoiceDate" IS strftime('%Y-%m-%d %H:%M:%f', "Invoice"."InvoiceDate")
+                          AND "Invoice"."InvoiceDate" NOT GLOB '*.000'))
             THEN "Invoice"."InvoiceDate"
-            ELSE json_extract('{}', 'yqlc: Invoice.InvoiceDate holds a value that is not DateTime') END AS "InvoiceDate"
+            ELSE json_extract('{}', 'yqlc: Invoice.InvoiceDate holds a value that is not DateTime') END
+         COLLATE BINARY AS "InvoiceDate"
   FROM "Invoice"
   WHERE CASE WHEN typeof("Invoice"."Total") IN ('integer', 'real') THEN "Invoice"."Total"
-             ELSE json_extract('{}', 'yqlc: Invoice.Total holds a value that is not Decimal') END > 20.0;
+             ELSE json_extract('{}', 'yqlc: Invoice.Total holds a value that is not Decimal') END COLLATE BINARY > 20.0;
 ```
 
 If one of the matching invoices had `2021/01/31` as its date, the statement would fail with
@@ -3187,8 +3263,12 @@ returned before it reached that invoice may already have reached your applicatio
 fails this way changes nothing.
 
 **What it costs.** The checks on values that are only returned are cheap. A checked column in a
-filter is more expensive: SQLite cannot use an index for `CASE … END = 5`, so
-`.where(.CustomerId == 5)` on Chinook's `Invoice` scans its index instead of searching it.
+filter is more expensive, because SQLite cannot use an index for `CASE … END = 5`. For an equality
+with a value that does not depend on the row, yqlc therefore also compares the bare column, so
+`.where(.CustomerId == 5)` on Chinook's `Invoice` becomes
+`"Invoice"."CustomerId" = 5 AND CASE … END COLLATE BINARY = 5` and searches the index on
+`CustomerId`. Every row the index finds is still checked, and a value of the wrong type never
+equals a valid one. Other comparisons (`<`, `like`, …) on a checked column cannot use an index.
 
 **Turning the column checks off.** When you know that the data has its declared types, because
 only your own application writes it, or because you have checked it, say so with
@@ -3205,10 +3285,58 @@ Music.Invoice.where(.Total > 20.0d).select(.InvoiceId, .InvoiceDate)!;
 SELECT "Invoice"."InvoiceId", "Invoice"."InvoiceDate" FROM "Invoice" WHERE "Invoice"."Total" > 20.0;
 ```
 
-The checks of parameters and of date arithmetic stay: they protect against the application and
-against the calendar, not against the stored data. `unenforced_types` is a pedantic lint
+The checks of parameters and of arithmetic stay: they protect against the application, the
+calendar and the limits of numbers, not against the stored data. `unenforced_types` is a pedantic lint
 (§16.3): with `#pedantic;` each checked column read is reported, which is a quick way to find the
 places a file depends on unenforced data, and `#deny(unenforced_types);` makes every one an error.
+
+**Arithmetic checks.** These do not depend on the data being trusted, and are always written:
+
+- **Integer overflow.** Each chain of `+`, `-`, `*` and negation on integers that involves a column
+  or a parameter is checked once, at its top: an overflow anywhere in the chain turns the result
+  into a real, so `typeof(…) = 'integer'` catches it. A short chain is repeated inside the check
+  (`CASE WHEN typeof(a + 1) = 'integer' THEN a + 1 ELSE … END`); a longer one is computed once in a
+  subquery, `(SELECT CASE … v … END FROM (SELECT <chain> AS v))`. `/` and `//` check their result
+  too (`i64::MIN / -1` overflows). The message is `yqlc: integer overflow`.
+- **`i32` range.** An `i32` result must also lie within the `i32` range, with the same message.
+  (Integer `sum` needs no check: SQLite already fails on its overflow.)
+- **NaN.** Non-null `f64` arithmetic and `sum` of `f64` are wrapped in
+  `coalesce(…, json_extract('{}', 'yqlc: arithmetic gave no number (NaN)'))`, so they never become
+  NULL.
+- **`i64(x)`** of an `f64` or `Decimal` checks that `x` is within the `i64` range, instead of
+  letting SQLite clamp it: `yqlc: a number outside the range of i64`.
+
+```yql
+--- A track's length plus a pause, and its length scaled.
+fn padded(id: i64, pause: i64, scale: f64) = Music.Track.where(.TrackId == id)
+  .select(.Milliseconds + pause as ms, f64(.Milliseconds) * scale as scaled, i64(f64(.Milliseconds) * scale) as rounded)!;
+```
+
+```sql
+-- name: padded :many
+-- params: ?1 id i64, ?2 pause i64, ?3 scale f64
+SELECT (SELECT CASE WHEN (typeof(v) = 'integer') THEN v ELSE json_extract('{}', 'yqlc: integer overflow') END
+          FROM (SELECT "Track"."Milliseconds" + CASE WHEN typeof(?2) = 'integer' THEN ?2 ELSE json_extract(…) END AS v)) AS "ms",
+       coalesce(CAST("Track"."Milliseconds" AS REAL) * CASE WHEN typeof(?3) IN ('real', 'integer') THEN CAST(?3 AS REAL) ELSE json_extract(…) END,
+                json_extract('{}', 'yqlc: arithmetic gave no number (NaN)')) AS "scaled",
+       (SELECT CASE WHEN (v >= -9223372036854775808.0 AND v < 9223372036854775808.0) THEN CAST(v AS INTEGER)
+                    ELSE json_extract('{}', 'yqlc: a number outside the range of i64') END
+          FROM (SELECT coalesce(CAST("Track"."Milliseconds" AS REAL) * CASE … END, json_extract(…)) AS v)) AS "rounded"
+  FROM "Track" WHERE "Track"."TrackId" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END;
+```
+
+**Other things in the SQL that are deliberate.** A few details of the generated SQL look odd but
+are needed to keep YQL's meaning:
+
+- **`COLLATE` after a checked column.** A `CASE` has no collation, so a checked column states the
+  column's own one (`… END COLLATE NOCASE`, or `COLLATE BINARY`) wherever SQLite would have used
+  it: in comparisons, sort, group and partition keys, `min` / `max`, and output columns. Checked
+  and unchecked reads therefore compare and sort alike.
+- **`"c" = v AND CASE … END = v`.** The bare comparison next to a checked one lets SQLite use an
+  index (see *What it costs* above).
+- **`CAST(2 AS INTEGER)` as a sort or group key.** SQLite reads a bare integer in `ORDER BY` or
+  `GROUP BY` as a column position, so when a constant ends up there (for example after the
+  optimizer merges a `let` with a constant column), it is written as a cast.
 
 **Not needing checks at all.** The better fix is a schema that enforces its types. Tables made
 with `create table` (§15.1) and columns added with `.add_column` carry the CHECK constraints yqlc
@@ -3246,7 +3374,8 @@ fn album_page(album: i64, size: i64, skip: i64) = Music.Track
 ```sql
 -- name: album_page :many
 -- params: ?1 album i64, ?2 size i64, ?3 skip i64
-SELECT "Track"."TrackId", "Track"."Name", "Track"."Milliseconds" / 1000 - (…) AS "seconds" FROM "Track"
+SELECT "Track"."TrackId", "Track"."Name",
+  CASE WHEN (typeof((…)) = 'integer') THEN ("Track"."Milliseconds" / 1000 - (…)) ELSE json_extract(…) END AS "seconds" FROM "Track"
   WHERE COALESCE("Track"."AlbumId", 0) = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END
   ORDER BY "Track"."TrackId"
   LIMIT max(CASE WHEN typeof(?2) = 'integer' THEN ?2 ELSE json_extract(…) END, 0)
