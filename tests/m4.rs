@@ -10,7 +10,7 @@ fn chinook() -> String {
 }
 
 fn comp(body: &str, opt: u8) -> (Compiled, String) {
-    let src = format!("#M = sqlite(\"{}\");\n{body}\n", chinook());
+    let src = format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n", chinook());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, ..Options::default() });
     (c, src)
 }

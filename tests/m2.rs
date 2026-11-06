@@ -10,7 +10,7 @@ fn chinook() -> String {
 }
 
 fn comp(body: &str, opt: u8) -> (Compiled, String) {
-    let src = format!("#M = sqlite(\"{}\");\n{body}\n", chinook());
+    let src = format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n", chinook());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, ..Options::default() });
     (c, src)
 }
@@ -196,7 +196,7 @@ fn parameters_used_twice_are_bound_once() {
 
 #[test]
 fn string_parameters_are_never_patterns() {
-    let body = "--- Search.\n#allow(unguarded_length, \"test\")\nfn search(q: String<50>) = M.Track.where(.Name.contains(q)).order_by(.TrackId).select(.Name)!;";
+    let body = "--- Search.\nfn search(q: String<50>) = M.Track.where(.Name.contains(q)).order_by(.TrackId).select(.Name)!;";
     let st = statements(body, 1);
     for needle in ["Night", "%", "_", "'", "\""] {
         let got: Vec<String> = query(&st[0].1, &[Value::Text(needle.into())])
@@ -247,8 +247,9 @@ fn fn_rules() {
     assert_eq!(codes("fn f(x: i64) = .TrackId > 1;\nM.Track.where(f(2)).select(.Name)!;"), ["unused_param"]);
     // String<N> parameters cannot be checked by SQLite: it matters where their text can end up
     assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Track.where(.Name == n).select(.Name)!;"), Vec::<String>::new());
-    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Track.where(.TrackId == 1).select(.Name, n as tag)!;"), ["unguarded_length"]);
-    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Genre.insert({ GenreId: 900, Name: n })!;"), ["unguarded_length"]);
+    // (they are checked when the statement runs, tests/guards.rs)
+    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Track.where(.TrackId == 1).select(.Name, n as tag)!;"), Vec::<String>::new());
+    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Genre.insert({ GenreId: 900, Name: n })!;"), Vec::<String>::new());
     // nullable parameters must be handled
     assert_eq!(codes("--- x\nfn f(n: String?) = M.Track.where(.Name == n).select(.Name)!;"), ["E0302"]);
     assert!(codes("--- x\nfn f(n: String?) = M.Track.where(.Name == (n ?? \"\")).select(.Name)!;").is_empty());
@@ -274,7 +275,8 @@ fn missing_doc_is_pedantic() {
     let quiet = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     assert!(quiet.diags.is_empty());
     let loud = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { pedantic: true, ..Options::default() });
-    assert_eq!(loud.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>(), ["missing_doc"]);
+    // (Chinook enforces no column types, so pedantic also notes the runtime check of `.Name`)
+    assert_eq!(loud.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>(), ["missing_doc", "unenforced_types"]);
 }
 
 #[test]

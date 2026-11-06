@@ -19,6 +19,12 @@ pub struct Column {
     pub format_checked: bool,
     /// A `String<N>` column whose length a CHECK constraint enforces (`length(c) <= N`).
     pub length_checked: bool,
+    /// Every value is what the YQL type says (type, and for text, dates, UUIDs and JSON also the
+    /// format, length and no NUL), enforced by STRICT or by CHECK constraints. Otherwise reads
+    /// are checked at run time.
+    pub type_checked: bool,
+    /// The declared collation (`BINARY`, `NOCASE`, `RTRIM` …), upper case.
+    pub collation: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +322,12 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
             if let Some(sql) = sql {
                 mark_format_checks(&mut columns, &sql);
+                mark_type_checks(&mut columns, &sql, strict);
+                for c in columns.iter_mut() {
+                    if let Ok((_, Some(coll), ..)) = conn.column_metadata(None::<&str>, name.as_str(), c.name.as_str()) {
+                        c.collation = coll.to_string_lossy().to_ascii_uppercase();
+                    }
+                }
                 let (flat, in_str) = flatten_sql(&sql);
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
@@ -364,7 +376,7 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
             let generated = hidden == 2 || hidden == 3;
             // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
             let has_default = has_default && !(notnull && dflt_is_null);
-            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false });
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false, collation: "BINARY".into() });
         }
     }
     Ok((columns, pk_count))
@@ -383,17 +395,19 @@ fn mark_format_checks(columns: &mut [Column], sql: &str) {
             Base::Time => ("time", Some("%h:%m:%f")),
             _ => continue,
         };
-        let n: String = c.name.chars().flat_map(char::to_lowercase).collect();
+        let n = c.name.to_ascii_lowercase();
         let mut pats = vec![format!("check({n}is{f}({n}))"), format!("check({n}={f}({n}))"), format!("check({n}=={f}({n}))")];
         if let Some(fmt) = ours {
-            pats.push(format!("check({n}is{f}({n})or{n}isstrftime('{fmt}',{n}))"));
+            pats.push(format!("check({n}is{f}({n})or({n}isstrftime('{fmt}',{n})and{n}notglob'*.000'))"));
         }
-        c.format_checked = pats.iter().any(|p| at_code(p));
+        // SQLite also writes negative years, which no comparison above refuses
+        let year = c.ty.base == Base::Time || at_code(&format!("check({n}glob'[0-9][0-9][0-9][0-9]-*')"));
+        c.format_checked = year && pats.iter().any(|p| at_code(p));
     }
     // `CHECK (length(c) <= K)` with K at most the declared N
     for c in columns.iter_mut() {
         let Base::Str(Some(n)) = c.ty.base else { continue };
-        let name: String = c.name.chars().flat_map(char::to_lowercase).collect();
+        let name = c.name.to_ascii_lowercase();
         let pat = format!("check(length({name})<=");
         let length = flat.match_indices(&pat).any(|(i, _)| {
             let rest = &flat[i + pat.len()..];
@@ -406,16 +420,52 @@ fn mark_format_checks(columns: &mut [Column], sql: &str) {
     }
 }
 
+/// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
+/// YQL type says. The checks are the ones `create table` writes, e.g.
+/// `CHECK (typeof(c) IN ('integer', 'null'))`.
+fn mark_type_checks(columns: &mut [Column], sql: &str, strict: bool) {
+    let (flat, in_str) = flatten_sql(sql);
+    let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
+    for c in columns.iter_mut() {
+        let n = c.name.to_ascii_lowercase();
+        let typeof_is = |kinds: &[&str]| {
+            let list = kinds.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",");
+            let mut pats = vec![format!("check(typeof({n})in({list},'null'))"), format!("check(typeof({n})in({list}))")];
+            if kinds.len() == 1 {
+                pats.push(format!("check(typeof({n})='{}')", kinds[0]));
+            }
+            pats.iter().any(|p| at_code(p))
+        };
+        let decl = c.decl.to_ascii_uppercase();
+        let strict_is = |t: &str| strict && decl.split('(').next().is_some_and(|d| d.trim() == t);
+        let no_nul = at_code(&format!("check(instr(cast({n}asblob),x'00')=0)"));
+        c.type_checked = c.rowid_alias
+            || match &c.ty.base {
+                Base::I64 => strict_is("INTEGER") || strict_is("INT") || typeof_is(&["integer"]),
+                Base::F64 => strict_is("REAL") || typeof_is(&["real"]),
+                Base::Decimal => typeof_is(&["integer", "real"]),
+                Base::Bool => at_code(&format!("check({n}in(0,1))")),
+                Base::Str(Some(_)) => c.length_checked && (strict_is("TEXT") || typeof_is(&["text"])),
+                Base::Str(None) => no_nul && (strict_is("TEXT") || typeof_is(&["text"])),
+                Base::Date | Base::Time | Base::DateTime => c.format_checked,
+                Base::Uuid => no_nul && at_code(&format!("check({n}glob'{}')", crate::transpiler::UUID_GLOB)) && typeof_is(&["text"]),
+                Base::Json => no_nul && at_code(&format!("check(json_valid({n}))")) && typeof_is(&["text"]),
+                Base::Bytes => strict_is("BLOB") || typeof_is(&["blob"]),
+                _ => false,
+            };
+    }
+}
+
 /// Lowercased SQL without comments, identifier quotes and whitespace outside string literals,
 /// and for each byte whether it is inside a string literal.
 fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
     let mut out = String::new();
     let mut in_str = Vec::new();
+    // SQLite folds only ASCII letters in names
     let push = |out: &mut String, in_str: &mut Vec<bool>, c: char, s: bool| {
-        for l in c.to_lowercase() {
-            out.push(l);
-            in_str.extend(std::iter::repeat_n(s, l.len_utf8()));
-        }
+        let l = c.to_ascii_lowercase();
+        out.push(l);
+        in_str.extend(std::iter::repeat_n(s, l.len_utf8()));
     };
     let cs: Vec<char> = sql.chars().collect();
     let mut i = 0;
@@ -457,9 +507,7 @@ fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
             let close = if c == '[' { ']' } else { c };
             i += 1;
             while i < cs.len() && cs[i] != close {
-                if !cs[i].is_whitespace() {
-                    push(&mut out, &mut in_str, cs[i], true);
-                }
+                push(&mut out, &mut in_str, cs[i], true);
                 i += 1;
             }
             i += 1;

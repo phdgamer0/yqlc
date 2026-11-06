@@ -72,9 +72,12 @@ Every example uses the *Chinook* sample database (a music store) in
 > **Conventions.** Examples assume the database is declared as `Music` (§3.4). Where the
 > generated SQL helps understanding, it is shown below the YQL, copied from the compiler's output
 > (long column lists are shortened with `…`). Examples that YQL rejects are marked with the error
-> code they produce, and the reason is explained next to them. Chinook's date columns have no
-> CHECK on their format, so the examples also assume the file says
-> `#allow(unchecked_date_format, "Chinook dates are canonical");` (§8.10).
+> code they produce, and the reason is explained next to them. Chinook's tables declare their
+> column types but nothing enforces them, so yqlc would normally check every value it reads from
+> them when the statement runs (§18.5). Chinook's data is known to be good, so the examples also
+> assume the file says `#allow(unenforced_types, "Chinook dates are canonical");`, which skips
+> those checks. The checks on parameters always stay, and they show up in the SQL of every
+> exported function.
 >
 > The Chinook tables used most often are `Track(TrackId, Name, AlbumId?, MediaTypeId, GenreId?,
 > Composer?, Milliseconds, Bytes?, UnitPrice)`, `Album(AlbumId, Title, ArtistId)`,
@@ -121,7 +124,11 @@ $ yqlc -c hello.yql
 -- database: Music (sqlite)
 
 -- statement 1
-SELECT "Genre"."GenreId", "Genre"."Name" FROM "Genre";
+SELECT "Genre"."GenreId",
+  CASE WHEN "Genre"."Name" IS NULL OR (typeof("Genre"."Name") = 'text' AND instr(CAST("Genre"."Name" AS BLOB), x'00') = 0
+                                       AND length("Genre"."Name") <= 120)
+       THEN "Genre"."Name" ELSE json_extract('{}', 'yqlc: Genre.Name holds a value that is not String<120>') END AS "Name"
+  FROM "Genre";
 ```
 
 There are three parts:
@@ -131,6 +138,12 @@ There are three parts:
 - `Music.Genre` is a **table**. `.all_rows()` and `.all_cols()` are **safety markers** that say
   "yes, I really mean every row and every column" (chapter 4).
 - `!` **fires** the query. Until it is fired, a query is just a value (§3.5).
+
+The `CASE … END` around `Name` is a **runtime check**. Chinook declares `Name` as
+`NVARCHAR(120)`, so its type is a `String<120>?`, but SQLite does not enforce declared types: the
+column could hold a longer text, or a number. yqlc checks each value as the query reads it, and
+the query fails rather than return a value that does not match its type (§18.5). `GenreId` needs
+no check, because it is the table's `INTEGER PRIMARY KEY` and always an integer.
 
 Without `-o`, the SQL goes to standard output and the diagnostics to standard error. With
 `-o out/`, yqlc writes one `.sql` file per database plus a `.json` manifest that describes the
@@ -236,8 +249,13 @@ fn track_by_id(id: i64) -> Track? = Music.Track.where(.TrackId == id).all_cols()
 ```sql
 -- name: track_by_id :one
 -- params: ?1 id i64
-SELECT "Track"."TrackId", "Track"."Name", … FROM "Track" WHERE "Track"."TrackId" = ?1 LIMIT 1;
+SELECT "Track"."TrackId", "Track"."Name", … FROM "Track"
+  WHERE "Track"."TrackId" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract('{}', 'yqlc: parameter id is not a valid i64') END
+  LIMIT 1;
 ```
+
+The parameter becomes the placeholder `?1`, wrapped in a check: if the application binds
+something that is not an integer, the statement fails instead of quietly matching nothing (§18.5).
 
 Change data, with the same checks:
 
@@ -562,7 +580,7 @@ insert or a `T?` argument (chapter 7). Anywhere else it is E0302.
 | Literal | Type | Format |
 |---|---|---|
 | `date"2009-01-31"` | `Date` | `YYYY-MM-DD` |
-| `time"13:05:00"`, `time"13:05:00.250"` | `Time` | `HH:MM:SS`, optional fraction of 1 to 9 digits |
+| `time"13:05:00"`, `time"13:05:00.250"` | `Time` | `HH:MM:SS`, optional fraction of 1 to 3 digits |
 | `datetime"2009-01-31T13:05:00"` | `DateTime` | a date, `T` or a space, and a time |
 
 Dates must exist in the calendar: `date"2023-02-29"` is E0006, `date"2024-02-29"` is fine. Hours go
@@ -573,14 +591,15 @@ Music.Track.where(.TrackId == 1).select(date"2023-02-29" as d)!;
 ```
 
 Times and date-times are **normalized** to SQLite's text format, so that equal instants compare
-equal as text. The `T` becomes a space and trailing zeros of the fraction are removed:
+equal as text. The `T` becomes a space, and a fraction is written with exactly three digits, or
+left out when it is zero (more precision than milliseconds is E0006):
 
 ```yql
-Music.Track.where(.TrackId == 1).select(time"13:05:00.500" as t, datetime"2009-01-31T13:05:00.000" as dt)!;
+Music.Track.where(.TrackId == 1).select(time"13:05:00.5" as t, datetime"2009-01-31T13:05:00.000" as dt)!;
 ```
 
 ```sql
-SELECT '13:05:00.5' AS "t", '2009-01-31 13:05:00' AS "dt" FROM "Track" WHERE "Track"."TrackId" = 1;
+SELECT '13:05:00.500' AS "t", '2009-01-31 13:05:00' AS "dt" FROM "Track" WHERE "Track"."TrackId" = 1;
 ```
 
 ### 5.5 UUIDs and bytes
@@ -651,6 +670,12 @@ can't be used (E0502). It doesn't stop you from using the rest of the table, but
 that table is an error, because it would include the column.
 
 Columns of a **view** are always nullable: SQLite does not record `NOT NULL` for them.
+
+A declared type is only a promise on SQLite: an `NVARCHAR(200)` column will store a 300-character
+string, or a number, without complaint. YQL keeps the promise for you. A column whose type the
+database enforces (a STRICT table, or the CHECK constraints that `create table` writes, §15.1) is
+read as it is; any other column is checked as the statement reads it, and a value that does not
+fit its type makes the statement fail (§18.5).
 
 ### 6.3 No implicit conversions
 
@@ -752,8 +777,9 @@ Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
 
 Lengths don't matter when comparing strings, only when **storing** them. A `String<N>` fits into a
 column of `String<M>` when `N <= M`, and anything fits into an unbounded `String`. An unbounded
-`String` never fits a bounded column: it needs `.truncate(n)` (E0303, §14.3). For parameters of
-exported functions, the length is recorded in the manifest (§17.4).
+`String` never fits a bounded column: it needs `.truncate(n)` (E0303, §14.3). A `String<N>`
+parameter of an exported function is checked when the statement runs, so a longer argument makes
+it fail (§13.2), and its length is recorded in the manifest as well (§17.4).
 
 ---
 
@@ -980,8 +1006,14 @@ fn tracks_starting_with(prefix: String) = Music.Track.where(.Name.starts_with(pr
 ```sql
 -- name: tracks_starting_with :many
 -- params: ?1 prefix String
-SELECT "Track"."Name" FROM "Track" WHERE substr("Track"."Name", 1, length(?1)) = ?1;
+SELECT "Track"."Name" FROM "Track" WHERE (SELECT substr(s, 1, length(p)) = p FROM (SELECT "Track"."Name" AS s,
+  CASE WHEN typeof(?1) = 'text' AND instr(CAST(?1 AS BLOB), x'00') = 0 THEN ?1
+       ELSE json_extract('{}', 'yqlc: parameter prefix is not a valid String') END AS p));
 ```
+
+The `CASE` is the runtime check every parameter gets (§18.5). Because `prefix` is used twice, the
+checked value is computed once in a small subquery and named `p`, instead of writing the check
+out twice.
 
 ### 8.6 Patterns with `.like`
 
@@ -1077,21 +1109,14 @@ in one statement.
 
 **Checked formats.** SQLite stores dates as text, and its date functions return NULL for text in
 any other format than `YYYY-MM-DD`, `HH:MM:SS` or `YYYY-MM-DD HH:MM:SS[.fff]`. A `DateTime` column
-holding `2021/01/31` would make `.year()` NULL although its type is `i32`. So the date functions
-of this section need to know that the column's format is enforced:
-
-- Tables made with `create table` (chapter 15) get a CHECK constraint on every date column, such as
-  `CHECK ("d" IS date("d"))`, and SQLite refuses any other text.
-- On a column without such a check, a date function is the deny-by-default lint
-  `unchecked_date_format`. Add the constraint to the table, or, if you know the stored dates are
-  canonical, say so once for the file:
-
-```yql error=unchecked_date_format
-Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;   -- no CHECK on InvoiceDate
-```
+holding `2021/01/31` would make `.year()` NULL although its type is `i32`. That can't happen:
+tables made with `create table` (chapter 15) refuse such text with a CHECK constraint, and a column
+whose format nothing enforces is checked when it is read, so the statement fails with
+`yqlc: Invoice.InvoiceDate holds a value that is not DateTime` instead (§18.5). If you know the
+stored values are right, the file can say so and skip those checks:
 
 ```yql
-#allow(unchecked_date_format, "Chinook stores every date as YYYY-MM-DD HH:MM:SS");
+#allow(unenforced_types, "Chinook stores every date as YYYY-MM-DD HH:MM:SS");
 
 Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;
 ```
@@ -1136,9 +1161,15 @@ Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate + days(30) as due, .Inv
 ```
 
 ```sql
-SELECT datetime("Invoice"."InvoiceDate", '+30 days') AS "due", date(date("Invoice"."InvoiceDate"), '+1 months') AS "next_month"
+SELECT coalesce(datetime("Invoice"."InvoiceDate", '+30 days'), json_extract('{}', 'yqlc: a date shifted outside the years 0000-9999')) AS "due",
+       coalesce(date(date("Invoice"."InvoiceDate"), '+1 months'), json_extract('{}', 'yqlc: a date shifted outside the years 0000-9999')) AS "next_month"
   FROM "Invoice" WHERE "Invoice"."InvoiceId" = 1;
 ```
+
+SQLite's dates span the years 0000 to 9999, and its date functions return NULL for a result
+outside them. YQL wraps each shift in a check (the `coalesce`), so the statement fails with
+`yqlc: a date shifted outside the years 0000-9999` instead, and the result of date arithmetic is
+never nullable (§18.4).
 
 The count may be a parameter or an expression, and dates may come from parameters too:
 
@@ -1153,12 +1184,18 @@ fn older_than(n: i64) = Music.Invoice.where(.InvoiceDate + days(n) < now()).sele
 ```sql
 -- name: week_before :many
 -- params: ?1 since DateTime
-SELECT "Invoice"."InvoiceId", "Invoice"."Total" FROM "Invoice" WHERE "Invoice"."InvoiceDate" >= datetime(?1, '-7 days');
+SELECT "Invoice"."InvoiceId", "Invoice"."Total" FROM "Invoice" WHERE "Invoice"."InvoiceDate" >= coalesce(datetime(
+  CASE WHEN (?1 IS datetime(?1) OR ?1 IS strftime('%Y-%m-%d %H:%M:%f', ?1)) THEN ?1
+       ELSE json_extract('{}', 'yqlc: parameter since is not a valid DateTime') END, '-7 days'), json_extract(…));
 
 -- name: older_than :many
 -- params: ?1 n i64
-SELECT "Invoice"."InvoiceId" FROM "Invoice" WHERE datetime("Invoice"."InvoiceDate", (?1) || ' days') < datetime('now');
+SELECT "Invoice"."InvoiceId" FROM "Invoice" WHERE coalesce(datetime("Invoice"."InvoiceDate",
+  (CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END) || ' days'), json_extract(…)) < datetime('now');
 ```
+
+A `DateTime` parameter is checked like every parameter: the application must bind text in the
+canonical format (`2024-01-31 13:05:00`), or the statement fails.
 
 A `Date` has no time of day, so adding hours, minutes or seconds to it is E0354; convert it with
 `DateTime(x)` first. An interval anywhere else (on its own, before the date, on a number, or on a
@@ -1388,7 +1425,7 @@ Music.Album.where(a => Music.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId && t
 ```
 
 ```sql
-SELECT "Album"."Title" FROM "Album" WHERE EXISTS (SELECT 1 FROM "Track" WHERE (COALESCE("Track"."AlbumId", 0) = "Album"."AlbumId") AND ("Track"."Milliseconds" > 600000));
+SELECT "Album"."Title" FROM "Album" WHERE EXISTS (SELECT 1 AS "one" FROM "Track" WHERE (COALESCE("Track"."AlbumId", 0) = "Album"."AlbumId") AND ("Track"."Milliseconds" > 600000));
 ```
 
 `.Col` always means the innermost query; the enclosing row is reached only through its lambda
@@ -1873,7 +1910,7 @@ Functions come in two kinds, and the `!` decides which:
 | body ends with `!` | no | yes |
 | what it is | an alias with parameters | a named, prepared statement |
 | checked | at every call, with the real arguments | once, at its definition |
-| parameters become | the argument expressions | bound placeholders `?1`, `?2`, … |
+| parameters become | the argument expressions | bound placeholders `?1`, `?2`, …, checked at run time |
 | can be called from YQL | yes | no (E0326) |
 | appears in the output | no | yes, with a `-- name:` header and a manifest entry |
 
@@ -1943,19 +1980,25 @@ fn album_tracks(album: i64, n: i64) = Music.Track
 -- name: album_tracks :many
 -- params: ?1 album i64, ?2 n i64
 SELECT "Track"."Name", "Track"."Milliseconds" FROM "Track"
-  WHERE COALESCE("Track"."AlbumId", 0) = ?1 ORDER BY "Track"."Milliseconds" DESC LIMIT max(?2, 0);
+  WHERE COALESCE("Track"."AlbumId", 0) = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract('{}', 'yqlc: parameter album is not a valid i64') END
+  ORDER BY "Track"."Milliseconds" DESC
+  LIMIT max(CASE WHEN typeof(?2) = 'integer' THEN ?2 ELSE json_extract('{}', 'yqlc: parameter n is not a valid i64') END, 0);
 ```
 
-Note `max(?2, 0)`: in SQLite a negative `LIMIT` means "no limit". YQL makes sure a bad argument
-can never turn a limited query into a full table scan. Placeholders are numbered, so a parameter
-used twice is bound once.
+Every use of a parameter is wrapped in a check of its type. The application binds the values, and
+SQLite would accept almost anything: the text `'7'` for `album` would quietly match no row. With
+the check, a value that is not what the parameter's type says makes
+the statement fail with an error that names the parameter (§18.5). The check is a constant for
+the statement, so it does not stop SQLite from using an index.
+
+Note `max(…, 0)` around the limit: in SQLite a negative `LIMIT` means "no limit". YQL makes sure a
+bad argument can never turn a limited query into a full table scan. Placeholders are numbered, so
+a parameter used twice is bound once.
 
 Parameters of exported functions must be values (E0328); a `Query<T>` parameter only makes sense
-for templates. A `String<N>` parameter whose text can end up in the result, or be written into a
-column that does not check its length, raises `unguarded_length` on SQLite (§18.2), because plain
-SQL cannot reject a longer value there; the limit goes into the manifest instead. Columns of tables
-made with `create table` check their length, and a parameter used only in filters is fine: a longer
-value simply matches nothing.
+for templates. A `String<N>` parameter is checked for its length too: a longer argument fails the
+statement with `yqlc: parameter name is not a valid String<50>`, wherever the parameter is used.
+The limit also goes into the manifest (§17.4), so bindings can reject such a value before sending it.
 
 Exported functions are statements, not functions you can call from YQL (E0326). To reuse their
 logic, put it in a template and call the template from both places. A parameter that is never used
@@ -2348,12 +2391,17 @@ fn add_genre(name: String) -> i64 = Music.Genre.insert({ Name: name.truncate(120
 ```sql
 -- name: rename_genre :execrows
 -- params: ?1 id i64, ?2 name String
-UPDATE "Genre" SET "Name" = substr(?2, 1, 120) WHERE "Genre"."GenreId" = ?1;
+UPDATE "Genre" SET "Name" = substr(CASE WHEN typeof(?2) = 'text' AND instr(CAST(?2 AS BLOB), x'00') = 0 THEN ?2 ELSE json_extract(…) END, 1, 120)
+  WHERE "Genre"."GenreId" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END;
 
 -- name: add_genre :one
 -- params: ?1 name String
-INSERT INTO "Genre" ("Name") VALUES (substr(?1, 1, 120)) RETURNING "GenreId";
+INSERT INTO "Genre" ("Name")
+  VALUES (substr(CASE WHEN typeof(?1) = 'text' AND instr(CAST(?1 AS BLOB), x'00') = 0 THEN ?1 ELSE json_extract(…) END, 1, 120))
+  RETURNING "GenreId";
 ```
+
+The `json_extract(…)` parts are the error branches of the parameter checks (§18.5).
 
 Inserting one record returns **exactly** one row (or fails with an error), so its return
 annotation has no `?`: `-> i64`, or `-> Genre` when it returns every column. With
@@ -2389,12 +2437,14 @@ Music.Review.insert({ track: 1, stars: 5, title: "A classic" })!;
 ```sql
 CREATE TABLE "Review" (
   "id" INTEGER PRIMARY KEY,
-  "track" INTEGER NOT NULL REFERENCES "Track" ("TrackId") ON DELETE CASCADE,
-  "stars" INTEGER NOT NULL,
-  "title" VARCHAR(80) NOT NULL CHECK (length("title") <= 80),
-  "body" TEXT,
+  "track" INTEGER NOT NULL CHECK (typeof("track") = 'integer') REFERENCES "Track" ("TrackId") ON DELETE CASCADE,
+  "stars" INTEGER NOT NULL CHECK (typeof("stars") = 'integer'),
+  "title" VARCHAR(80) NOT NULL CHECK (typeof("title") = 'text') CHECK (length("title") <= 80)
+    CHECK (instr(CAST("title" AS BLOB), x'00') = 0),
+  "body" TEXT CHECK (typeof("body") IN ('text', 'null')) CHECK (instr(CAST("body" AS BLOB), x'00') = 0),
   "verified" BOOLEAN NOT NULL DEFAULT 0 CHECK ("verified" IN (0, 1)),
   "created" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    CHECK ("created" IS datetime("created") OR "created" IS strftime('%Y-%m-%d %H:%M:%f', "created"))
 );
 CREATE INDEX "Review_track_stars_idx" ON "Review" ("track", "stars");
 ```
@@ -2405,23 +2455,30 @@ leave out `id` (filled in by the database), `verified` and `created` (they have 
 `body` (nullable), but not `title`.
 
 Each YQL type gets a declared type that reads back as the same YQL type the next time the
-compiler looks at the database. SQLite itself checks almost none of them, so yqlc adds
-**CHECK constraints** where the difference matters: a `String<N>` can never be longer than N
-characters, a `bool` is always 0 or 1, and a `Date`, `Time` or `DateTime` is always text in the
-canonical format (`CHECK ("d" IS date("d"))`), so the date functions of §8.10 never return NULL on
-it. Text columns also refuse the NUL character, at which SQLite's `length()` stops counting. This
-holds even when another program writes to the table.
+compiler looks at the database. SQLite itself checks almost none of them: a column declared
+`INTEGER` stores the text `'abc'` without complaint. So yqlc adds **CHECK constraints** that make
+the column hold exactly what its type says: an `i64` is always an integer, a `String<N>` is text of
+at most N characters, a `bool` is always 0 or 1, and a `Date`, `Time` or `DateTime` is always text
+in the canonical format (`CHECK ("d" IS date("d"))`), so the date functions of §8.10 never return
+NULL on it. Text columns also refuse the NUL character, at which SQLite's `length()` stops
+counting. A nullable column accepts NULL as well (`typeof(x) IN ('integer', 'null')`). This holds
+even when another program writes to the table, and it is why reading the table needs no runtime
+checks (§18.5).
 
-| YQL | Declared as |
-|---|---|
-| `i64` | `INTEGER` (`BIGINT` for a primary key without `@auto`) |
-| `f64` | `REAL` |
-| `Decimal` | `NUMERIC` |
-| `bool` | `BOOLEAN`, with `CHECK (x IN (0, 1))` |
-| `String<N>` | `VARCHAR(N)`, with `CHECK (length(x) <= N)` |
-| `String` | `TEXT` |
-| `Date`, `Time`, `DateTime` | `DATE`, `TIME`, `DATETIME` |
-| `Bytes`, `Uuid`, `Json` | `BLOB`, `UUID`, `JSON` |
+| YQL | Declared as | With the CHECK |
+|---|---|---|
+| `i64` | `INTEGER` (`BIGINT` for a primary key without `@auto`) | `typeof(x) = 'integer'` |
+| `f64` | `REAL` | `typeof(x) = 'real'` |
+| `Decimal` | `NUMERIC` | `typeof(x) IN ('integer', 'real')` |
+| `bool` | `BOOLEAN` | `x IN (0, 1)` |
+| `String<N>` | `VARCHAR(N)` | `typeof(x) = 'text'`, `length(x) <= N`, no NUL |
+| `String` | `TEXT` | `typeof(x) = 'text'`, no NUL |
+| `Date`, `Time`, `DateTime` | `DATE`, `TIME`, `DATETIME` | `x IS date(x)`, `x IS time(x) OR …`, `x IS datetime(x) OR …` |
+| `Bytes` | `BLOB` | `typeof(x) = 'blob'` |
+| `Uuid` | `UUID` | `typeof(x) = 'text'`, `x GLOB '<lowercase 8-4-4-4-12 hex>'` |
+| `Json` | `JSON` | `typeof(x) = 'text'`, `json_valid(x)` |
+
+The `@auto` primary key needs no CHECK: it is SQLite's rowid, which is always an integer.
 
 SQLite has no 32-bit integers, so an `i32` column is E0347 (with a fix to `i64`).
 
@@ -2491,7 +2548,7 @@ Music.Track.where(.featured && .Writer.is_some()).select(.Name, .Writer, .rating
 ```
 
 ```sql
-ALTER TABLE "Track" ADD COLUMN "rating" INTEGER DEFAULT NULL;
+ALTER TABLE "Track" ADD COLUMN "rating" INTEGER DEFAULT NULL CHECK (typeof("rating") IN ('integer', 'null'));
 ALTER TABLE "Track" ADD COLUMN "featured" BOOLEAN NOT NULL DEFAULT 0 CHECK ("featured" IN (0, 1));
 ALTER TABLE "Track" RENAME COLUMN "Composer" TO "Writer";
 CREATE INDEX "Track_rating_idx" ON "Track" ("rating");
@@ -2510,6 +2567,9 @@ SELECT "Track"."Name", "Track"."Writer", "Track"."rating" FROM "Track" WHERE "Tr
 - `.add_index(.A, .B)` adds an index named `Table_A_B_idx` (with `_2`, `_3` … added if that name
   is taken). An index on columns that already have one (a key, a unique column or an earlier
   index) is E0346.
+
+An added column gets the same CHECK constraints as in `create table`, so it is read without runtime
+checks even though the rest of Chinook's `Track` is not (§18.5).
 
 These apply to a table, not to a query: they cannot be combined with `.where(...)`, `.select(...)`
 or a join (E0332), nothing may follow them, and `.all_rows()` before them is redundant (E0306).
@@ -2693,7 +2753,9 @@ a name and a level:
 Warnings fail the build unless you pass `--allow-warnings`, so a clean build has no warnings at
 all. A few lints are **denied** by default (`plaintext_secret`, `cross_join` and the planned
 `not_in_nullable`). Pedantic lints, such as `missing_doc` on exported functions, are off unless you
-pass `--pedantic` or write `#pedantic;` in the file. Appendix D lists every lint with an example.
+pass `--pedantic` or write `#pedantic;` in the file. One lint does more than report:
+`#allow(unenforced_types, "…")` also changes the generated SQL, by reading columns without their
+runtime checks (§18.5). Appendix D lists every lint with an example.
 
 The always-on rules of the language (strict types, NULL handling, safety markers, injection safety)
 are errors, not lints, and cannot be allowed.
@@ -2838,7 +2900,7 @@ SELECT "Genre"."Name" FROM "Genre";
 
 -- name: track_by_id :one
 -- params: ?1 id i64
-SELECT "Track"."TrackId", … FROM "Track" WHERE "Track"."TrackId" = ?1 LIMIT 1;
+SELECT "Track"."TrackId", … FROM "Track" WHERE "Track"."TrackId" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END LIMIT 1;
 ```
 
 Fired statements are numbered per database. Exported functions get sqlc-style `-- name: f :kind`
@@ -2864,7 +2926,7 @@ query precisely enough to generate typed bindings for a host language. This is t
       "name": "track_by_id",
       "doc": "One track by id.",
       "kind": "one",
-      "sql": "SELECT \"Track\".\"TrackId\", … FROM \"Track\" WHERE \"Track\".\"TrackId\" = ?1 LIMIT 1;",
+      "sql": "SELECT \"Track\".\"TrackId\", … FROM \"Track\" WHERE \"Track\".\"TrackId\" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract('{}', 'yqlc: parameter id is not a valid i64') END LIMIT 1;",
       "params": [
         { "name": "id", "placeholder": "?1", "type": "i64", "nullable": false, "max_len": null }
       ],
@@ -2879,7 +2941,7 @@ query precisely enough to generate typed bindings for a host language. This is t
       "name": "composer",
       "doc": "The composer of a track, if there is one.",
       "kind": "one",
-      "sql": "SELECT \"Track\".\"Composer\" FROM \"Track\" WHERE \"Track\".\"TrackId\" = ?1 LIMIT 1;",
+      "sql": "SELECT \"Track\".\"Composer\" FROM \"Track\" WHERE \"Track\".\"TrackId\" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END LIMIT 1;",
       "params": [
         { "name": "id", "placeholder": "?1", "type": "i64", "nullable": false, "max_len": null }
       ],
@@ -2895,14 +2957,15 @@ query precisely enough to generate typed bindings for a host language. This is t
 When the file contains `#allow` attributes, each one is listed with its reason and line:
 
 ```text
-"allows": [{ "lint": "unguarded_length", "reason": "bindings check the manifest", "line": 21 }]
+"allows": [{ "lint": "inexact_decimal", "reason": "report values are rounded to cents for display", "line": 21 }]
 ```
 
 - `type` is the base type; nullability is a separate field. `max_len` is the `N` of a `String<N>`,
-  and `null` otherwise. Bindings should reject longer parameter values, because SQLite can't.
+  and `null` otherwise. The SQL rejects a longer parameter value when it runs (§18.5); bindings
+  can reject it earlier, before a round trip to the database.
 - A parameter used as an interval count (`x + days(n)`) also has `min` and `max`: the counts that
-  keep a date within the years 0000 to 9999. Outside them SQLite's date functions return NULL, so
-  bindings should reject such values.
+  can keep a date within the years 0000 to 9999. A larger count always makes the statement fail
+  (§18.4), so bindings can reject it up front.
 - `doc` is the `---` comment (lines joined with `\n`), or `null`.
 - `columns` is empty for writes without `.returning`.
 - `allows` lists every `#allow(lint, "reason")` in the file, with its line.
@@ -2966,7 +3029,9 @@ Generated SQL is meant to be correct before it is pretty:
 - operations are parenthesized whenever SQLite's precedence differs from YQL's (for example `||`
   binds tighter than `*` in SQLite), and often when it doesn't;
 - expressions that would have to repeat a complex operand, such as `//` with a complex divisor,
-  bind it once in a small subquery instead, so the SQL never grows exponentially.
+  bind it once in a small subquery instead, so the SQL never grows exponentially;
+- values the database does not vouch for (parameters, and columns whose type is not enforced)
+  are wrapped in `CASE WHEN … ELSE json_extract('{}', 'yqlc: …') END` checks (§18.5).
 
 Parameters are always bound placeholders. Nothing from a parameter is ever pasted into SQL text,
 and identifiers are always static, so a YQL program cannot produce an injectable query.
@@ -2985,6 +3050,7 @@ SQLite is a small, dynamically typed database, and YQL works around several of i
 | Whole numbers in `NUMERIC` columns are stored as integers, so `/` truncates | Decimal division is done in floating point (`CAST(a AS REAL) / b`) |
 | `trim(x)` only strips spaces | `.trim()` strips spaces, tabs, line feeds, vertical tabs, form feeds and carriage returns |
 | A negative `LIMIT` means no limit | parameter limits and offsets are emitted as `max(?N, 0)` |
+| Declared column types are not enforced, and bound parameters can have any type | values are checked when the statement runs (§18.5) |
 | Integer overflow at run time silently becomes floating point | constant overflow is a compile error |
 | Bad text silently converts to `0` | text-to-number conversions are refused |
 | Dates and times are stored as text | literals are normalized to SQLite's text format (§5.4) |
@@ -3002,19 +3068,21 @@ by default), and you decide:
   fine. Decimal constants with more than about 15 significant digits also lose precision in SQLite.
 - **`ascii_case_mapping`.** `lower` and `upper` only change ASCII letters, so `"É".lower()` stays
   `É`. Raised for every `.lower()` / `.upper()`, except on ASCII-only literals.
-- **`unguarded_length`.** SQLite can't reject a too-long `String<N>` parameter in plain SQL (it has
-  no `RAISE` outside triggers), so the limit is only in the manifest. It is raised when the
-  parameter's text can reach a result column or a column without a `CHECK (length(c) <= N)`.
+
+Types that SQLite does not enforce are not on this list: yqlc checks them at run time instead
+(§18.5).
 
 ### 18.3 Known limitations
 
 - Integer arithmetic on columns that overflows at run time silently becomes floating point.
 - Comparing date and time columns compares text, so it is only correct when the stored values
-  use the canonical format of the literals.
+  use the canonical format of the literals. That is guaranteed for columns that are checked
+  (§18.5), and an assumption for those read under `#allow(unenforced_types, …)`.
 - `Uuid` values are compared as text, exactly as written: `uuid"0F8F…"` and `uuid"0f8f…"` are
   different values.
 - The generated SQL uses window functions (SQLite 3.25 or newer), `NULLS LAST` (3.30),
-  `RETURNING` (3.35) and `RIGHT`/`FULL JOIN` (3.39).
+  `RETURNING` (3.35), the built-in JSON functions of the runtime checks (3.38, §18.5) and
+  `RIGHT`/`FULL JOIN` (3.39).
 
 ### 18.4 Dates, times and rounding
 
@@ -3029,20 +3097,20 @@ functions (§8.10) compile to them, and a few of their rules show through:
 - **`DateTime` arithmetic drops fractions of a second.** `datetime(x, '+1 days')` returns whole
   seconds, so `datetime"2024-01-01T00:00:00.5" + days(1)` is `2024-01-02 00:00:00`. `.second()`
   drops the fraction as well.
-- **Years 0000 to 9999.** Outside them SQLite's date functions return NULL. A constant shift that
-  leaves the range, like `+ years(10000)`, is E0313. A parameter count gets `min`/`max` in the
-  manifest (§17.4) for the application to check, and a count computed any other way (from a column,
-  `n * 7`) makes the result nullable: `.InvoiceDate + days(.CustomerId)` is `DateTime?`. The range
-  bounds the shift, not the result: a stored date close to 9999-12-31 shifted forward still gives
-  NULL, like an integer overflow.
-- **Stored text must be canonical.** A date column without a CHECK on its format raises
-  `unchecked_date_format` when a date function reads it (§8.10).
+- **Years 0000 to 9999.** Outside them SQLite's date functions return NULL. YQL checks every
+  shifted date instead, so a result outside the range makes the statement fail with
+  `yqlc: a date shifted outside the years 0000-9999`, and date arithmetic is never nullable:
+  `.InvoiceDate + days(.CustomerId)` is a `DateTime`. A constant shift that leaves the range, like
+  `+ years(10000)`, is already E0313 at compile time, and a parameter count gets `min`/`max` in the
+  manifest (§17.4) so the application can reject hopeless counts up front.
+- **Stored text must be canonical.** The date functions return NULL for text in another format. A
+  date column without a CHECK on its format is therefore checked when it is read (§18.5), unless
+  the file allows `unenforced_types`.
 - **Parts of a date are `i32`.** `.year()` and the other parts return `i32`, so a comparison needs
   an `i32` literal: `.InvoiceDate.year() == 2022i32`.
 - **Text SQLite cannot read becomes NULL.** That is why `Date("…")` and the other conversions from
-  `String` are nullable. A date *column* whose stored text is not in the canonical format
-  (`YYYY-MM-DD`, `HH:MM:SS`, `YYYY-MM-DD HH:MM:SS`) also yields NULL from the date functions,
-  although its type says otherwise; keep stored dates canonical (§18.3).
+  `String` are nullable. A date *column* never gets that far: its text is checked when it is read
+  (§18.5), or it is known to be canonical.
 - **`round` rounds halves away from zero**, so `round(2.5)` is `3.0` and `round(-2.5)` is `-3.0`.
   It works in floating point, also on `Decimal`, so `round(2.675d, 2)` is `2.67`; on a `Decimal` it
   raises `inexact_decimal` (§18.2).
@@ -3050,6 +3118,109 @@ functions (§8.10) compile to them, and a few of their rules show through:
   number as a Julian day. Only text SQLite cannot read at all becomes NULL.
 - **Literals keep milliseconds.** `datetime"2024-01-01T10:00:00.5"` is stored as
   `2024-01-01 10:00:00.500`, the way SQLite writes fractions; more precision than that is E0006.
+
+### 18.5 Runtime checks
+
+SQLite is dynamically typed. A column declared `INTEGER` will store `'abc'`, an `NVARCHAR(200)`
+column a thousand characters, and a `DATETIME` column `2021/01/31`, and the driver of your
+application will bind whatever you hand it to a placeholder. yqlc can't prevent that at compile
+time, but it can keep one promise: **every value a statement produces is exactly what its YQL type
+says, or the statement fails.** A `.year()` that is typed `i32` is never NULL because a date was
+stored in the wrong format, and a `String<200>` is never 300 characters long.
+
+Where the database does not guarantee a type, the generated SQL checks the value when the
+statement runs. Every check has the same shape:
+
+```sql
+CASE WHEN <the value is valid> THEN <the value> ELSE json_extract('{}', 'yqlc: <message>') END
+```
+
+SQLite has no way to raise an error from a query (`RAISE` works only in triggers), but
+`json_extract` with an invalid path is an error that carries the path's text, and `CASE` evaluates
+it only when the value is invalid. Your application sees the error with the message in it:
+
+```text
+bad JSON path: 'yqlc: parameter n is not a valid String<5>'
+```
+
+Look for `yqlc:` in the error text to tell these failures apart from others. This needs SQLite
+3.38 or newer, where the JSON functions are built in.
+
+**What is checked.**
+
+- **Parameters** of exported functions, always, at every use: the application binds them, and the
+  type in the manifest is only a promise. An `i64` must be an integer, an `i32` an integer in its
+  range, a `String<N>` text of at most N characters, a `Date` text in the canonical format, and so
+  on (an integer bound to an `f64` parameter is accepted and converted). NULL is accepted only for
+  a `T?` parameter. A checked parameter is still a constant for the statement, so filters on it
+  use indexes as before.
+- **Columns**, where they are read, but only when the database does not already enforce their
+  type. A column is enforced when its table is STRICT (for `INTEGER`, `REAL` and `BLOB`; a `TEXT`
+  column also needs the CHECK that refuses NUL), or when it has the CHECK constraints that
+  `create table` writes (§15.1). Chinook has neither, so all of its columns would be checked,
+  except the `INTEGER PRIMARY KEY` ones, which are always integers. Columns of views are checked
+  too, while columns of a `let` are not: their values were checked where the `let` read them.
+- **Date arithmetic.** A shifted date outside the years 0000 to 9999 fails the statement with
+  `yqlc: a date shifted outside the years 0000-9999` instead of becoming NULL (§18.4).
+
+Without the book's usual `#allow` (see the preface), a query on Chinook shows the column checks:
+
+```yql
+-- this file does not say #allow(unenforced_types, …)
+Music.Invoice.where(.Total > 20.0d).select(.InvoiceId, .InvoiceDate)!;
+```
+
+```sql
+SELECT "Invoice"."InvoiceId",
+       CASE WHEN ("Invoice"."InvoiceDate" IS datetime("Invoice"."InvoiceDate")
+                  OR "Invoice"."InvoiceDate" IS strftime('%Y-%m-%d %H:%M:%f', "Invoice"."InvoiceDate"))
+            THEN "Invoice"."InvoiceDate"
+            ELSE json_extract('{}', 'yqlc: Invoice.InvoiceDate holds a value that is not DateTime') END AS "InvoiceDate"
+  FROM "Invoice"
+  WHERE CASE WHEN typeof("Invoice"."Total") IN ('integer', 'real') THEN "Invoice"."Total"
+             ELSE json_extract('{}', 'yqlc: Invoice.Total holds a value that is not Decimal') END > 20.0;
+```
+
+If one of the matching invoices had `2021/01/31` as its date, the statement would fail with
+`bad JSON path: 'yqlc: Invoice.InvoiceDate holds a value that is not DateTime'`. Rows that SQLite
+returned before it reached that invoice may already have reached your application; a write that
+fails this way changes nothing.
+
+**What it costs.** The checks on values that are only returned are cheap. A checked column in a
+filter is more expensive: SQLite cannot use an index for `CASE … END = 5`, so
+`.where(.CustomerId == 5)` on Chinook's `Invoice` scans its index instead of searching it.
+
+**Turning the column checks off.** When you know that the data has its declared types, because
+only your own application writes it, or because you have checked it, say so with
+`#allow(unenforced_types, "<why>")`. Like any `#allow`, it applies to the next item, or to the
+whole file when written with `;`, and the reason goes into the manifest (§17.4):
+
+```yql
+#allow(unenforced_types, "Chinook is a read-only sample whose values all have their declared types");
+
+Music.Invoice.where(.Total > 20.0d).select(.InvoiceId, .InvoiceDate)!;
+```
+
+```sql
+SELECT "Invoice"."InvoiceId", "Invoice"."InvoiceDate" FROM "Invoice" WHERE "Invoice"."Total" > 20.0;
+```
+
+The checks of parameters and of date arithmetic stay: they protect against the application and
+against the calendar, not against the stored data. `unenforced_types` is a pedantic lint
+(§16.3): with `#pedantic;` each checked column read is reported, which is a quick way to find the
+places a file depends on unenforced data, and `#deny(unenforced_types);` makes every one an error.
+
+**Not needing checks at all.** The better fix is a schema that enforces its types. Tables made
+with `create table` (§15.1) and columns added with `.add_column` carry the CHECK constraints yqlc
+recognizes, so they are read without checks. For a table made elsewhere, use a STRICT table, or
+add the same CHECKs. yqlc recognizes them only in exactly the form `create table` writes, so
+`CHECK (typeof(x) = 'integer' OR x > 0)` does not count.
+
+**The limit.** CHECK constraints hold only for writes that go through SQLite with its default
+settings. A program that turns them off with `PRAGMA ignore_check_constraints = ON`, or that edits
+the database file directly, can still store values the table claims to refuse, and yqlc then
+reads them unchecked. That is why only enforced columns are read without checks, and why reading
+any other column unchecked needs an explicit `#allow` with a reason.
 
 ---
 
@@ -3076,14 +3247,17 @@ fn album_page(album: i64, size: i64, skip: i64) = Music.Track
 -- name: album_page :many
 -- params: ?1 album i64, ?2 size i64, ?3 skip i64
 SELECT "Track"."TrackId", "Track"."Name", "Track"."Milliseconds" / 1000 - (…) AS "seconds" FROM "Track"
-  WHERE COALESCE("Track"."AlbumId", 0) = ?1 ORDER BY "Track"."TrackId" LIMIT max(?2, 0) OFFSET max(?3, 0);
+  WHERE COALESCE("Track"."AlbumId", 0) = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract(…) END
+  ORDER BY "Track"."TrackId"
+  LIMIT max(CASE WHEN typeof(?2) = 'integer' THEN ?2 ELSE json_extract(…) END, 0)
+  OFFSET max(CASE WHEN typeof(?3) = 'integer' THEN ?3 ELSE json_extract(…) END, 0);
 ```
 
 ### 19.2 A search box
 
-User input is matched as plain text, never as a pattern. The parameter is an unbounded `String`;
-a `String<N>` would work just as well here, because a parameter used only in a filter can't put
-too-long text anywhere (§13.2).
+User input is matched as plain text, never as a pattern. The parameter is an unbounded `String`.
+A `String<N>` would also work, and would make the statement fail on longer search text (§13.2);
+choose it when the application should limit what users type, not because the query needs it.
 
 ```yql
 --- Tracks whose name or composer contains the search text.
@@ -3210,7 +3384,8 @@ fn monthly_sales(year: i32) = monthly
 -- params: ?1 year i32
 WITH "monthly" AS (SELECT CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER) AS "year",
     CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER) AS "month", COUNT(*) AS "invoices", SUM("Invoice"."Total") AS "revenue"
-  FROM "Invoice" WHERE CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER) = ?1
+  FROM "Invoice" WHERE CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER)
+    = CASE WHEN typeof(?1) = 'integer' AND ?1 BETWEEN -2147483648 AND 2147483647 THEN ?1 ELSE json_extract(…) END
   GROUP BY CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER), CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER))
 SELECT "monthly"."month", "monthly"."invoices", round("monthly"."revenue", 2) AS "revenue",
        round(SUM("monthly"."revenue") OVER (ORDER BY "monthly"."month"), 2) AS "year_to_date"
@@ -3219,7 +3394,8 @@ SELECT "monthly"."month", "monthly"."invoices", round("monthly"."revenue", 2) AS
 
 The filter on `.year`, a group key of the `let`, is written on the outer query but appears inside
 the `WITH`: the optimizer moves it before the grouping, so only that year's invoices are grouped
-(§17.5). The parameter is an `i32`, the type of `.year()`, so the application passes the year as is. On
+(§17.5). The parameter is an `i32`, the type of `.year()`, so the application passes the year as is (and its check
+refuses one outside the 32-bit range). On
 Chinook, `monthly_sales(2022)` starts with `1 | 7 | 52.62 | 52.62` and `2 | 7 | 46.62 | 99.24`.
 
 ### 19.10 Top three tracks of each album
@@ -3472,7 +3648,6 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `count_nullable` | warn | `count(x)` on a nullable `x` | `count(.Composer)` |
 | `inexact_decimal` | warn | `Decimal` arithmetic on columns, `sum`/`avg` of `Decimal`, on SQLite | `.UnitPrice * 2d` |
 | `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite, except on ASCII literals | `.Name.lower()` |
-| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite whose text can reach the result or a column without a length CHECK | `fn f(s: String<50>) = M.Genre.insert({ GenreId: 9, Name: s })!` |
 | `update_pk` | warn | an update that sets a primary key column | `.update({ TrackId: 6 })` |
 | `delete_without_returning_in_tx` | warn | a delete inside `tx { }` without `.returning(...)` | §14.7 |
 | `drop_in_script` | warn | `.drop()`, `.truncate()` or `.drop_column(...)` outside `tx { }` | §15.4 |
@@ -3485,8 +3660,8 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `unused_db` | warn | a database that is never used | |
 | `shadowed_binding` | warn | a parameter, local alias or lambda parameter that hides a top-level name | `fn f(Music: i64)` |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function | `fn days(n: i64) = …` (§13.6) |
-| `unchecked_date_format` | **deny** | a date function on a date column without a CHECK on its format | `.InvoiceDate.year()` on Chinook (§8.10) |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment | |
+| `unenforced_types` | pedantic | a read of a column whose type the database does not enforce, which is checked at run time; allowing it reads such columns unchecked | `.InvoiceDate` on Chinook (§18.5) |
 | `impact` | — | not a lint, but `#allow(impact, "reason")` exempts an item from thresholds | §14.8 |
 
 The "unused" lints are skipped when the file has syntax errors, or when an expansion limit stopped
