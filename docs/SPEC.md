@@ -771,13 +771,16 @@ Invariants:
   and projects (no grouping, `.distinct()`, ordering, limits, aggregates, window functions or set
   operations). Its sources, joins and filters move into the query, and its columns are replaced by
   their expressions. Not done when the query has right/full joins, a set operation, a correlated
-  subquery reading the `let`, or a join alias that the `let` also uses. `let rec` is never inlined.
+  subquery reading the `let`, a join alias or subquery alias that the `let` also uses (references
+  would bind to the wrong table), or a constant `let` column used as a bare `order_by` / `group_by`
+  key (SQLite reads an integer there as a column position). `let rec` is never inlined.
   Unused `let`s are never emitted in the first place.
 - Pushdown: in a grouped `let` read once as the main source, the conjuncts of the outer filter that
   only test group keys (no aggregates, windows or subqueries) move into the `let`'s `WHERE`. Not
-  done when the `let` has window functions, limits or a set operation.
+  done when the `let` has window functions, limits or a set operation, nor for text keys of a table
+  that declares a `COLLATE` (a NOCASE group holds values a BINARY test tells apart).
 - `.in(subquery)` → `EXISTS (… AND x = col)` when the subquery is correlated, its column is non-null,
-  and it has no grouping, limit or set operation: EXISTS stops at the first match and can use an
+  it has no grouping, limit or set operation, and `x` uses no alias the subquery declares: EXISTS stops at the first match and can use an
   index. An uncorrelated `.in` stays: SQLite computes its list once. Both sides are non-null, so
   `!x.in(q)` keeps its meaning. `x = col` keeps the collation `IN` would use.
 
