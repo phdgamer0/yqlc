@@ -553,7 +553,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr { kind: ExprKind::AddColumn { recv: Box::new(recv), col: Box::new(col), call_span }, span });
         }
         if self.at(T::Lpar) {
-            let args = self.args()?;
+            let args = self.args(name.name == "over")?;
             let call_span = dot.start..self.prev_end();
             let span = recv.span.start..self.prev_end();
             Ok(Expr { kind: ExprKind::Method { recv: Box::new(recv), name, args, call_span }, span })
@@ -620,18 +620,25 @@ impl<'a> Parser<'a> {
         Ok(Attr { name, args, span: start..self.prev_end() })
     }
 
-    fn args(&mut self) -> PResult<Vec<Arg>> {
+    /// A call's arguments. `named`: `name: value` arguments are allowed (in `.over(...)`).
+    fn args(&mut self, named: bool) -> PResult<Vec<Arg>> {
         self.expect(T::Lpar, "`(`")?;
         let mut args = Vec::new();
         while !self.at(T::Rpar) {
+            let mut arg_name = None;
             if self.at(T::Identifier) && self.peek_at(1).token_type == T::Colon {
-                let s = self.peek().span.start..self.peek_at(1).span.end;
-                self.unsupported(s, "named arguments (`name: value`)");
-                return Err(Reported);
+                if !named {
+                    let s = self.peek().span.start..self.peek_at(1).span.end;
+                    self.unsupported(s, "named arguments (`name: value`) outside `.over(...)`");
+                    return Err(Reported);
+                }
+                let t = self.bump();
+                arg_name = Some(Ident { name: t.value.clone(), span: t.span.clone() });
+                self.bump();
             }
             let expr = self.expr(0)?;
             let alias = if self.eat(T::As) { Some(self.member_name()?) } else { None };
-            args.push(Arg { expr, alias });
+            args.push(Arg { expr, alias, name: arg_name });
             if !self.eat(T::Comma) {
                 break;
             }
@@ -699,7 +706,7 @@ impl<'a> Parser<'a> {
                 let name = Ident { name: v, span: t.span.clone() };
                 self.bump();
                 if self.at(T::Lpar) {
-                    let args = self.args()?;
+                    let args = self.args(false)?;
                     let span = name.span.start..self.prev_end();
                     Ok(Expr { kind: ExprKind::Call { name, args }, span })
                 }
@@ -773,7 +780,7 @@ impl<'a> Parser<'a> {
             while !self.at(T::Rpar) {
                 let expr = self.expr(0)?;
                 let alias = if self.eat(T::As) { Some(self.member_name()?) } else { None };
-                items.push(Arg { expr, alias });
+                items.push(Arg { expr, alias, name: None });
                 if !self.eat(T::Comma) {
                     break;
                 }

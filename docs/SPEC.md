@@ -731,7 +731,7 @@ Rules:
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
 | E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse |
 | E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
@@ -1103,11 +1103,61 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `#allow(impact, "reason")` exempts it). Writes to tables the script created are not counted
   and need no note: such a table holds only rows the script put there.
 
-## 21. Open questions
+## 21. Semantics decided during implementation (milestone 6: dates, math, windows)
+
+**Dates and times (SQLite)**
+- Values are stored as text in the canonical formats `YYYY-MM-DD`, `HH:MM:SS` and
+  `YYYY-MM-DD HH:MM:SS` (§16). `now()` → `datetime('now')` and `today()` → `date('now')`, both in
+  **UTC**, and constant within one statement.
+- `.year() .month() .day()` work on `Date` and `DateTime`; `.hour() .minute() .second()` on `Time`
+  and `DateTime`. All return `i32` (→ `CAST(strftime('%Y', x) AS INTEGER)` …; `.second()` drops
+  fractions). `.date()` on a `DateTime` → `Date` (`date(x)`).
+- Intervals `days(n)`, `hours(n)`, `minutes(n)`, `seconds(n)`, `months(n)`, `years(n)` take an `i64`
+  and exist only as the right operand of `+` / `-` on a date (E0354 elsewhere).
+  `Date ± days/months/years` → `Date` (`date(x, '+3 days')`); `DateTime ± any interval` → `DateTime`
+  (`datetime(x, …)`). Hours, minutes and seconds on a `Date` and anything on a `Time` are E0354.
+  A non-constant count is spliced as `n || ' days'`.
+  - On SQLite, results of `DateTime` arithmetic have whole seconds (fractions are dropped).
+  - Month and year arithmetic follows SQLite: the day overflows into the next month
+    (`date"2024-01-31" + months(1)` is `2024-03-02`).
+- `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
+  truncated toward zero, as `i64` (computed on Unix seconds, so it is exact).
+- Conversions: `Date(x)` from `DateTime` (`date(x)`), `DateTime(x)` from `Date` (midnight), `Time(x)`
+  from `DateTime`. From a `String` they parse with SQLite's date functions and the result is
+  **nullable** (`Date?`), because text SQLite cannot read becomes NULL.
+- Receivers and operands must be non-null, like every other method (§16).
+
+**Math**
+- `ceil(x)` / `floor(x)` take `f64` or `Decimal` and keep the type. On an integer they are E0319 with
+  a fix that removes the call. They compile to plain arithmetic (SQLite's `ceil`/`floor` exist only in
+  builds with the math functions).
+- `round(x)` / `round(x, n)` take `f64` or `Decimal`, keep the type, and `n` must be an integer literal
+  from 0 to 15. Halves round away from zero (SQLite's `round`).
+- `greatest(a, b, …)` / `least(a, b, …)` take two or more non-null values of the same orderable type
+  (string lengths combine like `if` branches) and compile to SQLite's multi-argument `max` / `min`.
+
+**Window functions**
+- `f.over(partition_by: keys, order_by: keys)`; both named arguments are optional, and each takes one
+  expression or a list `[a, b]`. `order_by` keys may use `.desc()` / `.asc()`.
+- Functions: `row_number() rank() dense_rank()` → `i64`, `percent_rank() cume_dist()` → `f64`,
+  `ntile(n)` (`n` a positive integer literal) → `i64`, `lag(x)`, `lag(x, k)`, `lag(x, k, default)` and the
+  same for `lead` (`k` a non-negative integer literal; the result is nullable unless a non-null
+  default is given), `first_value(x)` → type of `x`, and the aggregates `count() count(x) sum avg min max`.
+  A window aggregate's frame always contains the current row, so it is nullable only when its argument is.
+- Every function except the aggregates needs `order_by` (E0353): without an order their result is arbitrary.
+  With `order_by`, an aggregate is a running value (SQL's default frame: the partition up to the current
+  row and its peers).
+- Window functions are allowed only in `.select(...)` and `.order_by(...)` (E0351), and cannot nest or
+  contain aggregates of a query without `.group_by(...)`. To filter on one, select it and name the query
+  with `let`: `let ranked = …select(…, row_number().over(…) as rn); ranked.where(.rn <= 3)…`.
+- A window function written without `.over(...)` and `.over(...)` on anything else are E0352. A windowed
+  aggregate does not make a query aggregating (`count().over()` keeps every row).
+
+## 22. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 22. Implementation notes
+## 23. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split
@@ -1125,6 +1175,7 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   operations, `let` and `let rec` CTEs.
 - Milestone 5 (done): schema changes (§10, §20) with CHECK-enforced types, the schema model updated
   in order, and validation of every change by SQLite on an empty copy of the schema.
+- Milestone 6: date/time functions, intervals and conversions, `round`/`ceil`/`floor`/`greatest`/`least`,
+  window functions and named arguments in `.over(...)` (§21).
 - Everything else in this spec currently reports E0110 "not supported yet". In particular: `type`,
-  `let` inside fns, scalar subqueries, window functions, `raw`, date functions (except `now()` /
-  `today()` as defaults), `use`, and the other dialects.
+  `let` inside fns, scalar subqueries, `raw`, other named arguments, `use`, and the other dialects.
