@@ -118,6 +118,7 @@ fn simplify(e: &mut TExpr, log: &mut Log) {
             rec(hi);
         }
         TKind::Agg { arg: Some(a), .. } => rec(a),
+        TKind::Window(w) => w.exprs_mut().for_each(rec),
         TKind::Case { scrutinee, whens, otherwise } => {
             if let Some(x) = scrutinee {
                 rec(x);

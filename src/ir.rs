@@ -25,6 +25,65 @@ pub enum Func {
     Trim,
     Length,
     Abs,
+    /// `now()`, `today()`
+    Now,
+    Today,
+    /// `.year()` … `.second()` (the strftime format letter)
+    Extract(char),
+    /// `date(x)`, `datetime(x)`, `time(x)`: conversions and `.date()`
+    DateOf,
+    DateTimeOf,
+    TimeOf,
+    /// `a.diff_days(b)`
+    DiffDays,
+    /// `x ± interval`: args `[x, n]`
+    DateAdd { unit: Unit, sub: bool },
+    Ceil,
+    Floor,
+    /// `round(x, digits)`
+    Round(u8),
+    Greatest,
+    Least,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Days,
+    Hours,
+    Minutes,
+    Seconds,
+    Months,
+    Years,
+}
+
+impl Unit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Unit::Days => "days",
+            Unit::Hours => "hours",
+            Unit::Minutes => "minutes",
+            Unit::Seconds => "seconds",
+            Unit::Months => "months",
+            Unit::Years => "years",
+        }
+    }
+}
+
+/// A function computed over a window of rows: `f(...).over(partition_by: …, order_by: …)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    /// `ntile(n)`
+    Ntile(u64),
+    /// `lag(x, k[, default])`: args `[x]` or `[x, default]`
+    Lag(u64),
+    Lead(u64),
+    FirstValue,
+    Agg(AggFunc),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +149,27 @@ pub enum TKind {
     InSubquery { expr: Box<TExpr>, select: Box<Select>, skip_nulls: bool, correlated: bool },
     /// A parameter of an exported fn, bound at run time. `index` is 0-based.
     Param { index: usize, name: String },
+    /// A window function (boxed: it is large and rare).
+    Window(Box<Window>),
+}
+
+/// `func(args).over(partition_by: partition, order_by: order)`. `count()` has no args.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub func: WinFunc,
+    pub args: Vec<TExpr>,
+    pub partition: Vec<TExpr>,
+    pub order: Vec<OrderKey>,
+}
+
+impl Window {
+    pub fn exprs(&self) -> impl Iterator<Item = &TExpr> {
+        self.args.iter().chain(&self.partition).chain(self.order.iter().map(|k| &k.expr))
+    }
+
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut TExpr> {
+        self.args.iter_mut().chain(self.partition.iter_mut()).chain(self.order.iter_mut().map(|k| &mut k.expr))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -490,6 +570,7 @@ impl TExpr {
             TKind::InList { expr, items } => std::iter::once(&**expr).chain(items.iter()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
+            TKind::Window(w) => w.exprs().collect(),
             TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter().map(|b| &**b).chain(whens.iter().flat_map(|(w, t)| [w, t])).chain(otherwise.iter().map(|b| &**b)).collect(),
             TKind::InSubquery { expr, .. } => vec![expr],
             _ => Vec::new(),
@@ -542,6 +623,7 @@ impl TExpr {
                 hi.rename_alias(from, to);
             }
             TKind::Agg { arg: Some(a), .. } => a.rename_alias(from, to),
+            TKind::Window(w) => w.exprs_mut().for_each(|a| a.rename_alias(from, to)),
             TKind::Case { scrutinee, whens, otherwise } => {
                 if let Some(x) = scrutinee {
                     x.rename_alias(from, to);
@@ -571,9 +653,13 @@ impl TExpr {
         matches!(self.kind, TKind::Agg { .. }) || self.children().iter().any(|c| c.has_agg())
     }
 
+    pub fn has_window(&self) -> bool {
+        matches!(self.kind, TKind::Window(_)) || self.children().iter().any(|c| c.has_window())
+    }
+
     /// Whether the value depends on the current row.
     pub fn has_column(&self) -> bool {
-        matches!(self.kind, TKind::Column { .. } | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. })
+        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. })
             || self.children().iter().any(|c| c.has_column())
     }
 
@@ -594,6 +680,13 @@ impl TExpr {
             (TKind::InList { items: a, .. }, TKind::InList { items: b, .. }) => a.len() == b.len(),
             (TKind::Between { .. }, TKind::Between { .. }) => true,
             (TKind::Agg { func: a, arg: x }, TKind::Agg { func: b, arg: y }) => a == b && x.is_some() == y.is_some(),
+            (TKind::Window(a), TKind::Window(b)) => {
+                a.func == b.func
+                    && a.args.len() == b.args.len()
+                    && a.partition.len() == b.partition.len()
+                    && a.order.len() == b.order.len()
+                    && a.order.iter().zip(&b.order).all(|(k, l)| k.desc == l.desc)
+            }
             (TKind::Case { scrutinee: a, whens: x, otherwise: o }, TKind::Case { scrutinee: b, whens: y, otherwise: p }) => {
                 a.is_some() == b.is_some() && x.len() == y.len() && o.is_some() == p.is_some()
             }

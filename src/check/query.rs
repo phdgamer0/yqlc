@@ -252,7 +252,7 @@ fn select_aliases(s: &Select) -> Vec<String> {
 
 impl<'p> Checker<'p, '_> {
     pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, outputs: Vec::new(), db: q.db.clone() }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), db: q.db.clone() }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -593,6 +593,17 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         if let Some(c) = q.after_filter_clause() {
+            let windowed = q.select.as_ref().is_some_and(|(cols, _)| cols.iter().any(|c| c.expr.has_window()));
+            if windowed && c.0 == "select" && q.group.is_none() {
+                // moving the filter first would not help: the window's column only exists after `.select`
+                self.emit(
+                    Diagnostic::error("E0310", "a query cannot be filtered after its `.select(...)`")
+                        .primary(call.clone(), "`.where()` here")
+                        .secondary(c.1, "selected here, with a window function")
+                        .help("to filter on a window function, name the query with `let` and filter that: `let ranked = …select(…, row_number().over(…) as rn); ranked.where(.rn <= 3)`"),
+                );
+                return false;
+            }
             self.clause_order(name, call, c, "filters run before grouping, projection, ordering and limits; YQL requires them first so the code reads in execution order");
             return false;
         }
@@ -710,7 +721,8 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let agg = if q.group.is_some() { AggCtx::Grouped } else { AggCtx::Whole };
-        let row = self.row_of(q, agg);
+        let mut row = self.row_of(q, agg);
+        row.no_window = None;
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut cols: Vec<OutCol> = Vec::new();
         let mut ok = true;
@@ -803,7 +815,8 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let agg = if q.group.is_some() { AggCtx::Grouped } else { AggCtx::Forbidden("in `.order_by(...)` without `.group_by(...)`") };
-        let row = self.row_of(q, agg);
+        let mut row = self.row_of(q, agg);
+        row.no_window = None;
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut keys = Vec::new();
         let mut ok = true;

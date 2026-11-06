@@ -116,16 +116,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Like { expr: x, pattern } => format!("{} GLOB {}", operand(x), quote_str(&like_to_glob(pattern))),
         // SQLite's one-argument trim only strips spaces; YQL trims all ASCII whitespace
         TKind::Func { func: Func::Trim, args } => format!("trim({}, char(32, 9, 10, 11, 12, 13))", expr(&args[0])),
-        TKind::Func { func, args } => {
-            let name = match func {
-                Func::Lower => "lower",
-                Func::Upper => "upper",
-                Func::Trim => "trim",
-                Func::Length => "length",
-                Func::Abs => "abs",
-            };
-            format!("{name}({})", args.iter().map(expr).collect::<Vec<_>>().join(", "))
-        }
+        TKind::Func { func, args } => func_call(*func, args),
         TKind::Cast { expr: x, to } => {
             let t = match to {
                 Base::I32 | Base::I64 => "INTEGER",
@@ -139,13 +130,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Between { expr: x, lo, hi } => format!("{} BETWEEN {} AND {}", operand(x), operand(lo), operand(hi)),
         TKind::Truncate { expr: x, len } => format!("substr({}, 1, {len})", expr(x)),
         TKind::Agg { func, arg } => {
-            let name = match func {
-                AggFunc::Count => "COUNT",
-                AggFunc::Sum => "SUM",
-                AggFunc::Avg => "AVG",
-                AggFunc::Min => "MIN",
-                AggFunc::Max => "MAX",
-            };
+            let name = agg_name(*func);
             match arg {
                 Some(a) => format!("{name}({})", expr(a)),
                 None => format!("{name}(*)"),
@@ -153,6 +138,120 @@ pub fn expr(e: &TExpr) -> String {
         }
         // numbered placeholders, so a parameter used twice is bound once
         TKind::Param { index, .. } => format!("?{}", index + 1),
+        TKind::Window(w) => {
+            let Window { func, args, partition, order } = &**w;
+            let list = |xs: &[TExpr]| xs.iter().map(expr).collect::<Vec<_>>().join(", ");
+            let call = match func {
+                WinFunc::RowNumber => "row_number()".to_string(),
+                WinFunc::Rank => "rank()".to_string(),
+                WinFunc::DenseRank => "dense_rank()".to_string(),
+                WinFunc::PercentRank => "percent_rank()".to_string(),
+                WinFunc::CumeDist => "cume_dist()".to_string(),
+                WinFunc::Ntile(n) => format!("ntile({n})"),
+                WinFunc::Lag(k) | WinFunc::Lead(k) => {
+                    let name = if matches!(func, WinFunc::Lag(_)) { "lag" } else { "lead" };
+                    match args.as_slice() {
+                        [x, d] => format!("{name}({}, {k}, {})", expr(x), expr(d)),
+                        _ => format!("{name}({}, {k})", list(args)),
+                    }
+                }
+                WinFunc::FirstValue => format!("first_value({})", list(args)),
+                WinFunc::Agg(f) if args.is_empty() => format!("{}(*)", agg_name(*f)),
+                WinFunc::Agg(f) => format!("{}({})", agg_name(*f), list(args)),
+            };
+            let mut spec = Vec::new();
+            if !partition.is_empty() {
+                spec.push(format!("PARTITION BY {}", list(partition)));
+            }
+            if !order.is_empty() {
+                spec.push(format!("ORDER BY {}", order.iter().map(order_key).collect::<Vec<_>>().join(", ")));
+            }
+            format!("{call} OVER ({})", spec.join(" "))
+        }
+    }
+}
+
+fn agg_name(f: AggFunc) -> &'static str {
+    match f {
+        AggFunc::Count => "COUNT",
+        AggFunc::Sum => "SUM",
+        AggFunc::Avg => "AVG",
+        AggFunc::Min => "MIN",
+        AggFunc::Max => "MAX",
+    }
+}
+
+fn order_key(k: &OrderKey) -> String {
+    let mut key = expr(&k.expr);
+    if k.desc {
+        key.push_str(" DESC");
+    }
+    // YQL sorts NULLs last in both directions, on every dialect.
+    if k.expr.ty.nullable {
+        key.push_str(" NULLS LAST");
+    }
+    key
+}
+
+/// Every double at least this large is a whole number.
+const WHOLE_F64: &str = "4503599627370496.0";
+
+fn func_call(func: Func, args: &[TExpr]) -> String {
+    let list = || args.iter().map(expr).collect::<Vec<_>>().join(", ");
+    match func {
+        Func::Lower => format!("lower({})", list()),
+        Func::Upper => format!("upper({})", list()),
+        Func::Trim => format!("trim({})", list()),
+        Func::Length => format!("length({})", list()),
+        Func::Abs => format!("abs({})", list()),
+        Func::Now => "datetime('now')".to_string(),
+        Func::Today => "date('now')".to_string(),
+        Func::Extract(c) => format!("CAST(strftime('%{c}', {}) AS INTEGER)", expr(&args[0])),
+        Func::DateOf => format!("date({})", list()),
+        Func::DateTimeOf => format!("datetime({})", list()),
+        Func::TimeOf => format!("time({})", list()),
+        // on Unix seconds (milliseconds for DateTime), so whole days are exact (julianday is a float)
+        Func::DiffDays if args[0].ty.base == Base::Date => format!(
+            "((CAST(strftime('%s', {}) AS INTEGER) - CAST(strftime('%s', {}) AS INTEGER)) / 86400)",
+            expr(&args[0]),
+            expr(&args[1])
+        ),
+        Func::DiffDays => {
+            let ms = |e: &TExpr| {
+                let x = expr(e);
+                format!("(CAST(strftime('%s', {x}) AS INTEGER) * 1000 + CAST(substr(strftime('%f', {x}), 4) AS INTEGER))")
+            };
+            format!("(({} - {}) / 86400000)", ms(&args[0]), ms(&args[1]))
+        }
+        Func::DateAdd { unit, sub } => {
+            let f = if args[0].ty.base == Base::Date { "date" } else { "datetime" };
+            let constant = match args[1].kind {
+                TKind::Int(n) => if sub { n.checked_neg() } else { Some(n) },
+                _ => None,
+            };
+            let modifier = match constant {
+                Some(n) => quote_str(&format!("{n:+} {}", unit.name())),
+                None if sub => format!("(-({})) || ' {}'", expr(&args[1]), unit.name()),
+                None => format!("({}) || ' {}'", expr(&args[1]), unit.name()),
+            };
+            format!("{f}({}, {modifier})", expr(&args[0]))
+        }
+        // plain arithmetic: SQLite's ceil/floor exist only in builds with the math functions
+        Func::Ceil | Func::Floor => {
+            let (op, cmp) = if func == Func::Ceil { ("+", ">") } else { ("-", "<") };
+            let body = |v: &str| format!("CASE WHEN abs({v}) >= {WHOLE_F64} THEN {v} ELSE CAST(CAST({v} AS INTEGER) {op} ({v} {cmp} CAST({v} AS INTEGER)) AS REAL) END");
+            // an aggregate or window function must stay in this query, so it is repeated instead
+            if is_atom(&args[0]) || args[0].has_agg() || args[0].has_window() {
+                format!("({})", body(&operand(&args[0])))
+            }
+            else {
+                // the formula mentions the value several times, so it is bound once
+                format!("(SELECT {} FROM (SELECT {} AS v))", body("v"), expr(&args[0]))
+            }
+        }
+        Func::Round(n) => format!("round({}, {n})", expr(&args[0])),
+        Func::Greatest => format!("max({})", list()),
+        Func::Least => format!("min({})", list()),
     }
 }
 
@@ -164,7 +263,7 @@ fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
         // divisor's. The formula mentions each operand several times, so complex operands are
         // bound once in a scalar subquery; repeating them would make the SQL grow exponentially
         // with nesting.
-        BinOp::FloorDiv if !(is_atom(l) && is_atom(r)) => {
+        BinOp::FloorDiv if !(is_atom(l) && is_atom(r)) && !(l.has_agg() || r.has_agg() || l.has_window() || r.has_window()) => {
             format!("(SELECT x / d - (x % d <> 0 AND (x < 0) <> (d < 0)) FROM (SELECT {} AS x, {} AS d))", expr(l), expr(r))
         }
         BinOp::FloorDiv => match r.kind {
@@ -291,6 +390,7 @@ fn unqualified(e: &TExpr) -> TExpr {
                 strip(hi);
             }
             TKind::Agg { arg: Some(a), .. } => strip(a),
+            TKind::Window(w) => w.exprs_mut().for_each(strip),
             TKind::Case { scrutinee, whens, otherwise } => {
                 if let Some(x) = scrutinee {
                     strip(x);
@@ -554,17 +654,7 @@ fn select_tail(s: &Select, out: &mut String) {
         let keys: Vec<String> = s
             .order
             .iter()
-            .map(|k| {
-                let mut key = expr(&k.expr);
-                if k.desc {
-                    key.push_str(" DESC");
-                }
-                // YQL sorts NULLs last in both directions, on every dialect.
-                if k.expr.ty.nullable {
-                    key.push_str(" NULLS LAST");
-                }
-                key
-            })
+            .map(order_key)
             .collect();
         let _ = write!(out, " ORDER BY {}", keys.join(", "));
     }
