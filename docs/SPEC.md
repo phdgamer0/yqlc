@@ -228,8 +228,10 @@ An unmappable type is a compile error that names the column.
   ```
   Music.Track.where(.TrackId == 5).update({ Name: (.Name ++ " (live)").truncate(200) })!;
   ```
-- Other string-producing methods: `.lower()`, `.upper()`, `.trim()` keep N; `.substr(s, len)` with a
-  literal `len` gives `String<len>`; `.repeat(k)` with literal `k` gives `String<N*k>`.
+- Other string-producing methods: `.lower()`, `.upper()`, `.trim()` keep N; `.substr(start, len)`
+  (0-based `start`) with a literal `len` gives `String<min(len, N)>`, and otherwise `String<N>`;
+  `.repeat(k)` with literal `k` gives `String<N*k>` (at most SQLite's 1,000,000,000), and otherwise
+  an unbounded `String`. Negative literal arguments are E0313; negative computed ones count as 0.
 - **fn params** typed `String<N>` are checked at runtime:
   1. The max length is recorded in the JSON manifest so generated bindings validate it.
   2. yqlc emits a guard in the SQL where the dialect allows it. PG uses a `CASE` that raises an error via a cast, T-SQL uses `IF LEN(@p1) > N THROW …`, and MySQL uses `SIGNAL`. SQLite has no RAISE outside triggers, so the guard is skipped there and yqlc warns that only the manifest enforces the limit.
@@ -561,9 +563,10 @@ DELETE FROM "Users";
    -- ORDER BY CASE WHEN ? = 'len' THEN "Milliseconds" WHEN ? = 'bytes' THEN COALESCE("Bytes", 0) ELSE "TrackId" END
    ```
 3. **`raw<T>`** accepts only a string literal, with values passed through bound `{}` slots (§8).
-4. **LIKE params are escaped.** When the argument of `.contains(q)`, `.starts_with(q)` or `.ends_with(q)` is
-   a param or column, `%`, `_` and `\` are escaped and an `ESCAPE '\'` clause is emitted, so the
-   user's input can never act as a wildcard. `.like(param)` lets the caller control the wildcards and
+4. **LIKE params are escaped.** The argument of `.contains(q)`, `.starts_with(q)` or `.ends_with(q)`
+   can never act as a wildcard. On SQLite these compile to `instr` / `substr` comparisons, so the
+   argument is never a pattern at all (§16); dialects that use `LIKE` escape `%`, `_` and `\` in a
+   param or column argument and emit an `ESCAPE '\'` clause. `.like(param)` lets the caller control the wildcards and
    triggers the `like_param` lint (warn).
 5. **Literal escaping.** String, bytes and temporal literals are escaped per dialect when emitted:
    quotes are doubled, MySQL backslashes are escaped, NUL is rejected, and T-SQL strings use `N'…'`.
@@ -607,7 +610,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
 | `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
-| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` |
+| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce) |
 | `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
@@ -628,7 +631,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | Lint | Default | Fires on |
 |---|---|---|
 | `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` / `unused_fn` | warn | unused bindings, databases and fns |
-| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL |
+| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL, when its text can reach a result column or be written into a `String<N>` column without a `CHECK (length(c) <= N)` (tables made with `create table` have one). Used only in filters or conditions, a longer value just fails to match; `.truncate(n)` and `.substr` with a literal length bound it. SQLite's `length()` stops at a NUL character, so a CHECK on it does not bound text containing NUL |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
 | `unchecked_date_format` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |
@@ -837,8 +840,10 @@ These rules were not spelled out above and were fixed while implementing the SQL
   compile to `instr`/`substr` (the argument is never a pattern). `.like(pattern)` compiles to a
   case-sensitive `GLOB`. `.like` patterns use `%`, `_` and `\` as the escape for `%`, `_` and `\`. On SQLite,
   `.lower()` / `.upper()` only change ASCII letters.
-- **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes`, `Json` and `bool` can become
-  `String`. String → number is rejected (SQLite silently turns bad text into 0). Narrowing to `i32` is not
+- **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes` and `bool` can become
+  `String` (`Json` too, later). `bool(int)` is `x <> 0` and `i64(bool)` is 0 or 1; `Bytes(text)`
+  is its UTF-8 bytes; `Uuid(text)` (lowercased) and `Json(text)` are nullable, NULL when the text is
+  not a UUID (`8-4-4-4-12` hex digits) or valid JSON (`json_valid`). String → number is rejected (SQLite silently turns bad text into 0). Narrowing to `i32` is not
   supported yet (no overflow detection on SQLite).
 - **`.in([])`** is an error (E0318).
 - **Unmappable column types** are only an error when such a column is used (directly or through `.all_cols()`).
@@ -946,7 +951,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   than being dropped silently.
 - Lints: `unused_fn`, `unused_param`, `shadowed_binding`, `missing_doc` (pedantic), and
   `unguarded_length` (warn), because SQLite cannot reject a `String<N>` parameter that is too long. The limit is in
-  the manifest.
+  the manifest. (Later narrowed to parameters whose text reaches a result or an unchecked column, §13.3.)
 
 ## 18. Semantics decided during implementation (milestone 3)
 

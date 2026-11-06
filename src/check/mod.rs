@@ -29,6 +29,24 @@ fn cte_dates_checked(sel: &Select, i: usize) -> bool {
     std::iter::once(sel).chain(sel.compound.iter().map(|(_, s)| s)).all(|s| s.cols.get(i).is_none_or(|c| Checker::unchecked_date_column(&c.expr).is_none()))
 }
 
+/// Whether the text of parameter `i` can become (part of) the value of `e`: through `++`, `??`,
+/// the result branches of `if` / `match`, case mapping, trimming, `.repeat`, `min` / `max` and
+/// window functions. Comparisons, lengths and conditions only use it, and `.truncate(n)` and
+/// `.substr` with a literal length bound it by construction.
+fn param_text_flows(e: &TExpr, i: usize) -> bool {
+    match &e.kind {
+        TKind::Param { index, .. } => *index == i,
+        TKind::Binary { op: BinOp::Concat | BinOp::Coalesce, lhs, rhs } => param_text_flows(lhs, i) || param_text_flows(rhs, i),
+        TKind::Case { whens, otherwise, .. } => whens.iter().any(|(_, v)| param_text_flows(v, i)) || otherwise.as_ref().is_some_and(|o| param_text_flows(o, i)),
+        TKind::Func { func: Func::Lower | Func::Upper | Func::Trim | Func::Greatest | Func::Least | Func::Repeat, args } => args.iter().any(|a| param_text_flows(a, i)),
+        TKind::Func { func: Func::Substr, args } => !matches!(args[2].kind, TKind::Int(_)) && param_text_flows(&args[0], i),
+        TKind::Agg { arg: Some(a), .. } => param_text_flows(a, i),
+        TKind::Window(w) => w.args.iter().any(|a| param_text_flows(a, i)),
+        TKind::Cast { expr, .. } => param_text_flows(expr, i),
+        _ => false,
+    }
+}
+
 /// Loads the schema for `#Name = dialect("conn")`.
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
@@ -55,15 +73,16 @@ pub(crate) const QUERY_METHODS: &[&str] = &[
 ];
 pub(crate) const SCALAR_METHODS: &[&str] = &[
     "is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between", "year", "month", "day", "hour", "minute",
-    "second", "date", "diff_days",
+    "second", "date", "diff_days", "substr", "repeat",
 ];
-const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat"];
+const FUTURE_SCALAR_METHODS: &[&str] = &[];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
 pub(crate) const FUNCTIONS: &[&str] = &[
     "i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max", "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil",
     "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+    "bool", "Bytes", "Uuid", "Json",
 ];
-const FUTURE_FUNCTIONS: &[&str] = &["raw", "bool", "Bytes", "Uuid", "Json"];
+const FUTURE_FUNCTIONS: &[&str] = &["raw"];
 const SCALAR_TYPES: &[&str] = &["i32", "i64", "f64", "Decimal", "bool", "String", "Date", "Time", "DateTime", "Bytes", "Uuid", "Json"];
 
 struct DbEntry {
@@ -812,6 +831,45 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// `registered`: the name was entered when the item was reached (exported fns are checked later).
+    /// Whether the text of parameter `i` can reach a result column or be written into a `String<N>`
+    /// column without a length CHECK: only then does a value longer than its `String<N>` matter.
+    /// In filters, a longer value only fails to match.
+    fn param_text_escapes(&self, db: &str, kind: &StmtKind, i: usize) -> bool {
+        // only text with a declared length claims something a longer parameter could break
+        let text_with_param = |e: &TExpr| matches!(e.ty.base, Base::Str(Some(_))) && param_text_flows(e, i);
+        let table = |name: &str| self.dbs.get(db).and_then(|d| d.tables.as_ref()?.get(name).cloned());
+        let unchecked = |t: &Option<Rc<Table>>, col: &str| t.as_ref().and_then(|t| t.column(col).map(|c| matches!(c.ty.base, Base::Str(Some(_))) && !c.length_checked)).unwrap_or(true);
+        let outputs = |cols: &[OutCol]| cols.iter().any(|c| text_with_param(&c.expr));
+        // the parts of a set operation whose rows reach the result (`except` only removes rows)
+        let parts = |s: &Select| -> Vec<Vec<OutCol>> { std::iter::once(s.cols.clone()).chain(s.compound.iter().filter(|(op, _)| *op != SetOp::Except).map(|(_, p)| p.cols.clone())).collect() };
+        let query_outputs = |s: &Select| parts(s).iter().any(|cols| outputs(cols));
+        // a `let`'s columns may reach the result through the query that reads it
+        if self.used_ctes.iter().filter_map(|n| self.ctes.get(n)).any(|c| query_outputs(&c.select)) {
+            return true;
+        }
+        match kind {
+            StmtKind::Select(s) => query_outputs(s),
+            StmtKind::Insert(ins) => {
+                let t = table(&ins.table);
+                let written = match &ins.source {
+                    InsertSource::Values(rows) => rows.iter().any(|r| r.iter().zip(&ins.cols).any(|(e, c)| text_with_param(e) && unchecked(&t, c))),
+                    InsertSource::Query(q) => parts(q).iter().any(|cols| cols.iter().zip(&ins.cols).any(|(e, c)| text_with_param(&e.expr) && unchecked(&t, c))),
+                };
+                let upsert = match &ins.conflict {
+                    Some(Conflict { action: ConflictAction::Update(sets), .. }) => sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)),
+                    _ => false,
+                };
+                written || upsert || outputs(&ins.returning)
+            }
+            StmtKind::Update(u) => {
+                let t = table(&u.table);
+                u.sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)) || outputs(&u.returning)
+            }
+            StmtKind::Delete(d) => outputs(&d.returning),
+            StmtKind::Ddl(_) => false,
+        }
+    }
+
     /// `shadowed_builtin`: an fn named like a built-in function.
     fn lint_shadowed_builtin(&mut self, def: &FnDef) {
         if FUNCTIONS.contains(&def.name.name.as_str()) || FUTURE_FUNCTIONS.contains(&def.name.name.as_str()) {
@@ -909,8 +967,10 @@ impl<'p, 'l> Checker<'p, 'l> {
             _ => (one, false),
         };
         if self.is_sqlite(&db) {
-            for (t, p) in &params {
-                if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t {
+            for (i, (t, p)) in params.iter().enumerate() {
+                if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t
+                    && self.param_text_escapes(&db, &kind, i)
+                {
                     self.emit(
                         Diagnostic::lint(Lint::UnguardedLength, format!("SQLite cannot check that `{}` is at most {n} characters", p.name.name))
                             .primary(p.ty.span.clone(), "only enforced by the manifest")
@@ -1003,6 +1063,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         generated: false,
                         rowid_alias: false,
                         format_checked: cte_dates_checked(sel, i),
+                        length_checked: false,
                     })
                     .collect(),
                 fks: Vec::new(),

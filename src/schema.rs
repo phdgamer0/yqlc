@@ -17,6 +17,8 @@ pub struct Column {
     /// A `Date` / `Time` / `DateTime` column whose canonical text format is enforced by a CHECK
     /// constraint (`"d" IS date("d")`), so date functions on it never give NULL.
     pub format_checked: bool,
+    /// A `String<N>` column whose length a CHECK constraint enforces (`length(c) <= N`).
+    pub length_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -362,7 +364,7 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
             let generated = hidden == 2 || hidden == 3;
             // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
             let has_default = has_default && !(notnull && dflt_is_null);
-            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false });
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false });
         }
     }
     Ok((columns, pk_count))
@@ -387,6 +389,17 @@ fn mark_format_checks(columns: &mut [Column], sql: &str) {
             pats.push(format!("check({n}is{f}({n})or{n}isstrftime('{fmt}',{n}))"));
         }
         c.format_checked = pats.iter().any(|p| at_code(p));
+    }
+    // `CHECK (length(c) <= K)` with K at most the declared N
+    for c in columns.iter_mut() {
+        let Base::Str(Some(n)) = c.ty.base else { continue };
+        let name: String = c.name.chars().flat_map(char::to_lowercase).collect();
+        let pat = format!("check(length({name})<=");
+        c.length_checked = flat.match_indices(&pat).any(|(i, _)| {
+            let rest = &flat[i + pat.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            !in_str[i] && rest[digits.len()..].starts_with(')') && digits.parse::<u64>().is_ok_and(|k| k <= n)
+        });
     }
 }
 
@@ -435,8 +448,21 @@ fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
             }
             i += 1;
         }
+        // a quoted identifier (or a double-quoted string, which SQLite also accepts) keeps its
+        // text without the quotes, but is not code: no constraint starts inside it
+        else if matches!(c, '"' | '`' | '[') {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < cs.len() && cs[i] != close {
+                if !cs[i].is_whitespace() {
+                    push(&mut out, &mut in_str, cs[i], true);
+                }
+                i += 1;
+            }
+            i += 1;
+        }
         else {
-            if !(c.is_whitespace() || matches!(c, '"' | '`' | '[' | ']')) {
+            if !c.is_whitespace() {
                 push(&mut out, &mut in_str, c, false);
             }
             i += 1;
