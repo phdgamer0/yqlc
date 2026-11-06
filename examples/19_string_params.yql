@@ -13,7 +13,7 @@ fn set_contact(id: i64, email: String<60>, phone: String<24>?) = Music.Customer
   .where(.CustomerId == id)
   .update({ Email: email, Phone: phone })!;
 
---- Customers whose last name starts with a prefix (an unbounded String needs no guard).
+--- Customers whose last name starts with a prefix (an unbounded String has no length to check).
 fn customers_by_prefix(prefix: String) = Music.Customer
   .where(.LastName.starts_with(prefix))
   .order_by(.LastName, .FirstName)
