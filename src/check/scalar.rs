@@ -62,7 +62,14 @@ impl<'p> Checker<'p, '_> {
             // Names, members, method calls, fn calls and parentheses are resolved by `expr`, which
             // sends everything else back here. The list is explicit so that a new kind of
             // expression can never bounce between the two forever.
-            ExprKind::Name(_) | ExprKind::Member { .. } | ExprKind::Method { .. } | ExprKind::Call { .. } | ExprKind::Paren(_) | ExprKind::Error => match self.expr(e, row) {
+            ExprKind::Name(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Method { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Paren(_)
+            | ExprKind::CreateTable(_)
+            | ExprKind::AddColumn { .. }
+            | ExprKind::Error => match self.expr(e, row) {
                 Val::Scalar(t) => Some(t),
                 Val::Error => None,
                 Val::Query(_) | Val::Table { .. } => {

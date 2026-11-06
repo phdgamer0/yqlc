@@ -21,10 +21,11 @@
 - [12. Naming Things: Aliases](#12-naming-things-aliases)
 - [13. Functions](#13-functions)
 - [14. Changing Data](#14-changing-data)
-- [15. Diagnostics and Lints](#15-diagnostics-and-lints)
-- [16. The Compiler](#16-the-compiler)
-- [17. Notes on SQLite](#17-notes-on-sqlite)
-- [18. Cookbook](#18-cookbook)
+- [15. Changing the Schema](#15-changing-the-schema)
+- [16. Diagnostics and Lints](#16-diagnostics-and-lints)
+- [17. The Compiler](#17-the-compiler)
+- [18. Notes on SQLite](#18-notes-on-sqlite)
+- [19. Cookbook](#19-cookbook)
 - [Appendix A. Grammar](#appendix-a-grammar)
 - [Appendix B. Operator Precedence](#appendix-b-operator-precedence)
 - [Appendix C. Error Codes](#appendix-c-error-codes)
@@ -60,8 +61,8 @@ Four principles shape the whole language:
 
 This book teaches YQL from the ground up. Chapters 1 and 2 get you running. Chapters 3 to 9 cover
 the core language: statements, the safety rules, values, types, NULL, expressions and queries.
-Chapters 10 to 14 build on them with joins, grouping, reusable definitions and writes. Chapters 15
-to 17 are about the tool itself, and chapter 18 collects complete, realistic programs. The
+Chapters 10 to 15 build on them with joins, grouping, reusable definitions, writes and schema
+changes. Chapters 16 to 18 are about the tool itself, and chapter 19 collects complete, realistic programs. The
 appendices are references to come back to.
 
 Every example uses the *Chinook* sample database (a music store) in
@@ -125,7 +126,7 @@ There are three parts:
 
 Without `-o`, the SQL goes to standard output and the diagnostics to standard error. With
 `-o out/`, yqlc writes one `.sql` file per database plus a `.json` manifest that describes the
-exported queries (§16.4).
+exported queries (§17.4).
 
 ### 1.3 Running the result
 
@@ -256,7 +257,7 @@ A YQL program is a UTF-8 text file, usually with the extension `.yql`. A file is
 | Item | Example | Purpose |
 |---|---|---|
 | database directive | `#Music = sqlite("chinook.sqlite");` | declares a database (§3.4) |
-| lint attribute | `#deny(float_equality);` | changes how strict a lint is (§15.4) |
+| lint attribute | `#deny(float_equality);` | changes how strict a lint is (§16.4) |
 | threshold | `#warn rows > 1000;` | limits how many rows a write may touch (§14.8) |
 | impact switch | `#impact off;` | turns row counting on or off (§14.8) |
 | alias | `alias long = .Milliseconds > 300000;` | names an expression or query (chapter 12) |
@@ -291,7 +292,7 @@ and `_`, and must not start with a digit.
 ```
 
 A doc comment starts with exactly three dashes. All doc comment lines between the previous item and
-a `fn` are joined and become that function's documentation in the manifest (§16.4). Doc comments
+a `fn` are joined and become that function's documentation in the manifest (§17.4). Doc comments
 anywhere else are ignored. Because block comments nest, every `/*` needs its own `*/` (E0005).
 
 ### 3.4 Databases
@@ -396,7 +397,8 @@ Music.Track.limit(5).select(.Name)!;
 Music.Track.all_rows().limit(5).select(.Name)!;
 ```
 
-The same rule applies to `.update(...)` and `.delete()` (chapter 14), where it matters most.
+The same rule applies to `.update(...)` and `.delete()` (chapter 14), where it matters most, and to
+`.drop()` and `.truncate()` (chapter 15).
 
 ### 4.2 `.all_cols()`
 
@@ -716,7 +718,7 @@ Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
 Lengths don't matter when comparing strings, only when **storing** them. A `String<N>` fits into a
 column of `String<M>` when `N <= M`, and anything fits into an unbounded `String`. An unbounded
 `String` never fits a bounded column: it needs `.truncate(n)` (E0303, §14.3). For parameters of
-exported functions, the length is recorded in the manifest (§16.4).
+exported functions, the length is recorded in the manifest (§17.4).
 
 ---
 
@@ -888,7 +890,7 @@ SELECT 60000 AS "ms_per_minute", 0.3 AS "exact" FROM "Track" WHERE "Track"."Trac
 ```
 
 Decimal arithmetic that involves a **column** is a different story on SQLite; see
-`inexact_decimal` in §17.2.
+`inexact_decimal` in §18.2.
 
 ### 8.4 Comparisons and logic
 
@@ -915,7 +917,7 @@ Music.Track.where(.TrackId == 1).select(.Name ++ "!" as loud)!;
 | Method | Result | SQL on SQLite | Notes |
 |---|---|---|---|
 | `.len()` | `i64` | `length(x)` | number of characters |
-| `.lower()`, `.upper()` | same type | `lower(x)`, `upper(x)` | ASCII letters only on SQLite (§17.2) |
+| `.lower()`, `.upper()` | same type | `lower(x)`, `upper(x)` | ASCII letters only on SQLite (§18.2) |
 | `.trim()` | same type | `trim(x, char(32, 9, 10, 11, 12, 13))` | strips spaces, tabs and line breaks at both ends |
 | `.contains(s)` | `bool` | `instr(x, s) > 0` | `s` is plain text, never a pattern |
 | `.starts_with(s)` | `bool` | `substr(x, 1, n) = s` | the same |
@@ -1310,7 +1312,7 @@ Music.Track.all_rows().left_join(Music.Genre).select(.Track.Name, (.Genre.Name ?
 ```
 
 `.cross_join(T)` takes no condition. It is denied by default because it multiplies row counts; allow
-it with a reason when you mean it (§15.4).
+it with a reason when you mean it (§16.4).
 
 ### 10.5 Explicit conditions and nullable keys
 
@@ -1408,7 +1410,7 @@ aggregates before it limits.
 
 Aggregates may appear in `.select`, in a `.where` after `.group_by`, and in `.order_by` after
 `.group_by`. Anywhere else, and inside another aggregate, they are E0325. `sum` and `avg` of a
-`Decimal` raise `inexact_decimal` on SQLite (§17.2).
+`Decimal` raise `inexact_decimal` on SQLite (§18.2).
 
 ### 11.3 Filtering groups
 
@@ -1475,7 +1477,7 @@ Aliases can use other aliases. Each use copies the definition, so a chain of ali
 the previous one twice doubles in size at every level; yqlc caps how much one statement may expand
 (E0330) and how deeply aliases may nest (32 levels, E0322).
 
-Lint attributes on an alias apply to its body wherever it is used (§15.4).
+Lint attributes on an alias apply to its body wherever it is used (§16.4).
 
 ---
 
@@ -1602,7 +1604,7 @@ can never turn a limited query into a full table scan. Placeholders are numbered
 used twice is bound once.
 
 Parameters of exported functions must be values (E0328); a `Query<T>` parameter only makes sense
-for templates. A `String<N>` parameter raises `unguarded_length` on SQLite (§17.2), because plain
+for templates. A `String<N>` parameter raises `unguarded_length` on SQLite (§18.2), because plain
 SQL cannot reject a longer value there; the limit goes into the manifest instead. Use `String` when
 the length doesn't matter, as `tracks_starting_with` does in §8.5.
 
@@ -2008,9 +2010,253 @@ annotation ends in `?`, like `.first()` (§13.5).
 
 ---
 
-## 15. Diagnostics and Lints
+## 15. Changing the Schema
 
-### 15.1 Reading a diagnostic
+The compiler reads your tables from the database, but a script can also change them: create a
+table, add or rename a column, drop what is no longer needed. Schema changes are checked like
+everything else, and they take effect **in order**: every later statement of the file sees the new
+shape, and earlier ones never do.
+
+### 15.1 Creating a table
+
+```yql
+Music.create table Review {
+    id: i64 @pk @auto,
+    track: i64 @ref(Music.Track.TrackId) @on_delete(cascade),
+    stars: i64,
+    title: String<80>,
+    body: String?,
+    verified: bool = false,
+    created: DateTime = now(),
+    @index(track, stars),
+}!;
+
+Music.Review.insert({ track: 1, stars: 5, title: "A classic" })!;
+```
+
+```sql
+CREATE TABLE "Review" (
+  "id" INTEGER PRIMARY KEY,
+  "track" INTEGER NOT NULL REFERENCES "Track" ("TrackId") ON DELETE CASCADE,
+  "stars" INTEGER NOT NULL,
+  "title" VARCHAR(80) NOT NULL CHECK (length("title") <= 80),
+  "body" TEXT,
+  "verified" BOOLEAN NOT NULL DEFAULT 0 CHECK ("verified" IN (0, 1)),
+  "created" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX "Review_track_stars_idx" ON "Review" ("track", "stars");
+```
+
+A column is `name: Type`, then attributes, then an optional default. Columns are NOT NULL unless
+the type ends in `?`. The insert right after the `create table` already sees `Review`: it may
+leave out `id` (filled in by the database), `verified` and `created` (they have defaults) and
+`body` (nullable), but not `title`.
+
+Each YQL type gets a declared type that reads back as the same YQL type the next time the
+compiler looks at the database. SQLite itself checks almost none of them, so yqlc adds
+**CHECK constraints** where the difference matters: a `String<N>` can never be longer than N
+characters, and a `bool` is always 0 or 1, even when another program writes to the table.
+
+| YQL | Declared as |
+|---|---|
+| `i64` | `INTEGER` (`BIGINT` for a primary key without `@auto`) |
+| `f64` | `REAL` |
+| `Decimal` | `NUMERIC` |
+| `bool` | `BOOLEAN`, with `CHECK (x IN (0, 1))` |
+| `String<N>` | `VARCHAR(N)`, with `CHECK (length(x) <= N)` |
+| `String` | `TEXT` |
+| `Date`, `Time`, `DateTime` | `DATE`, `TIME`, `DATETIME` |
+| `Bytes`, `Uuid`, `Json` | `BLOB`, `UUID`, `JSON` |
+
+SQLite has no 32-bit integers, so an `i32` column is E0347 (with a fix to `i64`).
+
+**Defaults** (`= value`) are constants of the column's type, such as `0`, `"none"`, `false`,
+`0.5d` or `date"2024-01-01"`, or `now()` for a `DateTime` and `today()` for a `Date`. `= null`
+is allowed on a nullable column.
+
+A table whose name is already taken is E0346. The database knows the name, so there is no
+"create if missing": a script that silently skipped a create could leave an older table with a
+different shape in place.
+
+```yql error=E0346
+Music.create table Genre { id: i64 @pk @auto }!;
+```
+
+### 15.2 Keys and references
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `@pk` | a column | the primary key |
+| `@auto` | an `i64 @pk` column | filled in by the database on insert |
+| `@unique` | a column | no two rows have the same value |
+| `@ref(Db.Table.Col)` | a column | a foreign key |
+| `@on_delete(action)`, `@on_update(action)` | a `@ref` column | `cascade`, `restrict`, `set_null` or `no_action` |
+| `@pk(a, b)` | the table | a primary key of several columns |
+| `@unique(a, b)` | the table | a unique combination of columns |
+| `@index(a, b)` | the table | an index, named `Table_a_b_idx` |
+
+A table has one primary key, and its columns cannot be nullable. `@auto` makes the column
+SQLite's `INTEGER PRIMARY KEY`, which is the fastest key there is. After the newest row is
+deleted, its id can be given out again. An `i64 @pk` without `@auto` must be given in every insert.
+
+```yql
+Music.create table Follow {
+    follower: i64 @ref(Music.Customer.CustomerId) @on_delete(cascade),
+    artist: i64 @ref(Music.Artist.ArtistId) @on_delete(cascade),
+    since: Date = today(),
+    @pk(follower, artist),
+}!;
+```
+
+A reference must point at a primary key or a unique column of the same type (E0347): otherwise one
+value could match several rows, and SQLite would reject every write to the table. `set_null`
+needs a nullable column. A column may refer to its own table, for trees such as categories with
+a parent:
+
+```yql
+Music.create table Category {
+    id: i64 @pk @auto,
+    name: String<40> @unique,
+    parent: i64? @ref(Music.Category.id) @on_delete(set_null),
+}!;
+```
+
+SQLite checks foreign keys only on connections that turn them on with
+`PRAGMA foreign_keys = ON;`, which most drivers leave off by default.
+
+### 15.3 Changing a table
+
+```yql
+Music.Track.add_column(rating: i64? = null)!;
+Music.Track.add_column(featured: bool = false)!;
+Music.Track.rename_column(.Composer, "Writer")!;
+Music.Track.add_index(.rating)!;
+
+Music.Track.where(.featured && .Writer.is_some()).select(.Name, .Writer, .rating)!;
+```
+
+```sql
+ALTER TABLE "Track" ADD COLUMN "rating" INTEGER DEFAULT NULL;
+ALTER TABLE "Track" ADD COLUMN "featured" BOOLEAN NOT NULL DEFAULT 0 CHECK ("featured" IN (0, 1));
+ALTER TABLE "Track" RENAME COLUMN "Composer" TO "Writer";
+CREATE INDEX "Track_rating_idx" ON "Track" ("rating");
+SELECT "Track"."Name", "Track"."Writer", "Track"."rating" FROM "Track" WHERE "Track"."featured" AND ("Track"."Writer" IS NOT NULL);
+```
+
+- `.add_column(name: Type @attr = default)` takes a column definition like `create table`. The
+  table already has rows, so a NOT NULL column needs a default (E0347). SQLite cannot add a
+  primary-key or unique column, give an added column a `now()` default, or add a foreign key
+  with a non-NULL default.
+- `.rename_column(.Old, "New")` renames a column. Indexes, foreign keys (also those of other
+  tables), views and triggers follow the new name.
+- `.drop_column(.Col)` removes a column and its data. A column that is part of a key, indexed, a
+  foreign key or referred to by another table cannot be dropped (E0348), and neither can a
+  table's only column.
+- `.add_index(.A, .B)` adds an index named `Table_A_B_idx` (with `_2`, `_3` … added if that name
+  is taken). An index on columns that already have one (a key, a unique column or an earlier
+  index) is E0346.
+
+These apply to a table, not to a query: they cannot be combined with `.where(...)`, `.select(...)`
+or a join (E0332), nothing may follow them, and `.all_rows()` before them is redundant (E0306).
+Names compare like SQLite compares them, ignoring letter case, so a new column `name` collides
+with an existing `Name`.
+
+### 15.4 Removing rows and tables
+
+```yql
+Music.tx {
+    Music.PlaylistTrack.all_rows().drop()!;
+    Music.Playlist.all_rows().truncate()!;
+}
+```
+
+`.truncate()` deletes every row and keeps the table (SQLite has no `TRUNCATE`; it becomes a
+`DELETE` without a filter, which SQLite empties quickly). `.drop()` removes the table. Both
+remove every row, so both need `.all_rows()` (E0304), and neither can be filtered (E0332): to
+remove some rows, use `.where(...).delete()`.
+
+A table that other tables refer to cannot be dropped or truncated (E0348), because their rows
+would point at nothing. Above, `PlaylistTrack` refers to `Playlist`, so it goes first. To keep
+both tables, truncate the referring one first (and insert nothing into it before the second
+truncate): then the other can be truncated too, but not dropped, because the reference itself still
+exists. References declared `@on_delete(cascade)` or `set_null` follow a truncate on their own.
+
+Like deletes, both get a row count before you run anything (§14.8), and they count against
+`#warn` / `#deny` thresholds. Counts are taken on the database as it is *before* the script. So a
+write that uses a table the script already changed is not counted: an `info` says so, and when
+thresholds are set it is a warning, because they cannot be checked (`#allow(impact, "reason")`
+exempts it). Writes to a table the script created are simply not counted.
+
+`.drop()`, `.truncate()` and `.drop_column(...)` destroy data, so they raise `drop_in_script`
+outside a transaction: inside `Db.tx { … }`, a later failure undoes them.
+
+```yql error=drop_in_script
+Music.PlaylistTrack.all_rows().truncate()!;
+```
+
+### 15.5 Checked by SQLite before you run it
+
+Some mistakes only the database can see: a view or a trigger that uses the column you drop, or a
+name that is already used by an index. So yqlc makes an empty copy of the database's schema in
+memory, with no rows, and runs the file's schema changes there in order. If SQLite rejects one,
+the build fails with E0504. The database file is never changed.
+
+SQLite allows a few changes that leave something broken, such as dropping a table that a view
+reads or a column that a trigger uses. The view or trigger would only fail later, when used. yqlc
+checks every view and trigger after each change, and if one is still broken after the file's last
+change, reports E0504 at the change that broke it. Dropping a table and creating it again further
+down the file is fine.
+
+### 15.6 Changes and what was checked before them
+
+Each statement is checked against the schema at its position in the file. A `let` (§12.1) is
+checked where it is defined, and SQLite rewrites views when the tables below them change. So a
+`let` or view that reads a table whose column is later renamed or dropped (or that is dropped)
+cannot be used after that change (E0350): its SQL would still use the old shape.
+
+```yql error=E0350
+let names = Music.Genre.all_rows().select(.Name);
+Music.Genre.rename_column(.Name, "Title")!;
+names.all_rows().all_cols()!;
+```
+
+Define the `let` after the change instead. Templates and aliases are checked where they are used,
+so they always see the current shape.
+
+**Exported functions run after the script**, so they are checked against the schema the script
+leaves behind: a function may use a table the script creates further down, and must use the new
+name of a renamed column.
+
+```yql
+--- The reviews of a track.
+fn reviews(track: i64) = Music.Review.where(.track == track).select(.stars, .title)!;
+
+Music.create table Review {
+    id: i64 @pk @auto,
+    track: i64 @ref(Music.Track.TrackId),
+    stars: i64,
+    title: String<80>,
+}!;
+```
+
+### 15.7 Where schema changes may appear
+
+Schema changes are statements of the script, at the top level or inside `Db.tx { … }`. An
+exported fn is a prepared statement that the application runs many times, so it cannot be a
+schema change (E0349):
+
+```yql error=E0349
+fn reset() = Music.PlaylistTrack.all_rows().truncate()!;
+```
+
+A schema change is not a query either: it cannot be used in a `let`, a subquery or an insert
+(E0312).
+
+---
+
+## 16. Diagnostics and Lints
+
+### 16.1 Reading a diagnostic
 
 Every diagnostic follows the same layout:
 
@@ -2050,7 +2296,7 @@ Music.Track.where(.trackid == 1).select(.Name)!;
 
 `yqlc explain E0302` prints a longer explanation with examples. Appendix C lists every code.
 
-### 15.2 Machine-readable diagnostics
+### 16.2 Machine-readable diagnostics
 
 `--format json` prints one JSON object per diagnostic and per line (JSON Lines) on standard error,
 for editors and CI:
@@ -2079,7 +2325,7 @@ and `byte_end` are exclusive. A help with a `replacement` is a suggested edit, w
 A suggestion whose edit lies outside the statement being checked (inside a shared alias or
 template) is never machine-applicable, because it would change every other use too.
 
-### 15.3 Lints
+### 16.3 Lints
 
 Errors are rules of the language. **Lints** are checks for code that is legal but suspicious,
 such as `count(x)` on a nullable column (which skips NULLs) or `==` on floating point. Each lint has
@@ -2097,7 +2343,7 @@ pass `--pedantic` or write `#pedantic;` in the file. Appendix D lists every lint
 The always-on rules of the language (strict types, NULL handling, safety markers, injection safety)
 are errors, not lints, and cannot be allowed.
 
-### 15.4 Changing a lint's level
+### 16.4 Changing a lint's level
 
 Lint attributes work like Rust's. With a `;` an attribute applies to the whole file, wherever it
 appears. Without one, it applies to the next item: a statement, alias, function or transaction.
@@ -2137,9 +2383,9 @@ Music.Track.where(exactly_one_second).select(.Name)!;
 
 ---
 
-## 16. The Compiler
+## 17. The Compiler
 
-### 16.1 Command line
+### 17.1 Command line
 
 ```text
 yqlc -c FILE [-o PATH] [-t sqlite] [-O0|-O1|-O2] [--allow-warnings] [--pedantic] [--impact]
@@ -2202,7 +2448,7 @@ columns, an fn's signature and doc comment, or the explanation of an error code 
 Human diagnostics are colored when standard error is a terminal; set `NO_COLOR` to turn colors
 off. The summary line at the end counts errors and warnings.
 
-### 16.2 Exit codes
+### 17.2 Exit codes
 
 | Code | Meaning |
 |---|---|
@@ -2210,7 +2456,7 @@ off. The summary line at the end counts errors and warnings.
 | `1` | the program has errors, or warnings without `--allow-warnings` (for `fix`: errors remain after fixing) |
 | `2` | a usage problem, an unreadable input file, a refused output path, or a failure to write output |
 
-### 16.3 Output files
+### 17.3 Output files
 
 No output is written unless compilation succeeds: with any error, or any warning without
 `--allow-warnings`, nothing is written at all.
@@ -2246,7 +2492,7 @@ or an insert of one record with `.returning`), `:many` (rows), `:exec` (an inser
 `.returning`) or `:execrows` (an update or delete without `.returning`), and a `-- params:` line
 when they have parameters. Statements of a transaction are wrapped in `BEGIN;` … `COMMIT;`.
 
-### 16.4 The manifest
+### 17.4 The manifest
 
 Every `<Db>.sql` written with `-o` is accompanied by `<Db>.json`. It describes each exported
 query precisely enough to generate typed bindings for a host language. This is the manifest of
@@ -2305,7 +2551,7 @@ When the file contains `#allow` attributes, each one is listed with its reason a
 
 The manifest is written even when a database has no exported queries.
 
-### 16.5 The optimizer
+### 17.5 The optimizer
 
 The optimizer rewrites the typed program between checking and SQL generation. Its guarantees:
 
@@ -2322,7 +2568,7 @@ decimals done by the type checker (§8.3) happens at every level, because it is 
 overflow and division by zero. The test suite runs real queries at every level and checks that
 the results are identical.
 
-### 16.6 What the output looks like
+### 17.6 What the output looks like
 
 Generated SQL is meant to be correct before it is pretty:
 
@@ -2339,11 +2585,11 @@ and identifiers are always static, so a YQL program cannot produce an injectable
 
 ---
 
-## 17. Notes on SQLite
+## 18. Notes on SQLite
 
 SQLite is a small, dynamically typed database, and YQL works around several of its quirks.
 
-### 17.1 What yqlc does for you
+### 18.1 What yqlc does for you
 
 | Quirk | What YQL does |
 |---|---|
@@ -2356,7 +2602,7 @@ SQLite is a small, dynamically typed database, and YQL works around several of i
 | Dates and times are stored as text | literals are normalized to SQLite's text format (§5.4) |
 | `INSERT … SELECT … ON CONFLICT` is ambiguous to SQLite's parser | yqlc adds `WHERE 1` when the select has no filter |
 
-### 17.2 What it can't fix, and the lints that say so
+### 18.2 What it can't fix, and the lints that say so
 
 Some differences can't be hidden in plain SQL. For each, yqlc raises a lint (a warning, so an error
 by default), and you decide:
@@ -2371,7 +2617,7 @@ by default), and you decide:
 - **`unguarded_length`.** SQLite can't reject a too-long `String<N>` parameter in plain SQL (it has
   no `RAISE` outside triggers), so the limit is only in the manifest.
 
-### 17.3 Known limitations
+### 18.3 Known limitations
 
 - Integer arithmetic on columns that overflows at run time silently becomes floating point.
 - Comparing date and time columns compares text, so it is only correct when the stored values
@@ -2383,11 +2629,11 @@ by default), and you decide:
 
 ---
 
-## 18. Cookbook
+## 19. Cookbook
 
 This chapter collects complete programs for common tasks. Each one compiles as shown.
 
-### 18.1 A page of results
+### 19.1 A page of results
 
 Paging needs a stable order, a page size and an offset. Both come from the application, so they
 are parameters; YQL clamps them at zero.
@@ -2409,7 +2655,7 @@ SELECT "Track"."TrackId", "Track"."Name", "Track"."Milliseconds" / 1000 - (…) 
   WHERE COALESCE("Track"."AlbumId", 0) = ?1 ORDER BY "Track"."TrackId" LIMIT max(?2, 0) OFFSET max(?3, 0);
 ```
 
-### 18.2 A search box
+### 19.2 A search box
 
 User input is matched as plain text, never as a pattern. The parameter is an unbounded `String`,
 so there is no length to guard; to limit what the application may send, declare `String<N>` and
@@ -2424,7 +2670,7 @@ fn search(text: String, max_rows: i64) = Music.Track
   .select(.TrackId, .Name, .Composer)!;
 ```
 
-### 18.3 Optional filters
+### 19.3 Optional filters
 
 A nullable parameter means "no filter" when it is NULL:
 
@@ -2436,7 +2682,7 @@ fn short_tracks(media: i64?, max_ms: i64) = Music.Track
   .select(.Name, .Milliseconds)!;
 ```
 
-### 18.4 Reusable building blocks
+### 19.4 Reusable building blocks
 
 Templates over `Query<T>` compose like functions, and each use is checked in place:
 
@@ -2450,7 +2696,7 @@ fn top_three(album: i64) = longest_first(on_album(Music.Track, album)).limit(3).
 longest_first(Music.Track.all_rows()).limit(10).select(.Name)!;
 ```
 
-### 18.5 A sales report
+### 19.5 A sales report
 
 Grouping across joins, with a group filter and an explicit decision about decimal rounding:
 
@@ -2470,7 +2716,7 @@ fn revenue_by_genre() = Music.InvoiceLine
 Note the `Decimal(...)` conversion: `UnitPrice` is a `Decimal` and `Quantity` an `i64`, and YQL
 does not multiply them without being told.
 
-### 18.6 Customers and their support representative
+### 19.6 Customers and their support representative
 
 A `left_join` keeps customers without a representative; the nullable columns are given defaults:
 
@@ -2487,7 +2733,7 @@ fn customers_with_rep() = Music.Customer
   )!;
 ```
 
-### 18.7 Save or update
+### 19.7 Save or update
 
 An upsert keyed by the primary key, exported for the application:
 
@@ -2499,7 +2745,7 @@ fn save_genre(id: i64, name: String) = Music.Genre
   .update({ Name: name.truncate(120) })!;
 ```
 
-### 18.8 A careful cleanup script
+### 19.8 A careful cleanup script
 
 A maintenance script that moves tracks out of a genre and removes it, in one transaction, with a
 threshold that stops the build if the update would touch more rows than expected:
@@ -2531,7 +2777,8 @@ attribute   = "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" ;   
 directive   = "#" IDENT "=" IDENT "(" STRING ")" ";"                               (* database *)
             | attribute ";"                                                        (* file-wide lint *)
             | "#" ( "warn" | "deny" ) ( "rows" | "ratio" ) ">" NUMBER ";"           (* threshold *)
-            | "#" "impact" ( "on" | "off" ) ";" ;
+            | "#" "impact" ( "on" | "off" ) ";"
+            | "#" "pedantic" ";" ;
 alias       = "alias" IDENT "=" expr ";" ;
 function    = "fn" IDENT "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] body ;
 param       = IDENT ":" type ;
@@ -2545,7 +2792,12 @@ transaction = IDENT "." "tx" "{" { expr "!" ";" } "}" [ ";" ] ;
 
 expr        = unary { binop unary } ;                                  (* see Appendix B *)
 unary       = { "-" | "!" | "not" } postfix ;
-postfix     = primary { "." NAME [ args ] } ;
+postfix     = primary { "." NAME [ args ]
+                      | "." "add_column" "(" column ")"
+                      | "." "create" "table" IDENT "{" [ entry { "," entry } [ "," ] ] "}" } ;
+entry       = column | attr ;                                          (* create table *)
+column      = NAME ":" type { attr } [ "=" expr ] ;
+attr        = "@" NAME [ "(" [ expr { "," expr } ] ")" ] ;
 primary     = literal | "." NAME | IDENT [ args ] | "(" expr ")"
             | "[" [ expr { "," expr } [ "," ] ] "]" | lambda | record | if | match ;
 if          = "if" expr "{" expr "}" { "else" "if" expr "{" expr "}" } "else" "{" expr "}" ;
@@ -2675,6 +2927,11 @@ names instead of codes (Appendix D, §14.8).
 | E0343 | a set operation whose right side is itself combined |
 | E0344 | an `.in(...)` subquery that does not return exactly one column |
 | E0345 | an aggregate in a subquery over only the enclosing query's columns |
+| E0346 | a name that is already taken: an existing table, a column defined twice, a second index on the same columns |
+| E0347 | an invalid column or table definition (attributes, keys, defaults, references, what SQLite cannot add) |
+| E0348 | a column or table that cannot be dropped (or truncated) because something depends on it |
+| E0349 | a schema change in an exported fn, or used as a value |
+| E0350 | a `let` or view used after a schema change to a table it reads (§15.6) |
 
 **E05xx: databases**
 
@@ -2683,6 +2940,7 @@ names instead of codes (Appendix D, §14.8).
 | E0501 | the schema of a database cannot be read |
 | E0502 | a column type with no YQL equivalent |
 | E0503 | a join condition that cannot be inferred from foreign keys |
+| E0504 | SQLite rejects a schema change when it is tried on an empty copy of the schema (§15.5) |
 
 **E07xx: lint attributes**
 
@@ -2706,7 +2964,7 @@ no implemented feature reports them yet.
 ## Appendix D. Lints
 
 These lints are implemented. Every one can be set with `#allow(lint, "reason")`, `#warn(lint)` and
-`#deny(lint)` (§15.4).
+`#deny(lint)` (§16.4).
 
 | Lint | Default | Fires on | Example |
 |---|---|---|---|
@@ -2720,10 +2978,12 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite | `fn f(s: String<50>) = …!` |
 | `update_pk` | warn | an update that sets a primary key column | `.update({ TrackId: 6 })` |
 | `delete_without_returning_in_tx` | warn | a delete inside `tx { }` without `.returning(...)` | §14.7 |
+| `drop_in_script` | warn | `.drop()`, `.truncate()` or `.drop_column(...)` outside `tx { }` | §15.4 |
 | `plaintext_secret` | **deny** | a literal or parameter written to a column named like a password or token | §14.9 |
 | `cross_join` | **deny** | any `.cross_join` | §10.4 |
 | `unused_alias` | warn | an alias (top-level or local) that is never used | `alias x = 1;` |
 | `unused_fn` | warn | a template that is never called | |
+| `unused_let` | warn | a `let` that is never used | |
 | `unused_param` | warn | a parameter that is never used | `fn f(x: i64) = 1;` |
 | `unused_db` | warn | a database that is never used | |
 | `shadowed_binding` | warn | a parameter, local alias or lambda parameter that hides a top-level name | `fn f(Music: i64)` |
@@ -2736,7 +2996,7 @@ the compiler from looking at every use.
 The full catalogue in `docs/SPEC.md` §13.3 also names lints planned for later milestones:
 `non_sargable`, `leading_wildcard`, `unindexed_filter`, `unindexed_join`, `large_offset`,
 `select_without_limit`, `not_in_nullable` (deny), `float_money`, `distinct_after_join`,
-`order_by_in_subquery`, `tautology`, `like_param`, `drop_in_script`, `raw_sql`,
+`order_by_in_subquery`, `tautology`, `like_param`, `raw_sql`,
 `unused_type`, and the pedantic `magic_number`, `long_chain`, `mixed_logic` and `implicit_order`.
 Their names are already accepted in attributes, but they never fire yet.
 
@@ -2759,7 +3019,6 @@ rather than a confusing message:
   `floor`, `greatest`, `least`, and the conversions `Date(…)`, `Time(…)`, `DateTime(…)`,
   `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is refused for now
   (E0316), because SQLite cannot detect the overflow;
-- `create table` and other DDL (`drop`, `truncate`, `add_column`, …);
 - the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
 - the join, projection and dialect-aware optimizer passes of `-O2` (the flag is accepted and
   behaves like `-O1`).

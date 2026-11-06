@@ -3,6 +3,8 @@
 //! - `mod.rs`: items, scopes, names, functions
 //! - `query.rs`: query methods, joins, grouping, firing
 //! - `scalar.rs`: literals, operators, functions and methods on values
+//! - `ddl.rs`: schema changes and the schema model
+mod ddl;
 mod query;
 mod scalar;
 
@@ -27,6 +29,12 @@ pub trait SchemaLoader {
     fn count(&self, _dialect: &str, _conn: &str, _sql: &str) -> Result<i64, String> {
         Err("counting rows is not supported for this database".to_string())
     }
+
+    /// Runs schema changes, in order, on an empty copy of the database's schema, so the database
+    /// itself validates them at compile time. Per statement: SQLite's error, if it failed.
+    fn validate_ddl(&self, _dialect: &str, _conn: &str, _stmts: &[String]) -> Result<Vec<Option<String>>, String> {
+        Err("checking schema changes is not supported for this database".to_string())
+    }
 }
 
 const MAX_ALIAS_DEPTH: usize = 32;
@@ -34,9 +42,9 @@ const MAX_EXPANSION: usize = 100_000;
 const DIALECTS: &[&str] = &["sqlite", "postgres", "mysql", "tsql"];
 pub(crate) const QUERY_METHODS: &[&str] = &[
     "all_rows", "all_cols", "where", "select", "order_by", "limit", "offset", "distinct", "first", "join", "left_join", "right_join", "full_join", "cross_join",
-    "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore", "union", "union_all", "intersect", "except", "exists",
+    "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore", "union", "union_all", "intersect", "except", "exists", "drop", "truncate",
+    "rename_column", "drop_column", "add_index", "add_column",
 ];
-const FUTURE_QUERY_METHODS: &[&str] = &["drop", "truncate", "add_column", "rename_column", "drop_column", "add_index"];
 pub(crate) const SCALAR_METHODS: &[&str] = &["is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between"];
 const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat", "year", "month", "day", "hour", "minute", "second", "date", "diff_days", "over"];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
@@ -216,6 +224,20 @@ pub struct Checker<'p, 'l> {
     thresholds: Vec<Threshold>,
     impact: Option<bool>,
     pedantic: bool,
+    /// Checking the statements of a `tx { … }` block.
+    in_tx: bool,
+    /// Checking the body of an exported fn.
+    exporting: bool,
+    /// Tables that the script has truncated so far, and not written to since: (database, table).
+    emptied: Vec<(String, String)>,
+    /// Views and `let`s checked against a table that a later schema change altered: (database,
+    /// name) -> (the change, what it did).
+    stale: HashMap<(String, String), (Span, String)>,
+    /// Tables whose `create table` failed: later uses are not reported again.
+    failed_tables: Vec<(String, String)>,
+    /// Names that schema changes removed: (database, old name, the change, what happened), for
+    /// notes on "unknown table / column" errors.
+    history: Vec<(String, String, Span, String)>,
 }
 
 /// The rows a statement returns, for checking return annotations.
@@ -300,6 +322,12 @@ impl<'p, 'l> Checker<'p, 'l> {
             thresholds: Vec::new(),
             impact: None,
             pedantic: false,
+            in_tx: false,
+            exporting: false,
+            emptied: Vec::new(),
+            stale: HashMap::new(),
+            failed_tables: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -373,6 +401,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         self.syntax_errors = syntax_errors.to_vec();
         let syntax_errors = !syntax_errors.is_empty();
         let mut stmts = Vec::new();
+        let mut exports: Vec<(usize, &'p FnDef)> = Vec::new();
         for (i, item) in prog.items.iter().enumerate() {
             self.visible = i;
             self.used_ctes.clear();
@@ -413,16 +442,42 @@ impl<'p, 'l> Checker<'p, 'l> {
                         self.poisoned.insert(n.name.clone());
                     }
                 }
-                ItemKind::Fn(def) => match self.fn_item(i, def) {
-                    Some(stmt) => stmts.push(stmt),
-                    None if def.bang.is_some() => self.ensure_error(before, &item.span),
-                    None => {}
-                },
+                // Exported fns run after the script, so their bodies are checked against the
+                // schema as the script leaves it: after every item. Their names exist from here.
+                ItemKind::Fn(def) if def.bang.is_some() => {
+                    if !self.duplicate_name(&def.name) {
+                        self.fns.insert(def.name.name.clone(), FnEntry { def, index: i, used: Cell::new(false) });
+                        exports.push((i, def));
+                    }
+                }
+                ItemKind::Fn(def) => {
+                    let _ = self.fn_item(i, def, false);
+                }
             }
             for d in &mut self.diags[before..] {
                 d.item.get_or_insert(i);
             }
         }
+        for (i, def) in exports {
+            let item = &prog.items[i];
+            self.visible = i;
+            self.used_ctes.clear();
+            self.expansion = 0;
+            self.expansion_reported = false;
+            self.poisoned_use = false;
+            self.item_span = item.span.clone();
+            let before = self.diags.len();
+            match self.fn_item(i, def, true) {
+                Some(stmt) => stmts.push(stmt),
+                None => self.ensure_error(before, &item.span),
+            }
+            for d in &mut self.diags[before..] {
+                d.item.get_or_insert(i);
+            }
+        }
+        // statements in source order (a stable sort keeps a transaction's statements together)
+        stmts.sort_by_key(|s| s.item);
+        self.note_history();
         // unused bindings
         let mut unused: Vec<(usize, Diagnostic)> = Vec::new();
         // after a cut-off expansion, some definitions were never reached, so "unused" would be wrong
@@ -739,11 +794,14 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
     }
 
-    fn fn_item(&mut self, index: usize, def: &'p FnDef) -> Option<Stmt> {
-        if self.duplicate_name(&def.name) {
-            return None;
+    /// `registered`: the name was entered when the item was reached (exported fns are checked later).
+    fn fn_item(&mut self, index: usize, def: &'p FnDef, registered: bool) -> Option<Stmt> {
+        if !registered {
+            if self.duplicate_name(&def.name) {
+                return None;
+            }
+            self.fns.insert(def.name.name.clone(), FnEntry { def, index, used: Cell::new(false) });
         }
-        self.fns.insert(def.name.name.clone(), FnEntry { def, index, used: Cell::new(false) });
         // parameters
         let mut ok = true;
         let mut params: Vec<(PType, &Param)> = Vec::new();
@@ -798,7 +856,9 @@ impl<'p, 'l> Checker<'p, 'l> {
         let saved = std::mem::replace(&mut self.locals, frame);
         let bang = def.bang.clone().expect("checked above");
         let before = self.diags.len();
+        self.exporting = true;
         let fired = self.fire(&def.body, &bang);
+        self.exporting = false;
         let frame = std::mem::replace(&mut self.locals, saved);
         // after an error the body may not have been checked completely
         if !self.errors_since(before) {
@@ -902,6 +962,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 unique_keys: Vec::new(),
                 is_view: true,
                 is_cte: true,
+                ..Default::default()
             })
         };
         let entry = CteEntry { db: db.clone(), table: table(&base.cols), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
@@ -967,7 +1028,7 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// columns are kept unless `.select(...)` narrows them.
     fn cte_body(&mut self, e: &'p Expr) -> Option<(String, Select)> {
         // a value (operator, literal, column, …) can never be a query: say so before checking it
-        let query_shaped = matches!(e.kind, ExprKind::Method { .. } | ExprKind::Member { .. } | ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Paren(_) | ExprKind::Error);
+        let query_shaped = matches!(e.kind, ExprKind::Method { .. } | ExprKind::Member { .. } | ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Paren(_) | ExprKind::AddColumn { .. } | ExprKind::CreateTable(_) | ExprKind::Error);
         if !query_shaped {
             self.emit(
                 Diagnostic::error("E0312", "`let` names a query")
@@ -989,8 +1050,9 @@ impl<'p, 'l> Checker<'p, 'l> {
                 return None;
             }
         };
-        if q.dml.is_some() {
-            self.emit(Diagnostic::error("E0312", "a `let` cannot write rows").primary(e.span.clone(), "this query writes"));
+        if let Some((dml, dspan)) = &q.dml {
+            let msg = if matches!(dml, query::Dml::Ddl(_)) { "a `let` cannot change the schema" } else { "a `let` cannot write rows" };
+            self.emit(Diagnostic::error("E0312", msg).primary(e.span.clone(), "a `let` names a query that reads rows").secondary(dspan.clone(), format!("the `.{}()`", dml.verb())));
             return None;
         }
         let db = q.db.clone();
@@ -1019,7 +1081,10 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.expansion = 0;
             self.expansion_reported = false;
             self.item_span = expr.span.clone();
-            let Some((sdb, kind, one)) = self.fire(expr, bang) else {
+            self.in_tx = true;
+            let fired = self.fire(expr, bang);
+            self.in_tx = false;
+            let Some((sdb, kind, one)) = fired else {
                 if !self.errors_since(n) {
                     self.ensure_error(n, &expr.span);
                 }
@@ -1361,6 +1426,43 @@ impl<'p, 'l> Checker<'p, 'l> {
     fn expr(&mut self, e: &'p Expr, row: Option<&Row>) -> Val {
         match &e.kind {
             ExprKind::Error => Val::Error,
+            ExprKind::CreateTable(ct) => {
+                let _ = self.expr(&ct.db, None);
+                self.emit(
+                    Diagnostic::error("E0349", "`create table` must be fired as a statement of its own")
+                        .primary(ct.head_span.clone(), "used as a value")
+                        .help("write `Db.create table Name { … }!;`"),
+                );
+                Val::Error
+            }
+            ExprKind::AddColumn { recv, col, call_span } => match self.expr(recv, row) {
+                Val::Error => Val::Error,
+                v @ (Val::Table { .. } | Val::Query(_)) => {
+                    let mut q = match v {
+                        Val::Table { db, table, span } => self.new_query(db, table, span),
+                        Val::Query(q) => *q,
+                        _ => unreachable!("matched above"),
+                    };
+                    let after = match &q.dml {
+                        Some((d, _)) => Some(format!("`.{}()`", d.verb())),
+                        None if q.has_compound() => Some("a set operation".to_string()),
+                        None => None,
+                    };
+                    if let Some(after) = after {
+                        self.emit(
+                            Diagnostic::error("E0332", format!("`.add_column(...)` cannot follow {after}"))
+                                .primary(call_span.clone(), "not allowed here")
+                                .note("a schema change applies to a table, e.g. `Music.Track.add_column(rating: i64? = null)`"),
+                        );
+                        return Val::Error;
+                    }
+                    if self.m_add_column(&mut q, col, call_span) { Val::Query(Box::new(q)) } else { Val::Error }
+                }
+                _ => {
+                    self.emit(Diagnostic::error("E0206", "only tables have `.add_column(...)`").primary(call_span.clone(), "not a table"));
+                    Val::Error
+                }
+            },
             ExprKind::Paren(inner) => match self.expr(inner, row) {
                 Val::Scalar(mut t) => {
                     t.span = e.span.clone();
@@ -1562,6 +1664,15 @@ impl<'p, 'l> Checker<'p, 'l> {
                 return Val::Error;
             }
             let (db, table) = (c.db.clone(), c.table.clone());
+            if let Some((at, what)) = self.stale.get(&(db.clone(), id.name.clone())).cloned() {
+                self.emit(
+                    Diagnostic::error("E0350", format!("`let {}` was checked before a schema change it depends on", id.name))
+                        .primary(id.span.clone(), "used after the change")
+                        .secondary(at, what)
+                        .help(format!("define `let {}` after the schema change", id.name)),
+                );
+                return Val::Error;
+            }
             if self.rec_step.as_deref() == Some(id.name.as_str()) && (row.is_some() || !self.outer.is_empty()) {
                 self.emit(
                     Diagnostic::error("E0342", format!("the recursive step must read `{}` directly, not in a subquery", id.name))
@@ -1749,7 +1860,23 @@ impl<'p, 'l> Checker<'p, 'l> {
                     return Val::Error;
                 };
                 match tables.get(&name.name) {
+                    Some(t) if t.is_view && self.stale.contains_key(&(db.clone(), t.name.clone())) => {
+                        let (at, what) = self.stale[&(db.clone(), t.name.clone())].clone();
+                        self.emit(
+                            Diagnostic::error("E0350", format!("the view `{}` may have changed earlier in this script", name.name))
+                                .primary(name.span.clone(), "its columns are not known any more")
+                                .secondary(at, what)
+                                .note("SQLite rewrites or invalidates views when the tables they read change")
+                                .help("run the schema changes first; then the view's new columns are read from the database"),
+                        );
+                        Val::Error
+                    }
                     Some(t) => Val::Table { db, table: t.clone(), span: e.span.clone() },
+                    None if self.failed_tables.iter().any(|(d, t)| *d == db && *t == name.name) => {
+                        // its `create table` was reported already
+                        self.poisoned_use = true;
+                        Val::Error
+                    }
                     None => {
                         let mut d = Diagnostic::error("E0201", format!("unknown table `{}` in `{db}`", name.name)).primary(name.span.clone(), "no such table");
                         if let Some(s) = did_you_mean(&name.name, tables.keys().map(|k| k.as_str())) {
