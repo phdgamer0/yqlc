@@ -95,6 +95,12 @@ $ ./target/release/yqlc --version
 yqlc 0.1.0
 ```
 
+To have `yqlc` on your `PATH`, install it into `~/.cargo/bin` instead:
+
+```text
+$ cargo install --path .
+```
+
 ### 1.2 Your first program
 
 Create `hello.yql` next to the `test_db` folder:
@@ -143,6 +149,23 @@ $ sqlite3 test_db/Chinook_Sqlite.sqlite < hello.sql
 Most real programs export **named, parameterized queries** instead of fixed statements (§13.2).
 Those come with `-- name:` headers and a manifest that a code generator or a small loader in your
 application can use.
+
+### 1.4 Starting from your own database
+
+`yqlc connect` writes a starter program for an existing SQLite file: the database directive, one
+example query, and a comment that lists every table with its YQL column types (§17.1):
+
+```text
+$ yqlc connect sqlite app.db -o app.yql
+```
+
+### 1.5 Editor support
+
+The repository has a VS Code extension and a Neovim plugin in `editors/`. Both highlight YQL and
+start the language server, `yqlc lsp`, which shows the compiler's errors as you type, applies
+quick fixes, completes tables, columns and methods, and shows types on hover. See
+`editors/README.md` for installation. If the editor can't find `yqlc`, set the full path to the
+binary (`yql.serverPath` in VS Code, `cmd` in Neovim).
 
 ---
 

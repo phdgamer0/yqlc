@@ -1,0 +1,67 @@
+# yqlc
+
+**yqlc** compiles **YQL**, a typesafe query language that reads like a programming language, ahead of time to plain SQL.
+It checks every query against the real schema of your database, so mistakes that SQL runs without complaint are caught at compile time:
+
+- a `DELETE` with no `where`
+- `SELECT *` by accident
+- comparing with `NULL`
+- mixing types
+- string-built injections
+
+```text
+#Music = sqlite("./test_db/Chinook_Sqlite.sqlite");
+
+alias long = .Milliseconds > 300000;
+
+--- One track by id.
+fn track_by_id(id: i64) = Music.Track.where(.TrackId == id).all_cols().first()!;
+
+Music.Track.where(long).select(.Name, .Milliseconds // 1000 as secs)!;
+Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.Title as album)!;
+```
+
+```sql
+-- name: track_by_id :one
+-- params: ?1 id i64
+SELECT "Track"."TrackId", "Track"."Name", … FROM "Track" WHERE "Track"."TrackId" = ?1 LIMIT 1;
+```
+
+## Documentation
+
+- **[The YQL Programming Language](docs/BOOK.md)**: the book. Start here. It covers the language from the first program to schema changes, the compiler, diagnostics and a cookbook.
+- [Language specification](docs/SPEC.md): the precise rules. It is the source of truth for the syntax.
+- [Examples](examples/README.md): 37 small programs, from beginner to advanced, all compiled and run by the test suite.
+- [Editor support](editors/README.md): VS Code extension and Neovim plugin (highlighting, plus a language server with diagnostics, quick fixes, completion and hover).
+
+## Install
+
+```text
+cargo install --path .          # puts yqlc in ~/.cargo/bin
+yqlc -c program.yql             # print the SQL
+yqlc -c program.yql -o out/     # one .sql file and one .json manifest per database
+yqlc connect sqlite app.db -o app.yql   # start a program for an existing database
+yqlc explain E0301              # explain an error code or lint
+```
+
+## Status
+
+**SQLite** is the only dialect implemented so far. Each dialect is finished completely before the next one starts. What works on SQLite:
+
+- queries, joins, grouping
+- functions and exported prepared statements
+- inserts, updates, deletes and upserts
+- transactions
+- `if`/`match`, subqueries, set operations and recursive CTEs
+- table changes: `create table`, `add_column`, `drop`, …
+
+PostgreSQL, MySQL and T-SQL are designed in the spec but not built yet. The book's [Appendix E](docs/BOOK.md#appendix-e-what-is-not-implemented-yet) lists what is still missing.
+
+## Development
+
+```text
+cargo build
+cargo test        # includes the book's examples, the example programs and a fuzz test
+```
+
+`CLAUDE.md` describes the code layout and the core language rules.
