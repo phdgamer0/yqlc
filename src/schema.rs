@@ -1,4 +1,4 @@
-use crate::types::{Ty, map_sqlite_type};
+use crate::types::{Base, Ty, map_sqlite_type};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
@@ -14,6 +14,9 @@ pub struct Column {
     pub generated: bool,
     /// `INTEGER PRIMARY KEY` in SQLite: an alias for the rowid, filled in automatically.
     pub rowid_alias: bool,
+    /// A `Date` / `Time` / `DateTime` column whose canonical text format is enforced by a CHECK
+    /// constraint (`"d" IS date("d")`), so date functions on it never give NULL.
+    pub format_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +306,12 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             }
         }
         let strict = conn.query_row("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'", [&name], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        if !is_view {
+            let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
+            if let Some(sql) = sql {
+                mark_format_checks(&mut columns, &sql);
+            }
+        }
         tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new() });
     }
     normalize_references(&mut tables);
@@ -347,10 +356,26 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
             let generated = hidden == 2 || hidden == 3;
             // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
             let has_default = has_default && !(notnull && dflt_is_null);
-            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false });
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false });
         }
     }
     Ok((columns, pk_count))
+}
+
+/// Marks the date columns whose format a CHECK constraint enforces: `c IS date(c)` (or `=`), and
+/// `datetime(c)` / `time(c)` for the other types, as `create table` writes them.
+fn mark_format_checks(columns: &mut [Column], sql: &str) {
+    let flat: String = sql.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '`' | '[' | ']')).flat_map(char::to_lowercase).collect();
+    for c in columns.iter_mut() {
+        let f = match c.ty.base {
+            Base::Date => "date",
+            Base::DateTime => "datetime",
+            Base::Time => "time",
+            _ => continue,
+        };
+        let n: String = c.name.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+        c.format_checked = flat.contains(&format!("check({n}is{f}({n})")) || flat.contains(&format!("check({n}={f}({n})"));
+    }
 }
 
 /// The identifier-like words of some SQL, with quotes removed.

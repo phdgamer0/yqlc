@@ -259,6 +259,9 @@ pub struct Select {
 pub struct ExportParam {
     pub name: String,
     pub ty: Ty,
+    /// Allowed values, for a count of a date interval (`x + days(n)`): outside them SQLite's
+    /// date functions would return NULL. Recorded in the manifest so applications check it.
+    pub range: Option<(i64, i64)>,
 }
 
 /// A fired fn: a named prepared statement for host applications.

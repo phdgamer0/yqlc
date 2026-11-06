@@ -528,6 +528,17 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         Base::Bool => {
             let _ = write!(out, " CHECK ({q} IN (0, 1))");
         }
+        // the canonical text format, so date functions on the column never give NULL; the check
+        // starts with `{q} IS date({q})`, which introspection recognizes
+        Base::Date => {
+            let _ = write!(out, " CHECK ({q} IS date({q}))");
+        }
+        Base::DateTime => {
+            let _ = write!(out, " CHECK ({q} IS datetime({q}) OR {q} IS strftime('%Y-%m-%d %H:%M:%f', {q}))");
+        }
+        Base::Time => {
+            let _ = write!(out, " CHECK ({q} IS time({q}) OR {q} IS strftime('%H:%M:%f', {q}))");
+        }
         _ => {}
     }
     if let Some(r) = &c.refs {

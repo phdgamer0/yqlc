@@ -273,7 +273,15 @@ fn ty_json(ty: &types::Ty) -> String {
 }
 
 fn manifest_query(e: &ir::Export, kind: &str, sql: &str, result: &[ir::OutCol]) -> String {
-    let params: Vec<String> = e.params.iter().enumerate().map(|(i, p)| format!("{{\"name\":{},\"placeholder\":\"?{}\",{}}}", json_str(&p.name), i + 1, ty_json(&p.ty))).collect();
+    let params: Vec<String> = e
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let range = p.range.map(|(lo, hi)| format!(",\"min\":{lo},\"max\":{hi}")).unwrap_or_default();
+            format!("{{\"name\":{},\"placeholder\":\"?{}\",{}{range}}}", json_str(&p.name), i + 1, ty_json(&p.ty))
+        })
+        .collect();
     let cols: Vec<String> = result.iter().map(|c| format!("{{\"name\":{},{}}}", json_str(&c.name), ty_json(&c.expr.ty))).collect();
     let doc = e.doc.as_deref().map(json_str).unwrap_or_else(|| "null".to_string());
     format!(
