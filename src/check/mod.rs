@@ -812,6 +812,41 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// `registered`: the name was entered when the item was reached (exported fns are checked later).
+    /// Whether the text of parameter `i` can reach a result column or be written into a `String<N>`
+    /// column without a length CHECK: only then does a value longer than its `String<N>` matter.
+    /// In filters, a longer value only fails to match.
+    fn param_text_escapes(&self, db: &str, kind: &StmtKind, i: usize) -> bool {
+        let text_with_param = |e: &TExpr| e.ty.base.is_str() && e.has_param_index(i);
+        let table = |name: &str| self.dbs.get(db).and_then(|d| d.tables.as_ref()?.get(name).cloned());
+        let unchecked = |t: &Option<Rc<Table>>, col: &str| t.as_ref().and_then(|t| t.column(col).map(|c| matches!(c.ty.base, Base::Str(Some(_))) && !c.length_checked)).unwrap_or(true);
+        let outputs = |cols: &[OutCol]| cols.iter().any(|c| text_with_param(&c.expr));
+        // a `let`'s columns may reach the result through the query that reads it
+        if self.used_ctes.iter().filter_map(|n| self.ctes.get(n)).any(|c| outputs(&c.select.cols) || c.select.compound.iter().any(|(_, p)| outputs(&p.cols))) {
+            return true;
+        }
+        match kind {
+            StmtKind::Select(s) => outputs(&s.cols) || s.compound.iter().any(|(_, p)| outputs(&p.cols)),
+            StmtKind::Insert(ins) => {
+                let t = table(&ins.table);
+                let written = match &ins.source {
+                    InsertSource::Values(rows) => rows.iter().any(|r| r.iter().zip(&ins.cols).any(|(e, c)| text_with_param(e) && unchecked(&t, c))),
+                    InsertSource::Query(q) => q.cols.iter().zip(&ins.cols).any(|(e, c)| text_with_param(&e.expr) && unchecked(&t, c)),
+                };
+                let upsert = match &ins.conflict {
+                    Some(Conflict { action: ConflictAction::Update(sets), .. }) => sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)),
+                    _ => false,
+                };
+                written || upsert || outputs(&ins.returning)
+            }
+            StmtKind::Update(u) => {
+                let t = table(&u.table);
+                u.sets.iter().any(|(c, e)| text_with_param(e) && unchecked(&t, c)) || outputs(&u.returning)
+            }
+            StmtKind::Delete(d) => outputs(&d.returning),
+            StmtKind::Ddl(_) => false,
+        }
+    }
+
     /// `shadowed_builtin`: an fn named like a built-in function.
     fn lint_shadowed_builtin(&mut self, def: &FnDef) {
         if FUNCTIONS.contains(&def.name.name.as_str()) || FUTURE_FUNCTIONS.contains(&def.name.name.as_str()) {
@@ -909,8 +944,10 @@ impl<'p, 'l> Checker<'p, 'l> {
             _ => (one, false),
         };
         if self.is_sqlite(&db) {
-            for (t, p) in &params {
-                if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t {
+            for (i, (t, p)) in params.iter().enumerate() {
+                if let PType::Value(Ty { base: Base::Str(Some(n)), .. }) = t
+                    && self.param_text_escapes(&db, &kind, i)
+                {
                     self.emit(
                         Diagnostic::lint(Lint::UnguardedLength, format!("SQLite cannot check that `{}` is at most {n} characters", p.name.name))
                             .primary(p.ty.span.clone(), "only enforced by the manifest")
@@ -1003,6 +1040,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         generated: false,
                         rowid_alias: false,
                         format_checked: cte_dates_checked(sel, i),
+                        length_checked: false,
                     })
                     .collect(),
                 fks: Vec::new(),

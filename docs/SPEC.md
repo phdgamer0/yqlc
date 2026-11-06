@@ -561,9 +561,10 @@ DELETE FROM "Users";
    -- ORDER BY CASE WHEN ? = 'len' THEN "Milliseconds" WHEN ? = 'bytes' THEN COALESCE("Bytes", 0) ELSE "TrackId" END
    ```
 3. **`raw<T>`** accepts only a string literal, with values passed through bound `{}` slots (§8).
-4. **LIKE params are escaped.** When the argument of `.contains(q)`, `.starts_with(q)` or `.ends_with(q)` is
-   a param or column, `%`, `_` and `\` are escaped and an `ESCAPE '\'` clause is emitted, so the
-   user's input can never act as a wildcard. `.like(param)` lets the caller control the wildcards and
+4. **LIKE params are escaped.** The argument of `.contains(q)`, `.starts_with(q)` or `.ends_with(q)`
+   can never act as a wildcard. On SQLite these compile to `instr` / `substr` comparisons, so the
+   argument is never a pattern at all (§16); dialects that use `LIKE` escape `%`, `_` and `\` in a
+   param or column argument and emit an `ESCAPE '\'` clause. `.like(param)` lets the caller control the wildcards and
    triggers the `like_param` lint (warn).
 5. **Literal escaping.** String, bytes and temporal literals are escaped per dialect when emitted:
    quotes are doubled, MySQL backslashes are escaped, NUL is rejected, and T-SQL strings use `N'…'`.
@@ -607,7 +608,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
 | `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
-| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` |
+| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged) |
 | `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
@@ -628,7 +629,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | Lint | Default | Fires on |
 |---|---|---|
 | `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` / `unused_fn` | warn | unused bindings, databases and fns |
-| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL |
+| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL, when its text can reach a result column or be written into a `String<N>` column without a `CHECK (length(c) <= N)` (tables made with `create table` have one). Used only in filters, a longer value just fails to match |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
 | `unchecked_date_format` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |
@@ -946,7 +947,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   than being dropped silently.
 - Lints: `unused_fn`, `unused_param`, `shadowed_binding`, `missing_doc` (pedantic), and
   `unguarded_length` (warn), because SQLite cannot reject a `String<N>` parameter that is too long. The limit is in
-  the manifest.
+  the manifest. (Later narrowed to parameters whose text reaches a result or an unchecked column, §13.3.)
 
 ## 18. Semantics decided during implementation (milestone 3)
 
