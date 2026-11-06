@@ -634,7 +634,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL, when its text can reach a result column or be written into a `String<N>` column without a `CHECK (length(c) <= N)` (tables made with `create table` have one). Used only in filters or conditions, a longer value just fails to match; `.truncate(n)` and `.substr` with a literal length bound it. SQLite's `length()` stops at a NUL character, so a CHECK on it does not bound text containing NUL |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
-| `unchecked_date_format` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |
+| `unenforced_types` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |
 | `magic_number` | pedantic | numeric literals other than 0/1 in `where`; suggests an `alias` |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
 | `long_chain` | pedantic | a method chain longer than 8 calls; suggests splitting with `let`/`alias` |
@@ -1167,7 +1167,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   format than the canonical one, which a non-null type would hide. So a date function on a column
   needs a CHECK on the column's format: introspection recognizes `CHECK (c IS date(c))` (or `=`, and
   `datetime` / `time`), and `create table` writes it for every date column (§20). Without one, the
-  deny-by-default lint `unchecked_date_format` fires; `#allow(unchecked_date_format, "<why>");` states
+  deny-by-default lint `unenforced_types` fires; `#allow(unenforced_types, "<why>");` states
   that the stored dates are canonical. Only a constraint that is exactly that comparison counts
   (one that adds `OR …` does not enforce the format); comments and string literals are ignored.
   Date-typed fn parameters are not checked in SQL: the manifest's type states the format, and

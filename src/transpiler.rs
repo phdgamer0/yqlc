@@ -140,6 +140,7 @@ pub fn expr(e: &TExpr) -> String {
         }
         // numbered placeholders, so a parameter used twice is bound once
         TKind::Param { index, .. } => format!("?{}", index + 1),
+        TKind::Guard { expr: x, check, msg } => guard(x, *check, msg),
         TKind::Window(w) => {
             let Window { func, args, partition, order } = &**w;
             let list = |xs: &[TExpr]| xs.iter().map(expr).collect::<Vec<_>>().join(", ");
@@ -171,6 +172,50 @@ pub fn expr(e: &TExpr) -> String {
             format!("{call} OVER ({})", spec.join(" "))
         }
     }
+}
+
+/// Fails the statement with `yqlc: <msg>`: SQLite has no RAISE outside triggers, but an invalid
+/// JSON path is an error that carries the text, and CASE / COALESCE evaluate it only when reached.
+fn guard_error(msg: &str) -> String {
+    format!("json_extract('{{}}', {})", quote_str(&format!("yqlc: {msg}")))
+}
+
+const UUID_GLOB: &str = "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]";
+
+/// The SQL condition that `v` (a column or parameter, used several times) is valid.
+pub fn check_sql(check: Check, v: &str) -> String {
+    match check {
+        Check::I32 => format!("typeof({v}) = 'integer' AND {v} BETWEEN -2147483648 AND 2147483647"),
+        Check::Integer => format!("typeof({v}) = 'integer'"),
+        Check::Real => format!("typeof({v}) IN ('real', 'integer')"),
+        Check::Numeric => format!("typeof({v}) IN ('integer', 'real')"),
+        Check::Bool => format!("typeof({v}) = 'integer' AND {v} IN (0, 1)"),
+        Check::Text { max } => {
+            let len = max.map(|n| format!(" AND length({v}) <= {n}")).unwrap_or_default();
+            format!("typeof({v}) = 'text' AND instr(CAST({v} AS BLOB), x'00') = 0{len}")
+        }
+        Check::Blob => format!("typeof({v}) = 'blob'"),
+        Check::Date => format!("{v} IS date({v})"),
+        Check::Time => format!("({v} IS time({v}) OR {v} IS strftime('%H:%M:%f', {v}))"),
+        Check::DateTime => format!("({v} IS datetime({v}) OR {v} IS strftime('%Y-%m-%d %H:%M:%f', {v}))"),
+        Check::Uuid => format!("typeof({v}) = 'text' AND {v} GLOB '{UUID_GLOB}'"),
+        Check::Json => format!("typeof({v}) = 'text' AND json_valid({v})"),
+        Check::NotNull => format!("{v} IS NOT NULL"),
+    }
+}
+
+fn guard(x: &TExpr, check: Check, msg: &str) -> String {
+    let err = guard_error(msg);
+    if check == Check::NotNull {
+        // COALESCE evaluates its second argument only for NULL, and needs the value once
+        return format!("coalesce({}, {err})", expr(x));
+    }
+    let v = operand(x);
+    let cond = check_sql(check, &v);
+    let cond = if x.ty.nullable { format!("{v} IS NULL OR ({cond})") } else { cond };
+    // an integer bound for an `f64` is converted, so arithmetic on it is not integer arithmetic
+    let value = if check == Check::Real { format!("CAST({v} AS REAL)") } else { v };
+    format!("CASE WHEN {cond} THEN {value} ELSE {err} END")
 }
 
 fn agg_name(f: AggFunc) -> &'static str {
@@ -418,6 +463,7 @@ fn unqualified(e: &TExpr) -> TExpr {
             }
             TKind::Agg { arg: Some(a), .. } => strip(a),
             TKind::Window(w) => w.exprs_mut().for_each(strip),
+            TKind::Guard { expr, .. } => strip(expr),
             TKind::Case { scrutinee, whens, otherwise } => {
                 if let Some(x) = scrutinee {
                     strip(x);
@@ -548,6 +594,25 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         Some(DefaultValue::CurrentDate) => out.push_str(" DEFAULT CURRENT_DATE"),
         None => {}
     }
+    // the storage class: SQLite's type affinity converts what it can but keeps the rest (text in
+    // an INTEGER column, a blob in a TEXT one), so every value is checked (the rowid alias is
+    // always an integer)
+    let storage: &[&str] = match &c.ty.base {
+        _ if c.auto => &[],
+        Base::I64 => &["integer"],
+        Base::F64 => &["real"],
+        Base::Decimal => &["integer", "real"],
+        Base::Str(_) | Base::Uuid | Base::Json => &["text"],
+        Base::Bytes => &["blob"],
+        _ => &[],
+    };
+    if !storage.is_empty() {
+        let mut kinds: Vec<String> = storage.iter().map(|k| format!("'{k}'")).collect();
+        if c.ty.nullable {
+            kinds.push("'null'".into());
+        }
+        let _ = if kinds.len() == 1 { write!(out, " CHECK (typeof({q}) = {})", kinds[0]) } else { write!(out, " CHECK (typeof({q}) IN ({}))", kinds.join(", ")) };
+    }
     match &c.ty.base {
         // SQLite's length() stops at a NUL character, so text must not contain one
         Base::Str(Some(n)) => {
@@ -555,6 +620,12 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         }
         Base::Str(None) => {
             let _ = write!(out, " CHECK (instr(CAST({q} AS BLOB), x'00') = 0)");
+        }
+        Base::Uuid => {
+            let _ = write!(out, " CHECK ({q} GLOB '{UUID_GLOB}')");
+        }
+        Base::Json => {
+            let _ = write!(out, " CHECK (json_valid({q}))");
         }
         Base::Bool => {
             let _ = write!(out, " CHECK ({q} IN (0, 1))");

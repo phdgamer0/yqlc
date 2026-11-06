@@ -13,7 +13,7 @@ fn chinook() -> String {
 
 /// The SQL of the last statement, and the `--explain-opt` notes, at `opt`.
 fn comp(db: &str, body: &str, opt: u8) -> (String, Vec<String>) {
-    let src = format!("#M = sqlite(\"{db}\");\n{body}\n");
+    let src = format!("#M = sqlite(\"{db}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n");
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, explain_opt: true, ..Options::default() });
     let bad: Vec<_> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).collect();
     assert!(bad.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));

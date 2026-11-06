@@ -9,9 +9,6 @@ pub struct TExpr {
     pub kind: TKind,
     pub ty: Ty,
     pub span: Span,
-    /// A column holding date text whose format nothing enforces (no CHECK constraint): date
-    /// functions on it could return NULL (lint `unchecked_date_format`).
-    pub unchecked_date: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +158,50 @@ pub enum TKind {
     Param { index: usize, name: String },
     /// A window function (boxed: it is large and rare).
     Window(Box<Window>),
+    /// A value checked at run time: the statement fails with `yqlc: <msg>` unless it is valid.
+    Guard { expr: Box<TExpr>, check: Check, msg: String },
+}
+
+/// What a runtime guard checks (docs/SPEC.md §24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    I32,
+    Integer,
+    /// accepts an integer too, which it converts (an `f64` parameter bound as `5`)
+    Real,
+    Numeric,
+    Bool,
+    Text { max: Option<u64> },
+    Blob,
+    Date,
+    Time,
+    DateTime,
+    Uuid,
+    Json,
+    /// the value is not NULL (a date shifted out of the years 0000-9999)
+    NotNull,
+}
+
+impl Check {
+    /// The check that a value of type `b` is what its type says, if there is one.
+    pub fn for_type(b: &crate::types::Base) -> Option<Check> {
+        use crate::types::Base;
+        Some(match b {
+            Base::I32 => Check::I32,
+            Base::I64 => Check::Integer,
+            Base::F64 => Check::Real,
+            Base::Decimal => Check::Numeric,
+            Base::Bool => Check::Bool,
+            Base::Str(n) => Check::Text { max: *n },
+            Base::Bytes => Check::Blob,
+            Base::Date => Check::Date,
+            Base::Time => Check::Time,
+            Base::DateTime => Check::DateTime,
+            Base::Uuid => Check::Uuid,
+            Base::Json => Check::Json,
+            Base::Unmappable(_) | Base::Error => return None,
+        })
+    }
 }
 
 /// `func(args).over(partition_by: partition, order_by: order)`. `count()` has no args.
@@ -603,6 +644,7 @@ impl TExpr {
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
             TKind::Window(w) => w.exprs().collect(),
+            TKind::Guard { expr, .. } => vec![expr],
             TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter().map(|b| &**b).chain(whens.iter().flat_map(|(w, t)| [w, t])).chain(otherwise.iter().map(|b| &**b)).collect(),
             TKind::InSubquery { expr, .. } => vec![expr],
             _ => Vec::new(),
@@ -620,6 +662,7 @@ impl TExpr {
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
             TKind::Window(w) => w.exprs_mut().collect(),
+            TKind::Guard { expr, .. } => vec![expr],
             TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter_mut().map(|b| &mut **b).chain(whens.iter_mut().flat_map(|(w, t)| [w, t])).chain(otherwise.iter_mut().map(|b| &mut **b)).collect(),
             TKind::InSubquery { expr, .. } => vec![expr],
             _ => Vec::new(),
@@ -673,6 +716,7 @@ impl TExpr {
             }
             TKind::Agg { arg: Some(a), .. } => a.rename_alias(from, to),
             TKind::Window(w) => w.exprs_mut().for_each(|a| a.rename_alias(from, to)),
+            TKind::Guard { expr, .. } => expr.rename_alias(from, to),
             TKind::Case { scrutinee, whens, otherwise } => {
                 if let Some(x) = scrutinee {
                     x.rename_alias(from, to);
@@ -696,6 +740,15 @@ impl TExpr {
 
     pub fn has_param(&self) -> bool {
         matches!(self.kind, TKind::Param { .. }) || self.children().iter().any(|c| c.has_param()) || self.subquery_exprs().iter().any(|c| c.has_param())
+    }
+
+    /// The value inside a runtime guard (a guarded column or parameter is still that column or
+    /// parameter for the checks that look at the shape of an expression).
+    pub fn unguarded(&self) -> &TExpr {
+        match &self.kind {
+            TKind::Guard { expr, .. } => expr.unguarded(),
+            _ => self,
+        }
     }
 
     /// Whether parameter `index` occurs in this tree (including subqueries).
@@ -736,6 +789,7 @@ impl TExpr {
             (TKind::InList { items: a, .. }, TKind::InList { items: b, .. }) => a.len() == b.len(),
             (TKind::Between { .. }, TKind::Between { .. }) => true,
             (TKind::Agg { func: a, arg: x }, TKind::Agg { func: b, arg: y }) => a == b && x.is_some() == y.is_some(),
+            (TKind::Guard { check: a, .. }, TKind::Guard { check: b, .. }) => a == b,
             (TKind::Window(a), TKind::Window(b)) => {
                 a.func == b.func
                     && a.args.len() == b.args.len()
