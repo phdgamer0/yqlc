@@ -210,12 +210,19 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
         Func::DateOf => format!("date({})", list()),
         Func::DateTimeOf => format!("datetime({})", list()),
         Func::TimeOf => format!("time({})", list()),
-        // on Unix seconds, so whole days are exact (julianday is a float)
-        Func::DiffDays => format!(
+        // on Unix seconds (milliseconds for DateTime), so whole days are exact (julianday is a float)
+        Func::DiffDays if args[0].ty.base == Base::Date => format!(
             "((CAST(strftime('%s', {}) AS INTEGER) - CAST(strftime('%s', {}) AS INTEGER)) / 86400)",
             expr(&args[0]),
             expr(&args[1])
         ),
+        Func::DiffDays => {
+            let ms = |e: &TExpr| {
+                let x = expr(e);
+                format!("(CAST(strftime('%s', {x}) AS INTEGER) * 1000 + CAST(substr(strftime('%f', {x}), 4) AS INTEGER))")
+            };
+            format!("(({} - {}) / 86400000)", ms(&args[0]), ms(&args[1]))
+        }
         Func::DateAdd { unit, sub } => {
             let f = if args[0].ty.base == Base::Date { "date" } else { "datetime" };
             let constant = match args[1].kind {
@@ -233,8 +240,9 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
         Func::Ceil | Func::Floor => {
             let (op, cmp) = if func == Func::Ceil { ("+", ">") } else { ("-", "<") };
             let body = |v: &str| format!("CASE WHEN abs({v}) >= {WHOLE_F64} THEN {v} ELSE CAST(CAST({v} AS INTEGER) {op} ({v} {cmp} CAST({v} AS INTEGER)) AS REAL) END");
-            if is_atom(&args[0]) {
-                format!("({})", body(&expr(&args[0])))
+            // an aggregate or window function must stay in this query, so it is repeated instead
+            if is_atom(&args[0]) || args[0].has_agg() || args[0].has_window() {
+                format!("({})", body(&operand(&args[0])))
             }
             else {
                 // the formula mentions the value several times, so it is bound once
@@ -255,7 +263,7 @@ fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
         // divisor's. The formula mentions each operand several times, so complex operands are
         // bound once in a scalar subquery; repeating them would make the SQL grow exponentially
         // with nesting.
-        BinOp::FloorDiv if !(is_atom(l) && is_atom(r)) => {
+        BinOp::FloorDiv if !(is_atom(l) && is_atom(r)) && !(l.has_agg() || r.has_agg() || l.has_window() || r.has_window()) => {
             format!("(SELECT x / d - (x % d <> 0 AND (x < 0) <> (d < 0)) FROM (SELECT {} AS x, {} AS d))", expr(l), expr(r))
         }
         BinOp::FloorDiv => match r.kind {

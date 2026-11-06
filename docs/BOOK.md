@@ -698,6 +698,9 @@ output columns.
 | `i64(x)` | `i32`, `f64`, `Decimal` | `CAST(x AS INTEGER)`, which truncates toward zero |
 | `Decimal(x)` | `i32`, `i64`, `f64` | `CAST(x AS NUMERIC)` |
 | `String(x)` | every type except `bool`, `Bytes` and `Json` | `CAST(x AS TEXT)`, an unbounded `String` |
+| `Date(x)` | `DateTime` (the day), `String` (gives `Date?`) | `date(x)` |
+| `DateTime(x)` | `Date` (midnight), `String` (gives `DateTime?`) | `datetime(x)` |
+| `Time(x)` | `DateTime` (the time of day), `String` (gives `Time?`) | `time(x)` |
 
 ```yql
 Music.Track.where(.TrackId == 1).select(f64(.Milliseconds) / 1000.0 as seconds, i64(.UnitPrice) as whole)!;
@@ -716,8 +719,9 @@ the database can't do them safely:
   yet (E0316).
 - **Converting to the type a value already has** (`i64(.Milliseconds)`, or `String(.Name)` on any
   string) is E0319. A conversion that does nothing is a sign of a misunderstanding.
-- `Date(…)`, `Time(…)`, `DateTime(…)`, `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)` are
-  planned (E0110).
+- **Text to a date or time** is allowed, but SQLite turns text it cannot read into NULL, so
+  `Date("2024-05-06")` is a `Date?` and must be handled like any nullable value (chapter 7).
+- `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)` are planned (E0110).
 
 ```yql error=E0316
 Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
@@ -1010,10 +1014,8 @@ SELECT "Track"."Name" FROM "Track" WHERE ("Track"."TrackId" IN (1, 2, 3)) OR ("T
 ### 8.8 Numeric functions
 
 `abs(x)` takes a non-null number and keeps its type. `abs` of the smallest `i64` or `i32` constant
-is E0313, because the result would not fit. `round`, `ceil`, `floor`, `greatest` and `least` are
-planned (E0110). The aggregates `count`, `sum`, `avg`, `min` and `max` are described in chapter 11.
-
----
+is E0313, because the result would not fit. Rounding, `greatest` and `least` are described in §8.11,
+and the aggregates `count`, `sum`, `avg`, `min` and `max` in chapter 11.
 
 ### 8.9 Conditional values: `if` and `match`
 
@@ -1046,6 +1048,145 @@ The rules keep `CASE` from silently producing NULL:
 ```yql error=E0340
 Music.Track.where(.TrackId == 1).select(match .MediaTypeId { 1 => "MPEG" } as kind)!;
 ```
+
+### 8.10 Dates and times
+
+`Date`, `Time` and `DateTime` values come from columns, from literals (§5.4), and from two
+functions that read the clock:
+
+| Function | Result | SQL on SQLite |
+|---|---|---|
+| `now()` | `DateTime` | `datetime('now')` |
+| `today()` | `Date` | `date('now')` |
+
+Both are in **UTC**, not in the server's local time zone, and both have the same value everywhere
+in one statement.
+
+**Parts of a date.** These methods take a non-null receiver and return an `i32`:
+
+| Method | Works on | SQL on SQLite |
+|---|---|---|
+| `.year()`, `.month()`, `.day()` | `Date`, `DateTime` | `CAST(strftime('%Y', x) AS INTEGER)`, … |
+| `.hour()`, `.minute()`, `.second()` | `Time`, `DateTime` | `CAST(strftime('%H', x) AS INTEGER)`, … |
+| `.date()` | `DateTime` | `date(x)`, a `Date` |
+
+`.second()` drops fractions of a second. Because the parts are `i32` and an unsuffixed integer
+literal is an `i64`, compare them with `i32` literals:
+
+```yql
+Music.Invoice.where(.InvoiceDate.year() == 2022i32 && .InvoiceDate.month() == 3i32).select(.InvoiceId, .InvoiceDate.day() as day)!;
+```
+
+```sql
+SELECT "Invoice"."InvoiceId", CAST(strftime('%d', "Invoice"."InvoiceDate") AS INTEGER) AS "day" FROM "Invoice"
+  WHERE (CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER) = 2022) AND (CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER) = 3);
+```
+
+```yql error=E0301
+Music.Invoice.where(.InvoiceDate.year() == 2022).select(.InvoiceId)!;
+```
+
+The compiler suggests `2022i32`. Asking a `Date` for its hour, or a `Time` for its year, is E0316.
+
+**Intervals.** `days(n)`, `hours(n)`, `minutes(n)`, `seconds(n)`, `months(n)` and `years(n)` take an
+`i64` and describe a span of time. An interval is not a value of its own: it can only be added to or
+subtracted from a date, written **after** it. The result has the type of the date:
+
+| Expression | Result |
+|---|---|
+| `DateTime ± days/hours/minutes/seconds/months/years` | `DateTime` |
+| `Date ± days/months/years` | `Date` |
+
+```yql
+Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate + days(30) as due, .InvoiceDate.date() + months(1) as next_month)!;
+```
+
+```sql
+SELECT datetime("Invoice"."InvoiceDate", '+30 days') AS "due", date(date("Invoice"."InvoiceDate"), '+1 months') AS "next_month"
+  FROM "Invoice" WHERE "Invoice"."InvoiceId" = 1;
+```
+
+The count may be a parameter or an expression, and dates may come from parameters too:
+
+```yql
+--- Invoices from the week before a moment chosen by the application.
+fn week_before(since: DateTime) = Music.Invoice.where(.InvoiceDate >= since - days(7)).select(.InvoiceId, .Total)!;
+
+--- Invoices older than a number of days.
+fn older_than(n: i64) = Music.Invoice.where(.InvoiceDate + days(n) < now()).select(.InvoiceId)!;
+```
+
+```sql
+-- name: week_before :many
+-- params: ?1 since DateTime
+SELECT "Invoice"."InvoiceId", "Invoice"."Total" FROM "Invoice" WHERE "Invoice"."InvoiceDate" >= datetime(?1, '-7 days');
+
+-- name: older_than :many
+-- params: ?1 n i64
+SELECT "Invoice"."InvoiceId" FROM "Invoice" WHERE datetime("Invoice"."InvoiceDate", (?1) || ' days') < datetime('now');
+```
+
+A `Date` has no time of day, so adding hours, minutes or seconds to it is E0354; convert it with
+`DateTime(x)` first. An interval anywhere else (on its own, before the date, on a number, or on a
+`Time`) is E0354 as well:
+
+```yql error=E0354
+Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.date() + hours(12) as noon)!;
+```
+
+Month and year arithmetic follows SQLite, where a day that does not exist in the target month
+overflows into the next one: `date"2024-01-31" + months(1)` is `2024-03-02` (§18.4).
+
+**Differences.** `a.diff_days(b)` takes two `Date`s or two `DateTime`s and returns the number of
+whole days from `b` to `a` as an `i64`, truncated toward zero: it is negative when `a` is earlier,
+and 23 hours count as 0 days. It computes on Unix seconds (milliseconds for `DateTime`), so it is
+exact.
+
+```yql
+Music.Invoice.where(.InvoiceId == 1).select(today().diff_days(.InvoiceDate.date()) as age_days)!;
+```
+
+```sql
+SELECT ((CAST(strftime('%s', date('now')) AS INTEGER) - CAST(strftime('%s', date("Invoice"."InvoiceDate")) AS INTEGER)) / 86400) AS "age_days"
+  FROM "Invoice" WHERE "Invoice"."InvoiceId" = 1;
+```
+
+Mixing a `Date` and a `DateTime` is E0301: convert one side with `Date(x)` or `DateTime(x)` (§6.4).
+
+### 8.11 Math functions
+
+| Function | Argument | Result | SQL on SQLite |
+|---|---|---|---|
+| `abs(x)` | number | same type | `abs(x)` |
+| `ceil(x)`, `floor(x)` | `f64` or `Decimal` | same type | plain arithmetic |
+| `round(x)`, `round(x, n)` | `f64` or `Decimal` | same type | `round(x, n)` |
+| `greatest(a, b, …)` | two or more values of one orderable type | that type | `max(a, b, …)` |
+| `least(a, b, …)` | the same | that type | `min(a, b, …)` |
+
+The arguments must be non-null. `n`, the number of digits after the point, is an integer literal
+from 0 to 15, and `round(x)` means `round(x, 0)`. Halves round **away from zero**: `round(2.5)` is
+`3.0` and `round(-2.5)` is `-3.0`. `ceil` and `floor` compile to arithmetic rather than to SQLite's
+`ceil`/`floor`, which exist only in builds with the math extension.
+
+```yql
+Music.Track.where(.TrackId < 5).select(.Name, round(f64(.Milliseconds) / 60000.0, 1) as minutes, greatest(.Milliseconds, 300000) as at_least)!;
+```
+
+```sql
+SELECT "Track"."Name", round(CAST("Track"."Milliseconds" AS REAL) / 60000.0, 1) AS "minutes", max("Track"."Milliseconds", 300000) AS "at_least"
+  FROM "Track" WHERE "Track"."TrackId" < 5;
+```
+
+An integer is already whole, so `ceil`, `floor` and `round` on one do nothing, and yqlc says so
+(E0319, with a fix that removes the call):
+
+```yql error=E0319
+Music.Track.where(.Milliseconds > 600000).select(.Name, round(.Milliseconds) as r)!;
+```
+
+`greatest` and `least` compare values of **one row**; `min` and `max` are aggregates over many rows
+(§11.2). `greatest(.Milliseconds, 1.5)` is E0301, because the types differ, and strings may have
+different lengths (the result has the longest).
 
 ## 9. Queries
 
@@ -1460,6 +1601,152 @@ YQL keeps them apart by position. Two rules prevent confusion with output names:
 - An output name that is also a different table column (`count() as TrackId`) cannot be used in
   a group filter (E0324). Rename it.
 - An aggregate output column cannot be used inside another aggregate, as in `max(.tracks)` (E0325).
+
+### 11.4 Window functions
+
+An aggregate collapses its rows into one. A **window function** computes a value from a set of
+related rows, its *window*, but keeps every row. It is written as a function call followed by
+`.over(...)`, which describes the window with two optional named arguments:
+
+- `partition_by:` splits the rows into independent groups, like `.group_by` but without collapsing
+  them;
+- `order_by:` orders the rows inside each partition, with `.desc()` / `.asc()` as in `.order_by`.
+
+Each takes one expression or a list `[a, b]`. Named arguments exist only here: `name: value` in any
+other call is E0110.
+
+```yql
+Music.Track.where(.TrackId <= 5).select(
+  .Name,
+  .AlbumId,
+  count().over(partition_by: .AlbumId) as album_tracks,
+  row_number().over(partition_by: .AlbumId, order_by: .Milliseconds.desc()) as pos
+)!;
+```
+
+```sql
+SELECT "Track"."Name", "Track"."AlbumId", COUNT(*) OVER (PARTITION BY "Track"."AlbumId") AS "album_tracks",
+       row_number() OVER (PARTITION BY "Track"."AlbumId" ORDER BY "Track"."Milliseconds" DESC) AS "pos"
+  FROM "Track" WHERE "Track"."TrackId" <= 5;
+```
+
+| Function | Result | Value for each row |
+|---|---|---|
+| `row_number()` | `i64` | 1, 2, 3, … in window order |
+| `rank()` | `i64` | position, with gaps after ties (1, 1, 3) |
+| `dense_rank()` | `i64` | position, without gaps (1, 1, 2) |
+| `percent_rank()` | `f64` | `(rank - 1) / (rows - 1)`, from 0 to 1 |
+| `cume_dist()` | `f64` | the fraction of rows up to and including this one and its ties |
+| `ntile(n)` | `i64` | the bucket from 1 to `n`; `n` is a positive integer literal |
+| `lag(x)`, `lag(x, k)`, `lag(x, k, default)` | type of `x` | `x` of the row `k` rows earlier (`k` defaults to 1) |
+| `lead(x)`, `lead(x, k)`, `lead(x, k, default)` | type of `x` | `x` of the row `k` rows later |
+| `first_value(x)` | type of `x` | `x` of the first row of the window |
+| `count()`, `count(x)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)` | as in §11.2 | the aggregate over the window |
+
+`lag` and `lead` are nullable, because the first (or last) rows have no neighbour, unless a
+non-null `default` is given. `k` is a non-negative integer literal. A windowed aggregate is nullable
+only when its argument is, since its window always contains the current row.
+
+Every function except the aggregates needs `order_by:` (E0353): without an order, "the previous
+row" or "the first row" would be whichever row the database happens to read first.
+
+```yql error=E0353
+Music.Track.all_rows().select(.Name, rank().over(partition_by: .AlbumId) as r)!;
+```
+
+A window function without `.over(...)`, or `.over(...)` on something that is not a window function
+or aggregate, is E0352, and the compiler suggests the missing window:
+
+```yql error=E0352
+Music.Track.all_rows().select(.Name, row_number() as r)!;
+```
+
+**Where windows may appear.** SQL computes window functions after filtering and grouping, so they
+are allowed only in `.select(...)` and `.order_by(...)`. In a `.where`, a `.group_by`, a write,
+inside an aggregate or inside another window function they are E0351 (and in the step of a
+`let rec`, E0342):
+
+```yql error=E0351
+Music.Track.where(row_number().over(order_by: .Name) <= 10).select(.Name)!;
+```
+
+A windowed aggregate does not turn the query into one group, so `count().over()` keeps every row
+and can sit next to plain columns. A query with `.group_by` may use windows over its groups, and
+their keys may then use the group's aggregates:
+
+```yql
+Music.Track.all_rows()
+  .group_by(.GenreId)
+  .order_by(rank().over(order_by: count().desc()), .GenreId)
+  .select(.GenreId, count() as tracks, rank().over(order_by: count().desc()) as place)!;
+```
+
+```sql
+SELECT "Track"."GenreId", COUNT(*) AS "tracks", rank() OVER (ORDER BY COUNT(*) DESC) AS "place"
+  FROM "Track" GROUP BY "Track"."GenreId" ORDER BY rank() OVER (ORDER BY COUNT(*) DESC), "Track"."GenreId" NULLS LAST;
+```
+
+### 11.5 Running totals and neighbouring rows
+
+With `order_by:`, an aggregate becomes a **running** value: SQL's default window is the partition
+from its first row up to the current row (and rows that tie with it in the order). Ordering by a
+unique key, such as the primary key, gives a plain running total:
+
+```yql
+Music.Track.where((.AlbumId ?? 0) == 1).order_by(.TrackId).select(.Name, .Milliseconds, sum(.Milliseconds).over(order_by: .TrackId) as running)!;
+```
+
+```sql
+SELECT "Track"."Name", "Track"."Milliseconds", SUM("Track"."Milliseconds") OVER (ORDER BY "Track"."TrackId") AS "running"
+  FROM "Track" WHERE COALESCE("Track"."AlbumId", 0) = 1 ORDER BY "Track"."TrackId";
+```
+
+If the order key has ties, tied rows are added together and share one running value; add a unique
+key to the list (`order_by: [.Milliseconds, .TrackId]`) to step through them one by one.
+
+`lag` and `lead` read the neighbouring rows. Here the previous track's name, and the length of the
+next track with 0 after the last one:
+
+```yql
+Music.Track.where(.TrackId <= 5).order_by(.TrackId).select(
+  .TrackId,
+  lag(.Name).over(order_by: .TrackId) as previous,
+  lead(.Milliseconds, 1, 0).over(order_by: .TrackId) as next_ms
+)!;
+```
+
+```sql
+SELECT "Track"."TrackId", lag("Track"."Name", 1) OVER (ORDER BY "Track"."TrackId") AS "previous",
+       lead("Track"."Milliseconds", 1, 0) OVER (ORDER BY "Track"."TrackId") AS "next_ms"
+  FROM "Track" WHERE "Track"."TrackId" <= 5 ORDER BY "Track"."TrackId";
+```
+
+`previous` is a `String<200>?`; `next_ms` is an `i64`, because the default fills the gap. The
+window's order is independent of the query's `.order_by`; give both when the output order matters.
+
+### 11.6 The top N of each group
+
+"The three longest tracks of every album" needs a rank per album and a filter on that rank. The
+filter can't be in the same query, because `.where` runs before window functions (E0351). Number
+the rows in a `let` (§12.1) and filter the named query:
+
+```yql
+let ranked = Music.Track.all_rows()
+  .select(.Name, .AlbumId, row_number().over(partition_by: .AlbumId, order_by: [.Milliseconds.desc(), .TrackId]) as pos);
+
+ranked.where(.pos <= 3).order_by(.AlbumId, .pos).select(.AlbumId, .pos, .Name)!;
+```
+
+```sql
+WITH "ranked" AS (SELECT "Track"."Name", "Track"."AlbumId",
+    row_number() OVER (PARTITION BY "Track"."AlbumId" ORDER BY "Track"."Milliseconds" DESC, "Track"."TrackId") AS "pos"
+  FROM "Track")
+SELECT "ranked"."AlbumId", "ranked"."pos", "ranked"."Name" FROM "ranked" WHERE "ranked"."pos" <= 3
+  ORDER BY "ranked"."AlbumId" NULLS LAST, "ranked"."pos";
+```
+
+`.TrackId` in the window order breaks ties, so exactly three tracks are kept even when two have the
+same length. Use `rank()` instead of `row_number()` to keep every track that ties for third place.
 
 ---
 
@@ -2647,8 +2934,38 @@ by default), and you decide:
   use the canonical format of the literals.
 - `Uuid` values are compared as text, exactly as written: `uuid"0F8F…"` and `uuid"0f8f…"` are
   different values.
-- The generated SQL uses `NULLS LAST` (SQLite 3.30 or newer), `RETURNING` (3.35) and
-  `RIGHT`/`FULL JOIN` (3.39).
+- The generated SQL uses window functions (SQLite 3.25 or newer), `NULLS LAST` (3.30),
+  `RETURNING` (3.35) and `RIGHT`/`FULL JOIN` (3.39).
+
+### 18.4 Dates, times and rounding
+
+SQLite has no date types: dates are text, and its date functions compute on that text. YQL's date
+functions (§8.10) compile to them, and a few of their rules show through:
+
+- **`now()` and `today()` are UTC.** `datetime('now')` is the current time in UTC, whatever the time
+  zone of the machine. Convert in the application if you need local time.
+- **Months overflow.** Adding months or years keeps the day number and lets it overflow:
+  `date"2024-01-31" + months(1)` is `2024-03-02`, and `date"2024-02-29" + years(1)` is
+  `2025-03-01`. Other databases clamp to the last day of the month instead.
+- **`DateTime` arithmetic drops fractions of a second.** `datetime(x, '+1 days')` returns whole
+  seconds, so `datetime"2024-01-01T00:00:00.5" + days(1)` is `2024-01-02 00:00:00`. `.second()`
+  drops the fraction as well.
+- **Years 0000 to 9999.** Outside them SQLite's date functions return NULL. A constant shift that
+  leaves the range, like `+ years(10000)`, is E0313; a parameter or column count that does is not
+  detected, like integer overflow (§18.2).
+- **Parts of a date are `i32`.** `.year()` and the other parts return `i32`, so a comparison needs
+  an `i32` literal: `.InvoiceDate.year() == 2022i32`.
+- **Text SQLite cannot read becomes NULL.** That is why `Date("…")` and the other conversions from
+  `String` are nullable. A date *column* whose stored text is not in the canonical format
+  (`YYYY-MM-DD`, `HH:MM:SS`, `YYYY-MM-DD HH:MM:SS`) also yields NULL from the date functions,
+  although its type says otherwise; keep stored dates canonical (§18.3).
+- **`round` rounds halves away from zero**, so `round(2.5)` is `3.0` and `round(-2.5)` is `-3.0`.
+  It works in floating point, also on `Decimal`, so `round(2.675d, 2)` is `2.67`; on a `Decimal` it
+  raises `inexact_decimal` (§18.2).
+- **Parsing text is lenient.** `Date("2024-02-30")` is `2024-03-01`, and `Date("12")` reads the
+  number as a Julian day. Only text SQLite cannot read at all becomes NULL.
+- **Literals keep milliseconds.** `datetime"2024-01-01T10:00:00.5"` is stored as
+  `2024-01-01 10:00:00.500`, the way SQLite writes fractions; more precision than that is E0006.
 
 ---
 
@@ -2785,6 +3102,72 @@ Music.tx {
 If the data changes and the update would affect more than 500 rows, compilation fails with
 `error[impact]` and no SQL is written.
 
+### 19.9 Monthly sales
+
+Revenue per month of a year chosen by the application, with the revenue of the year so far. The
+months are grouped in a `let`, and a running `sum` over that named query adds them up:
+
+```yql
+#allow(inexact_decimal, "report values are rounded to cents for display")
+let monthly = Music.Invoice.all_rows()
+  .group_by(.InvoiceDate.year(), .InvoiceDate.month())
+  .select(.InvoiceDate.year() as year, .InvoiceDate.month() as month, count() as invoices, sum(.Total) as revenue);
+
+--- Invoices and revenue per month of one year, with the revenue of the year so far.
+#allow(inexact_decimal, "report values are rounded to cents for display")
+fn monthly_sales(year: i32) = monthly
+  .where(.year == year)
+  .order_by(.month)
+  .select(.month, .invoices, round(.revenue, 2) as revenue, round(sum(.revenue).over(order_by: .month), 2) as year_to_date)!;
+```
+
+```sql
+-- name: monthly_sales :many
+-- params: ?1 year i32
+WITH "monthly" AS (SELECT CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER) AS "year",
+    CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER) AS "month", COUNT(*) AS "invoices", SUM("Invoice"."Total") AS "revenue"
+  FROM "Invoice" GROUP BY CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER), CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER))
+SELECT "monthly"."month", "monthly"."invoices", round("monthly"."revenue", 2) AS "revenue",
+       round(SUM("monthly"."revenue") OVER (ORDER BY "monthly"."month"), 2) AS "year_to_date"
+  FROM "monthly" WHERE "monthly"."year" = ?1 ORDER BY "monthly"."month";
+```
+
+The parameter is an `i32`, the type of `.year()`, so the application passes the year as is. On
+Chinook, `monthly_sales(2022)` starts with `1 | 7 | 52.62 | 52.62` and `2 | 7 | 46.62 | 99.24`.
+
+### 19.10 Top three tracks of each album
+
+The top-N-per-group pattern of §11.6, across a join and exported for the application:
+
+```yql
+let ranked = Music.Track.all_rows().join(Music.Album)
+  .select(.Album.Title as album, .Track.Name as track, .Track.Milliseconds,
+    row_number().over(partition_by: .Album.AlbumId, order_by: [.Track.Milliseconds.desc(), .Track.TrackId]) as pos);
+
+--- The three longest tracks of every album.
+fn top_tracks_per_album() = ranked
+  .where(.pos <= 3)
+  .order_by(.album, .pos)
+  .select(.album, .pos, .track, .Milliseconds // 1000 as seconds)!;
+```
+
+### 19.11 Time between orders
+
+`lag` reads a customer's previous invoice, and `.diff_days` measures the gap. Giving `lag` the
+current date as its default makes the first gap 0 and keeps the result non-null:
+
+```yql
+--- A customer's invoices with the days since their previous one.
+fn invoice_gaps(customer: i64) = Music.Invoice
+  .where(.CustomerId == customer)
+  .order_by(.InvoiceDate)
+  .select(
+    .InvoiceId,
+    .InvoiceDate,
+    .InvoiceDate.diff_days(lag(.InvoiceDate, 1, .InvoiceDate).over(order_by: .InvoiceDate)) as days_since_previous
+  )!;
+```
+
 ---
 
 ## Appendix A. Grammar
@@ -2827,7 +3210,7 @@ if          = "if" expr "{" expr "}" { "else" "if" expr "{" expr "}" } "else" "{
 match       = "match" expr "{" [ ( expr | "_" ) "=>" expr { "," ( expr | "_" ) "=>" expr } [ "," ] ] "}" ;
 record      = "{" [ NAME ":" expr { "," NAME ":" expr } [ "," ] ] "}" ;
 args        = "(" [ arg { "," arg } [ "," ] ] ")" ;
-arg         = expr [ "as" NAME ] ;
+arg         = [ NAME ":" ] expr [ "as" NAME ] ;                          (* "name:" only in .over(...), else E0110 *)
 lambda      = ( IDENT | "(" [ IDENT { "," IDENT } ] ")" ) "=>" ( expr | "(" arg { "," arg } ")" ) ;
 literal     = INTEGER | FLOAT | DECIMAL | STRING | "true" | "false" | "null"
             | ( "date" | "time" | "datetime" | "uuid" | "b" ) STRING ;
@@ -2955,6 +3338,10 @@ names instead of codes (Appendix D, §14.8).
 | E0348 | a column or table that cannot be dropped (or truncated) because something depends on it |
 | E0349 | a schema change in an exported fn, or used as a value |
 | E0350 | a `let` or view used after a schema change to a table it reads (§15.6) |
+| E0351 | a window function outside `.select(...)` / `.order_by(...)`, or nested in another one |
+| E0352 | a window function without `.over(...)`, or `.over(...)` on something that is not a window function or aggregate |
+| E0353 | an invalid window: an unknown or repeated argument of `.over(...)`, or a missing `order_by:` |
+| E0354 | an interval (`days(n)`, …) outside `date ± interval`, or one a `Date` or `Time` cannot take |
 
 **E05xx: databases**
 
@@ -3033,15 +3420,13 @@ rather than a confusing message:
 
 - `let` inside fn bodies, and scalar subqueries (a query used as a single value);
 - `type` declarations for named record types, and `use` for modules;
-- joining a query (rather than a table or a `let`), window functions, `raw<T>`;
-- named arguments (`f(x: 1)`);
+- joining a query (rather than a table or a `let`), and `raw<T>`;
+- named arguments (`f(x: 1)`), except `partition_by:` and `order_by:` in `.over(...)`;
 - `.like(...)` with a non-literal pattern, computed row counts in `.limit` / `.offset`, and a
   non-literal length in `.truncate`;
 - the string methods `.substr` and `.repeat`;
-- date and time functions and intervals (`now`, `today`, `.year()`, `days(n)`, …), `round`, `ceil`,
-  `floor`, `greatest`, `least`, and the conversions `Date(…)`, `Time(…)`, `DateTime(…)`,
-  `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is refused for now
-  (E0316), because SQLite cannot detect the overflow;
+- the conversions `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is
+  refused for now (E0316), because SQLite cannot detect the overflow;
 - the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
 - the join, projection and dialect-aware optimizer passes of `-O2` (the flag is accepted and
   behaves like `-O1`).

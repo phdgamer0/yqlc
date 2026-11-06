@@ -593,6 +593,17 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         if let Some(c) = q.after_filter_clause() {
+            let windowed = q.select.as_ref().is_some_and(|(cols, _)| cols.iter().any(|c| c.expr.has_window()));
+            if windowed && c.0 == "select" && q.group.is_none() {
+                // moving the filter first would not help: the window's column only exists after `.select`
+                self.emit(
+                    Diagnostic::error("E0310", "a query cannot be filtered after its `.select(...)`")
+                        .primary(call.clone(), "`.where()` here")
+                        .secondary(c.1, "selected here, with a window function")
+                        .help("to filter on a window function, name the query with `let` and filter that: `let ranked = …select(…, row_number().over(…) as rn); ranked.where(.rn <= 3)`"),
+                );
+                return false;
+            }
             self.clause_order(name, call, c, "filters run before grouping, projection, ordering and limits; YQL requires them first so the code reads in execution order");
             return false;
         }

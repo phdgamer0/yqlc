@@ -218,7 +218,7 @@ fn floor_ceil_round_match_rust() {
 #[test]
 fn decimal_math_and_greatest_least() {
     let rows = run(
-        "M.Track.where(.TrackId <= 5).order_by(.TrackId).select(.UnitPrice, ceil(.UnitPrice) as c, floor(.UnitPrice) as f, round(.UnitPrice, 1) as r, greatest(.Milliseconds, 300000) as g, least(.Milliseconds, 300000) as l, greatest(.Name, \"C\", \"B\") as s, .Milliseconds)!;",
+        "#allow(inexact_decimal, \"compared with f64 rounding\")\nM.Track.where(.TrackId <= 5).order_by(.TrackId).select(.UnitPrice, ceil(.UnitPrice) as c, floor(.UnitPrice) as f, round(.UnitPrice, 1) as r, greatest(.Milliseconds, 300000) as g, least(.Milliseconds, 300000) as l, greatest(.Name, \"C\", \"B\") as s, .Milliseconds)!;",
         &[],
     );
     assert_eq!(rows.len(), 5);
@@ -376,6 +376,59 @@ fn windows_over_groups_and_in_order_by() {
 }
 
 #[test]
+fn window_aggregates_of_group_aggregates() {
+    let rows = run(
+        "M.Invoice.all_rows().group_by(.CustomerId).order_by(.CustomerId).select(.CustomerId, count() as n, sum(count()).over(order_by: .CustomerId) as running, max(sum(.InvoiceId)).over() as best)!;",
+        &[],
+    );
+    let expected = query("SELECT CustomerId, COUNT(*), SUM(COUNT(*)) OVER (ORDER BY CustomerId), MAX(SUM(InvoiceId)) OVER () FROM Invoice GROUP BY CustomerId ORDER BY CustomerId", &[]);
+    assert_eq!(rows, expected);
+    // without `.group_by`, an aggregate inside a window would make the query aggregating
+    assert!(codes("M.Invoice.all_rows().select(.InvoiceId, sum(count()).over() as s)!;").contains(&"E0325".to_string()));
+}
+
+#[test]
+fn floor_of_aggregates_and_windows_stays_in_the_query() {
+    let rows = run("M.Invoice.where(.InvoiceId < 30).group_by(.CustomerId).order_by(.CustomerId).select(.CustomerId, count() as n, floor(f64(count()) / 2.0) as half)!;", &[]);
+    for r in &rows {
+        assert_eq!(real(&r[2]), (int(&r[1]) / 2) as f64);
+    }
+    let rows = run("M.Invoice.where(.InvoiceId < 30).select(floor(f64(count()) / 2.0) as half, ceil(f64(count()) / 2.0) as up)!;", &[]);
+    assert_eq!(rows, vec![vec![Value::Real(14.0), Value::Real(15.0)]]);
+    let rows = run("M.Invoice.where(.InvoiceId < 4).order_by(.InvoiceId).select(.InvoiceId, floor(f64(.InvoiceId) + f64(sum(.InvoiceId).over(order_by: .InvoiceId)) / 2.0) as f)!;", &[]);
+    let got: Vec<f64> = rows.iter().map(|r| real(&r[1])).collect();
+    assert_eq!(got, [1.0, 3.0, 6.0]);
+}
+
+#[test]
+fn diff_days_counts_fractions_of_seconds() {
+    let body = format!("{ONE}.select(datetime\"2020-01-02T00:00:00\".diff_days(datetime\"2020-01-01T00:00:00.5\") as a, datetime\"2020-01-02T00:00:00.5\".diff_days(datetime\"2020-01-01T00:00:00.5\") as b)!;");
+    let r: Vec<i64> = run(&body, &[])[0].iter().map(int).collect();
+    assert_eq!(r, [0, 1]);
+}
+
+#[test]
+fn floor_division_of_aggregates_and_windows() {
+    let rows = run("M.Invoice.all_rows().group_by(.CustomerId).order_by(.CustomerId).select(.CustomerId, count() as n, sum(.InvoiceId) as s, (count() - 20) // 3 as q, -count() // 2 as q2, sum(.InvoiceId) // count() as q3)!;", &[]);
+    for r in rows {
+        let (n, s) = (int(&r[1]), int(&r[2]));
+        assert_eq!((int(&r[3]), int(&r[4]), int(&r[5])), ((n - 20).div_euclid(3), (-n).div_euclid(2), s.div_euclid(n)));
+    }
+    let rows = run("M.Invoice.where(.CustomerId == 2).order_by(.InvoiceId).select((row_number().over(order_by: .InvoiceId) - 5) // 2 as h)!;", &[]);
+    let got: Vec<i64> = rows.iter().map(|r| int(&r[0])).collect();
+    let expect: Vec<i64> = (1..=rows.len() as i64).map(|i| (i - 5).div_euclid(2)).collect();
+    assert_eq!(got, expect);
+}
+
+#[test]
+fn datetime_literals_keep_milliseconds_like_sqlite() {
+    let r = &run(&format!("{ONE}.select(datetime\"2024-01-01T10:00:00.5\" as a, datetime\"2024-01-01T10:00:00.000\" as b, time\"10:00:00.25\" as c)!;"), &[])[0];
+    assert_eq!((text(&r[0]), text(&r[1]), text(&r[2])), ("2024-01-01 10:00:00.500".into(), "2024-01-01 10:00:00".into(), "10:00:00.250".into()));
+    let lag = run("M.Track.where(.TrackId <= 3).order_by(.TrackId).select(lag(.Name, 1, null).over(order_by: .TrackId) as p)!;", &[]);
+    assert_eq!(lag[0][0], Value::Null);
+}
+
+#[test]
 fn window_types_in_the_manifest() {
     let (c, src) = comp(
         "fn w() = M.Track.all_rows().select(.TrackId, row_number().over(order_by: .TrackId) as rn, lag(.Name).over(order_by: .TrackId) as prev, lag(.Name, 1, \"\").over(order_by: .TrackId) as prev2, sum(.Bytes).over() as b, avg(.Milliseconds).over() as a, percent_rank().over(order_by: .TrackId) as p)!;",
@@ -421,8 +474,17 @@ fn window_errors() {
         ("M.Track.all_rows().select(.Name, sum(.Name).over() as s)!;", "E0316"),
         ("M.Track.all_rows().select(.Name, sum(.Milliseconds).over(order_by: .Name) as r, sum(.Milliseconds) as t)!;", "E0307"),
         ("M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, row_number().over(order_by: .Name) as rn)!;", "E0307"),
-        ("M.Track.all_rows().select(.Name, sum(count()).over() as s)!;", "E0325"),
         ("M.Track.all_rows().select(.Name, f(x: 1) as s)!;", "E0110"),
+        ("M.Invoice.where(.InvoiceId < 30).group_by(.CustomerId).select(.CustomerId, sum(row_number().over(order_by: .CustomerId)) as s)!;", "E0351"),
+        ("M.Invoice.where(.InvoiceId < 5).select(sum(row_number().over(order_by: .InvoiceId)) as s)!;", "E0351"),
+        ("M.Invoice.where(.InvoiceId < 5).group_by(.CustomerId).order_by(max(rank().over(order_by: .CustomerId))).select(.CustomerId, count() as n)!;", "E0351"),
+        ("let rec chain = M.Employee.where(.ReportsTo.is_null()).select(.EmployeeId, 0 as depth).union_all(M.Employee.all_rows().join(chain, (e, c) => e.ReportsTo == c.EmployeeId).select((e, c) => (e.EmployeeId, row_number().over(order_by: e.EmployeeId) as depth))); chain.all_rows().all_cols()!;", "E0342"),
+        ("M.Invoice.all_rows().select((.InvoiceDate + years(10000)) as d)!;", "E0313"),
+        ("M.Invoice.all_rows().select((.InvoiceDate - (days(1) + hours(2))) as d)!;", "E0354"),
+        ("M.Invoice.all_rows().select(.InvoiceId, row_number().over(order_by: .InvoiceId) as r).where(.r < 3)!;", "E0310"),
+        ("M.Track.all_rows().select(round(.UnitPrice, 1) as r)!;", "inexact_decimal"),
+        ("M.Invoice.all_rows().select((.InvoiceDate == datetime\"2024-01-01T00:00:00.1234\") as d)!;", "E0006"),
+        ("M.Invoice.all_rows().select((.InvoiceDate - days(4000000)) as d)!;", "E0313"),
     ];
     for (body, code) in cases {
         let got = codes(body);
