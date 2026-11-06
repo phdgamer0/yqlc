@@ -40,7 +40,11 @@ fn book_examples_compile() {
     assert!(all.len() > 30, "found only {} examples", all.len());
     let mut failures = Vec::new();
     for ex in &all {
-        let src = if ex.code.lines().any(|l| l.starts_with("#Music =")) { ex.code.clone() } else { format!("#Music = sqlite(\"{db}\");\n{}", ex.code) };
+        let src = if ex.code.lines().any(|l| l.starts_with("#Music =")) { ex.code.clone() } else { {
+            // the book's convention (see "Conventions"), unless the block is about that lint
+            let allow = if ex.code.contains("unchecked_date_format") || ex.expect.as_deref() == Some("unchecked_date_format") { "" } else { "#allow(unchecked_date_format, \"Chinook dates are canonical\");\n" };
+            format!("#Music = sqlite(\"{db}\");\n{allow}{}", ex.code)
+        } };
         let c = compile(&src, "book.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
         // `info` diagnostics (row-impact counts) are informational and never fail the build
         let codes: Vec<String> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).map(|d| d.code_str()).collect();

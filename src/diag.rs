@@ -76,6 +76,8 @@ pub enum Lint {
     UnguardedLength,
     Impact,
     ShadowedBinding,
+    ShadowedBuiltin,
+    UncheckedDateFormat,
     MagicNumber,
     MissingDoc,
     LongChain,
@@ -127,6 +129,8 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::UnguardedLength,
     Lint::Impact,
     Lint::ShadowedBinding,
+    Lint::ShadowedBuiltin,
+    Lint::UncheckedDateFormat,
     Lint::MagicNumber,
     Lint::MissingDoc,
     Lint::LongChain,
@@ -171,6 +175,8 @@ impl Lint {
             Lint::UnguardedLength => "unguarded_length",
             Lint::Impact => "impact",
             Lint::ShadowedBinding => "shadowed_binding",
+            Lint::ShadowedBuiltin => "shadowed_builtin",
+            Lint::UncheckedDateFormat => "unchecked_date_format",
             Lint::MagicNumber => "magic_number",
             Lint::MissingDoc => "missing_doc",
             Lint::LongChain => "long_chain",
@@ -216,6 +222,8 @@ impl Lint {
             Lint::UnguardedLength => "a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL; the limit is only in the manifest",
             Lint::Impact => "a statement whose row-impact count is above a `#warn` / `#deny` threshold",
             Lint::ShadowedBinding => "an alias, let or parameter that shadows another name in scope",
+            Lint::ShadowedBuiltin => "an fn named like a built-in function (`days`, `round`, `count` …): every call by that name then runs the fn instead",
+            Lint::UncheckedDateFormat => "a date function (`.year()`, `+ days(n)`, `.diff_days` …) on a date column without a CHECK constraint on its format; badly formatted text would give NULL although the type says it cannot",
             Lint::MagicNumber => "numeric literals other than 0 and 1 in `where`; name them with an `alias`",
             Lint::MissingDoc => "an exported fn without a `---` doc comment",
             Lint::LongChain => "a method chain longer than 8 calls; split it with `let` or `alias`",
@@ -255,7 +263,7 @@ impl Lint {
 
     pub fn default_level(self) -> Level {
         match self {
-            Lint::NotInNullable | Lint::PlaintextSecret | Lint::CrossJoin => Level::Deny,
+            Lint::NotInNullable | Lint::PlaintextSecret | Lint::CrossJoin | Lint::ShadowedBuiltin | Lint::UncheckedDateFormat => Level::Deny,
             Lint::MagicNumber | Lint::MissingDoc | Lint::LongChain | Lint::MixedLogic | Lint::ImplicitOrder => Level::Pedantic,
             _ => Level::Warn,
         }

@@ -630,6 +630,8 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` / `unused_fn` | warn | unused bindings, databases and fns |
 | `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
+| `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
+| `unchecked_date_format` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |
 | `magic_number` | pedantic | numeric literals other than 0/1 in `where`; suggests an `alias` |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
 | `long_chain` | pedantic | a method chain longer than 8 calls; suggests splitting with `let`/`alias` |
@@ -1053,8 +1055,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `f64` → `REAL`, `Decimal` → `NUMERIC`, `bool` → `BOOLEAN`, `String<N>` → `VARCHAR(N)`, `String` → `TEXT`,
   `Date`/`Time`/`DateTime` → `DATE`/`TIME`/`DATETIME`, `Bytes` → `BLOB`, `Uuid` → `UUID`, `Json` → `JSON`.
   `i32` columns are E0347 on SQLite (fix: `i64`), because they would read back as `i64`.
-- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>` and
-  `CHECK (c IN (0, 1))` for `bool`. Columns are `NOT NULL` unless their type is `T?`.
+- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>`,
+  `CHECK (c IN (0, 1))` for `bool`, and the canonical text format for dates: `CHECK (c IS date(c))`,
+  `CHECK (c IS datetime(c) OR c IS strftime('%Y-%m-%d %H:%M:%f', c))` and the same with `time` (§21). Columns are `NOT NULL` unless their type is `T?`.
 - **Keys.** One primary key per table: `@pk` on one column, or `@pk(a, b)` after the columns; key
   columns cannot be nullable. `@auto` (only on an `i64 @pk`, not with a default) emits SQLite's
   `INTEGER PRIMARY KEY` rowid alias, without `AUTOINCREMENT`; ids of deleted rows may be reused.
@@ -1120,8 +1123,17 @@ These rules were not spelled out above and were fixed while implementing the SQL
   - On SQLite, results of `DateTime` arithmetic have whole seconds (fractions are dropped).
   - Month and year arithmetic follows SQLite: the day overflows into the next month
     (`date"2024-01-31" + months(1)` is `2024-03-02`).
-  - SQLite's dates span the years 0000–9999. A constant count that leaves that range is E0313; a
-    parameter or column count that does is not detected and gives NULL, like integer overflow (§16).
+  - SQLite's dates span the years 0000–9999. A constant count that leaves that range is E0313. A
+    parameter count gets `min`/`max` in the manifest (bindings must check them). Any other
+    non-constant count (a column, `n * 7`) makes the result nullable.
+- **Checked formats.** Date functions parse the stored text, and SQLite returns NULL for any other
+  format than the canonical one, which a non-null type would hide. So a date function on a column
+  needs a CHECK on the column's format: introspection recognizes `CHECK (c IS date(c))` (or `=`, and
+  `datetime` / `time`), and `create table` writes it for every date column (§20). Without one, the
+  deny-by-default lint `unchecked_date_format` fires; `#allow(unchecked_date_format, "<why>");` states
+  that the stored dates are canonical. Columns of `let`s and set operations inherit the property of
+  the columns they come from. Literals, `now()`, `today()`, date-function results and parameters
+  (whose format the manifest's type states) are canonical.
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
   truncated toward zero, as `i64` (computed on Unix seconds, or milliseconds for `DateTime`, so it is exact).
 - Conversions: `Date(x)` from `DateTime` (`date(x)`), `DateTime(x)` from `Date` (midnight), `Time(x)`

@@ -4,6 +4,10 @@
 -- `DateTime`. Intervals such as `days(n)` or `months(n)` can only be added to or subtracted from a
 -- date, written after it, and `a.diff_days(b)` counts the whole days from `b` to `a`.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+-- Chinook has no CHECK constraints on its date columns, so date functions on them raise
+-- `unchecked_date_format` (a row with text in another format would give NULL). Every stored date
+-- is canonical, which this file states once:
+#allow(unchecked_date_format, "Chinook stores every date as canonical text, YYYY-MM-DD HH:MM:SS");
 
 -- parts of a date are `i32`, so compare them with `i32` literals
 Music.Invoice

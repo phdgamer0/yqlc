@@ -72,7 +72,9 @@ Every example uses the *Chinook* sample database (a music store) in
 > **Conventions.** Examples assume the database is declared as `Music` (§3.4). Where the
 > generated SQL helps understanding, it is shown below the YQL, copied from the compiler's output
 > (long column lists are shortened with `…`). Examples that YQL rejects are marked with the error
-> code they produce, and the reason is explained next to them.
+> code they produce, and the reason is explained next to them. Chinook's date columns have no
+> CHECK on their format, so the examples also assume the file says
+> `#allow(unchecked_date_format, "Chinook dates are canonical");` (§8.10).
 >
 > The Chinook tables used most often are `Track(TrackId, Name, AlbumId?, MediaTypeId, GenreId?,
 > Composer?, Milliseconds, Bytes?, UnitPrice)`, `Album(AlbumId, Title, ArtistId)`,
@@ -1062,6 +1064,27 @@ functions that read the clock:
 Both are in **UTC**, not in the server's local time zone, and both have the same value everywhere
 in one statement.
 
+**Checked formats.** SQLite stores dates as text, and its date functions return NULL for text in
+any other format than `YYYY-MM-DD`, `HH:MM:SS` or `YYYY-MM-DD HH:MM:SS[.fff]`. A `DateTime` column
+holding `2021/01/31` would make `.year()` NULL although its type is `i32`. So the date functions
+of this section need to know that the column's format is enforced:
+
+- Tables made with `create table` (chapter 15) get a CHECK constraint on every date column, such as
+  `CHECK ("d" IS date("d"))`, and SQLite refuses any other text.
+- On a column without such a check, a date function is the deny-by-default lint
+  `unchecked_date_format`. Add the constraint to the table, or, if you know the stored dates are
+  canonical, say so once for the file:
+
+```yql error=unchecked_date_format
+Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;   -- no CHECK on InvoiceDate
+```
+
+```yql
+#allow(unchecked_date_format, "Chinook stores every date as YYYY-MM-DD HH:MM:SS");
+
+Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;
+```
+
 **Parts of a date.** These methods take a non-null receiver and return an `i32`:
 
 | Method | Works on | SQL on SQLite |
@@ -2006,6 +2029,9 @@ error suggests the right annotation.
   cannot call itself; recursion is impossible by construction.
 - Parameter names must be distinct (E0205). A parameter, local alias or lambda parameter with the
   same name as a top-level item raises `shadowed_binding`.
+- A function named like a built-in one (`days`, `round`, `count` …) would take over every call by
+  that name in the file, so it raises the deny-by-default lint `shadowed_builtin`. Rename it, or
+  write `#allow(shadowed_builtin, "<why>")` on it to say that is what you want.
 - Templates are copied where they are called, like aliases, so the same limits apply: at most
   32 levels of nesting (E0322) and at most 100,000 expression nodes per statement (E0330).
 - A template that is never called raises `unused_fn`. Like an alias, its body is only checked
@@ -2365,7 +2391,9 @@ leave out `id` (filled in by the database), `verified` and `created` (they have 
 Each YQL type gets a declared type that reads back as the same YQL type the next time the
 compiler looks at the database. SQLite itself checks almost none of them, so yqlc adds
 **CHECK constraints** where the difference matters: a `String<N>` can never be longer than N
-characters, and a `bool` is always 0 or 1, even when another program writes to the table.
+characters, a `bool` is always 0 or 1, and a `Date`, `Time` or `DateTime` is always text in the
+canonical format (`CHECK ("d" IS date("d"))`), so the date functions of §8.10 never return NULL on
+it. This holds even when another program writes to the table.
 
 | YQL | Declared as |
 |---|---|
@@ -2855,6 +2883,9 @@ When the file contains `#allow` attributes, each one is listed with its reason a
 
 - `type` is the base type; nullability is a separate field. `max_len` is the `N` of a `String<N>`,
   and `null` otherwise. Bindings should reject longer parameter values, because SQLite can't.
+- A parameter used as an interval count (`x + days(n)`) also has `min` and `max`: the counts that
+  keep a date within the years 0000 to 9999. Outside them SQLite's date functions return NULL, so
+  bindings should reject such values.
 - `doc` is the `---` comment (lines joined with `\n`), or `null`.
 - `columns` is empty for writes without `.returning`.
 - `allows` lists every `#allow(lint, "reason")` in the file, with its line.
@@ -2951,8 +2982,11 @@ functions (§8.10) compile to them, and a few of their rules show through:
   seconds, so `datetime"2024-01-01T00:00:00.5" + days(1)` is `2024-01-02 00:00:00`. `.second()`
   drops the fraction as well.
 - **Years 0000 to 9999.** Outside them SQLite's date functions return NULL. A constant shift that
-  leaves the range, like `+ years(10000)`, is E0313; a parameter or column count that does is not
-  detected, like integer overflow (§18.2).
+  leaves the range, like `+ years(10000)`, is E0313. A parameter count gets `min`/`max` in the
+  manifest (§17.4) for the application to check, and a count computed any other way (from a column,
+  `n * 7`) makes the result nullable: `.InvoiceDate + days(.CustomerId)` is `DateTime?`.
+- **Stored text must be canonical.** A date column without a CHECK on its format raises
+  `unchecked_date_format` when a date function reads it (§8.10).
 - **Parts of a date are `i32`.** `.year()` and the other parts return `i32`, so a comparison needs
   an `i32` literal: `.InvoiceDate.year() == 2022i32`.
 - **Text SQLite cannot read becomes NULL.** That is why `Date("…")` and the other conversions from
@@ -3397,6 +3431,8 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `unused_param` | warn | a parameter that is never used | `fn f(x: i64) = 1;` |
 | `unused_db` | warn | a database that is never used | |
 | `shadowed_binding` | warn | a parameter, local alias or lambda parameter that hides a top-level name | `fn f(Music: i64)` |
+| `shadowed_builtin` | **deny** | an fn named like a built-in function | `fn days(n: i64) = …` (§13.6) |
+| `unchecked_date_format` | **deny** | a date function on a date column without a CHECK on its format | `.InvoiceDate.year()` on Chinook (§8.10) |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment | |
 | `impact` | — | not a lint, but `#allow(impact, "reason")` exempts an item from thresholds | §14.8 |
 

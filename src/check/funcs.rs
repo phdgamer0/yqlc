@@ -29,7 +29,55 @@ fn unparen(e: &Expr) -> &Expr {
     }
 }
 
+/// Functions whose result is canonical date text (or not a date).
+fn is_date_func(f: &Func) -> bool {
+    matches!(f, Func::Now | Func::Today | Func::Extract(_) | Func::DateOf | Func::DateTimeOf | Func::TimeOf | Func::DiffDays | Func::DateAdd { .. })
+}
+
 impl<'p> Checker<'p, '_> {
+    /// Whether the date column `alias.name` has a CHECK on its format. The alias is looked up in
+    /// the rows of the query (innermost first), then among `let`s and tables by name.
+    fn column_format_checked(&self, alias: &str, name: &str, row: Option<&Row>) -> bool {
+        let checked = |t: &Table| t.column(name).is_some_and(|c| c.format_checked);
+        for r in row.into_iter().chain(self.outer.iter().rev()) {
+            if let Some(s) = r.sources.iter().find(|s| s.alias == alias) {
+                return checked(&s.table);
+            }
+        }
+        if let Some(c) = self.ctes.get(alias) {
+            return checked(&c.table);
+        }
+        self.dbs.values().filter_map(|d| d.tables.as_ref()?.get(alias)).any(|t| checked(t))
+    }
+
+    /// The first date column in `e` whose text format nothing enforces. Date functions produce
+    /// canonical text, so their arguments are checked where they are written instead.
+    pub(super) fn unchecked_date_column(&self, e: &TExpr, row: Option<&Row>) -> Option<(Span, String)> {
+        match &e.kind {
+            TKind::Func { func, .. } if is_date_func(func) => None,
+            TKind::Column { table, name } => {
+                let date = matches!(e.ty.base, Base::Date | Base::Time | Base::DateTime);
+                (date && !self.column_format_checked(table, name, row)).then(|| (e.span.clone(), name.clone()))
+            }
+            _ => e.children().into_iter().find_map(|c| self.unchecked_date_column(c, row)),
+        }
+    }
+
+    /// `unchecked_date_format` for a date function applied to `t`.
+    fn lint_date_format(&mut self, t: &TExpr, row: Option<&Row>, what: &str) {
+        if row.is_some_and(|r| !r.sqlite) {
+            return;
+        }
+        let Some((sp, col)) = self.unchecked_date_column(t, row) else { return };
+        self.emit(
+            Diagnostic::lint(Lint::UncheckedDateFormat, format!("{what} on `{col}`, whose date format nothing checks"))
+                .primary(sp, "date text as stored in the database")
+                .note("SQLite's date functions return NULL for text in another format (e.g. `2021/01/31`), although the type says the value is never NULL")
+                .help(format!("enforce the format with a CHECK constraint on the column, e.g. `CHECK (\"{col}\" IS date(\"{col}\"))`; tables made with `create table` have one"))
+                .help("if every stored value is canonical, say so once for the file: `#allow(unchecked_date_format, \"<why>\");`"),
+        );
+    }
+
     /// `name(...)` when `name` is a built-in function rather than an fn of the file.
     fn builtin_call<'e>(&self, e: &'e Expr, names: &[&str]) -> Option<(&'e Ident, &'e [Arg])> {
         match &unparen(e).kind {
@@ -107,6 +155,17 @@ impl<'p> Checker<'p, '_> {
             Unit::Minutes => 3_652_425 * 24 * 60,
             Unit::Seconds => 3_652_425 * 24 * 3600,
         };
+        // a parameter gets the range in the manifest; any other count may leave it, so the
+        // result may be NULL
+        let mut nullable = false;
+        match n.kind {
+            TKind::Int(_) => {}
+            TKind::Param { index, .. } => {
+                let m = self.param_ranges.entry(index).or_insert(max as i64);
+                *m = (*m).min(max as i64);
+            }
+            _ => nullable = true,
+        }
         if let TKind::Int(v) = n.kind
             && v.unsigned_abs() > max
         {
@@ -121,7 +180,8 @@ impl<'p> Checker<'p, '_> {
         if !self.not_null(&l, &what) || !self.not_null(&n, &format!("in `{}(...)`", name.name)) {
             return None;
         }
-        let ty = Ty::new(l.ty.base.clone());
+        self.lint_date_format(&l, row, &format!("`{} {}(...)`", op.symbol(), name.name));
+        let ty = Ty { base: l.ty.base.clone(), nullable };
         Some(texpr(TKind::Func { func: Func::DateAdd { unit, sub: op == BinOp::Sub }, args: vec![l, n] }, ty, sp))
     }
 
@@ -300,6 +360,9 @@ impl<'p> Checker<'p, '_> {
                     self.emit(Diagnostic::error("E0316", format!("cannot convert `{}` to `{n}`", t.ty)).primary(sp, "unsupported conversion"));
                     return None;
                 }
+                if !parse {
+                    self.lint_date_format(&t, row, &format!("`{n}(...)`"));
+                }
                 // text SQLite cannot read as a date becomes NULL
                 let ty = Ty { base: to, nullable: t.ty.nullable || parse };
                 Some(texpr(TKind::Func { func, args: vec![t] }, ty, sp))
@@ -333,6 +396,7 @@ impl<'p> Checker<'p, '_> {
         if !self.not_null(&t, &format!("with `.{m}()`")) {
             return None;
         }
+        self.lint_date_format(&t, row, &format!("`.{m}()`"));
         if m == "diff_days" {
             if !self.arg_count(name, args, 1, &call) {
                 return None;
@@ -353,6 +417,7 @@ impl<'p> Checker<'p, '_> {
             if !self.not_null(&o, "in `.diff_days()`") {
                 return None;
             }
+            self.lint_date_format(&o, row, "`.diff_days()`");
             return Some(texpr(TKind::Func { func: Func::DiffDays, args: vec![t, o] }, Ty::new(Base::I64), sp));
         }
         if !self.arg_count(name, args, 0, &call) {

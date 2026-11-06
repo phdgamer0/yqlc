@@ -535,10 +535,11 @@ impl<'p> Checker<'p, '_> {
                 (Base::Str(_), Base::Str(_)) => Base::Str(None),
                 (b, _) => b.clone(),
             };
-            cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }));
+            let checked = self.unchecked_date_column(&l.expr, None).is_none() && self.unchecked_date_column(&r.expr, None).is_none();
+            cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }, checked));
         }
         // types of the combined output: widen the first part's columns
-        for (c, (_, ty)) in left.cols.iter_mut().zip(&cols) {
+        for (c, (_, ty, _)) in left.cols.iter_mut().zip(&cols) {
             c.expr.ty = ty.clone();
         }
         left.compound.push((op, right));
@@ -548,7 +549,7 @@ impl<'p> Checker<'p, '_> {
             name: String::new(),
             columns: cols
                 .into_iter()
-                .map(|(n, ty)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false })
+                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked })
                 .collect(),
             fks: Vec::new(),
             indexes: Vec::new(),
