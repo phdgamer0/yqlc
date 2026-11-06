@@ -78,3 +78,49 @@ fn unguarded_length_only_where_the_text_can_end_up() {
     // in filters, a longer value only fails to match
     assert_eq!(codes_on(&db, "--- x\nfn f(n: String<20>) = M.C.where(.name == n || .name.starts_with(n)).select(.id)!;"), Vec::<String>::new());
 }
+
+// ----- findings of the review ----------------------------------------------------------------------
+
+#[test]
+fn unguarded_length_follows_the_value_not_the_mention() {
+    let lint = "unguarded_length".to_string();
+    let db = temp_db(
+        "flows",
+        "CREATE TABLE T (id INTEGER PRIMARY KEY, s VARCHAR(10) NOT NULL);
+         CREATE TABLE U (id INTEGER PRIMARY KEY, t TEXT NOT NULL, s VARCHAR(10));",
+    );
+    // the parameter only decides, or is cut to size
+    for body in [
+        "fn f(p: String<5>) = M.T.where(.id == 1).select((if .s == p { \"match\" } else { \"no\" }) as x)!;",
+        "fn f(p: String<5>) = M.T.where(.id == 1).update({ s: if .s == p { \"m\" } else { \"n\" } })!;",
+        "fn f(p: String<5>) = M.T.where(.id == 1).select((match p { \"a\" => \"x\", _ => \"y\" }) as x)!;",
+        "fn f(p: String<5>) = M.T.where(.id == 1).select(p.truncate(3) as x)!;",
+        "fn f(p: String<5>) = M.T.where(.id == 1).select(String(p) as x)!;",
+        "fn f(p: String<5>) = M.T.where(.id == 1).select(.s).except(M.T.where(.s == p).select(p as s))!;",
+    ] {
+        let got = codes_on(&db, &format!("--- x\n{body}"));
+        assert!(!got.contains(&lint), "{body}: {got:?}");
+    }
+    // ... or its text ends up in the value
+    for body in [
+        "fn f(p: String<5>) = M.T.where(.id == 1).select((if .s == p { p } else { \"no\" }) as x)!;",
+        "fn f(p: String<5>) = M.T.where(.id == 1).select((p ++ \"!\").lower() as x)!;",
+        "fn f(p: String<5>) = M.U.insert(M.T.where(.id == 1).select(.id, \"a\" as t, .s as s).union_all(M.T.where(.id == 2).select(.id, \"a\" as t, p as s)))!;",
+    ] {
+        let got = codes_on(&db, &format!("--- x\n{body}"));
+        assert!(got.contains(&lint), "{body}: {got:?}");
+    }
+}
+
+#[test]
+fn quoted_text_is_not_a_check() {
+    let db = temp_db(
+        "quoted",
+        "CREATE TABLE D3 (id INTEGER PRIMARY KEY, name VARCHAR(10) NOT NULL, x TEXT DEFAULT \"check(length(name)<=10)\");
+         CREATE TABLE D6 (id INTEGER PRIMARY KEY, name VARCHAR(10) NOT NULL, \"weird check(length(name)<=10)\" INTEGER);",
+    );
+    for t in ["D3", "D6"] {
+        let got = codes_on(&db, &format!("--- x\nfn f(p: String<5>) = M.{t}.insert({{ name: p }})!;"));
+        assert!(got.contains(&"unguarded_length".to_string()), "{t}: {got:?}");
+    }
+}
