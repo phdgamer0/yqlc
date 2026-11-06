@@ -1826,7 +1826,10 @@ long.all_rows().order_by(.Name).select(.Name)!;
 ```
 
 ```sql
+-- -O0
 WITH "long" AS (SELECT "Track"."TrackId", "Track"."AlbumId", "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000) SELECT "long"."Name" FROM "long" ORDER BY "long"."Name";
+-- -O1 (the default): a `let` read once that only filters and projects is merged into the query (§17.5)
+SELECT "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000 ORDER BY "Track"."Name";
 ```
 
 A `let` follows the row rules (`.where(...)` or `.all_rows()`); without `.select` it keeps every
@@ -2903,8 +2906,18 @@ The optimizer rewrites the typed program between checking and SQL generation. It
 - the output is deterministic: the same input always gives byte-identical SQL.
 
 At `-O1`, the default, it simplifies booleans (`x && true` → `x`, `x || false` → `x`, `!!x` → `x`),
-removes duplicate filters, and folds integer and string constants that remain. `-O0` turns these
-rewrites off. `-O2` adds three passes over joins and projections:
+removes duplicate filters, folds integer and string constants that remain, and simplifies
+`let`s and subqueries:
+
+- a `let` that is read once, as the main table of a query, and only filters and projects rows is
+  merged into that query, so `WITH l AS (SELECT … WHERE a) SELECT … FROM l WHERE b` becomes a
+  single `SELECT … WHERE a AND b`;
+- in a grouped `let` read once, outer filters that only test group keys move into the `let`,
+  before grouping, so fewer rows are grouped;
+- a correlated `x.in(subquery)` whose column can't be NULL becomes `EXISTS (… AND x = col)`, which
+  stops at the first match. An uncorrelated one stays, because SQLite computes its list once.
+
+`-O0` turns these rewrites off. `-O2` adds three passes over joins and projections:
 
 - **Left join elimination.** A `left_join` none of whose columns are used, joined on a unique key
   of its table, matches at most one row, so it neither adds nor removes rows and is dropped.
@@ -3182,13 +3195,16 @@ fn monthly_sales(year: i32) = monthly
 -- params: ?1 year i32
 WITH "monthly" AS (SELECT CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER) AS "year",
     CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER) AS "month", COUNT(*) AS "invoices", SUM("Invoice"."Total") AS "revenue"
-  FROM "Invoice" GROUP BY CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER), CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER))
+  FROM "Invoice" WHERE CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER) = ?1
+  GROUP BY CAST(strftime('%Y', "Invoice"."InvoiceDate") AS INTEGER), CAST(strftime('%m', "Invoice"."InvoiceDate") AS INTEGER))
 SELECT "monthly"."month", "monthly"."invoices", round("monthly"."revenue", 2) AS "revenue",
        round(SUM("monthly"."revenue") OVER (ORDER BY "monthly"."month"), 2) AS "year_to_date"
-  FROM "monthly" WHERE "monthly"."year" = ?1 ORDER BY "monthly"."month";
+  FROM "monthly" ORDER BY "monthly"."month";
 ```
 
-The parameter is an `i32`, the type of `.year()`, so the application passes the year as is. On
+The filter on `.year`, a group key of the `let`, is written on the outer query but appears inside
+the `WITH`: the optimizer moves it before the grouping, so only that year's invoices are grouped
+(§17.5). The parameter is an `i32`, the type of `.year()`, so the application passes the year as is. On
 Chinook, `monthly_sales(2022)` starts with `1 | 7 | 52.62 | 52.62` and `2 | 7 | 46.62 | 99.24`.
 
 ### 19.10 Top three tracks of each album
@@ -3486,5 +3502,4 @@ rather than a confusing message:
 - the conversions `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is
   refused for now (E0316), because SQLite cannot detect the overflow;
 - the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
-- the `let` inlining, predicate pushdown and `.in` → `EXISTS` passes listed for `-O1` in the
-  spec, and the dialect-aware passes of `-O2`.
+- the dialect-aware passes of `-O2`.
