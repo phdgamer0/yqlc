@@ -697,9 +697,13 @@ output columns.
 | Conversion | Allowed from | SQL |
 |---|---|---|
 | `f64(x)` | `i32`, `i64`, `Decimal` | `CAST(x AS REAL)` |
-| `i64(x)` | `i32`, `f64`, `Decimal` | `CAST(x AS INTEGER)`, which truncates toward zero |
+| `i64(x)` | `i32`, `f64`, `Decimal`, `bool` (0 or 1) | `CAST(x AS INTEGER)`, which truncates toward zero |
 | `Decimal(x)` | `i32`, `i64`, `f64` | `CAST(x AS NUMERIC)` |
-| `String(x)` | every type except `bool`, `Bytes` and `Json` | `CAST(x AS TEXT)`, an unbounded `String` |
+| `String(x)` | every type except `bool` and `Bytes` | `CAST(x AS TEXT)`, an unbounded `String` |
+| `bool(x)` | `i32`, `i64` (0 is false, anything else true) | `(x <> 0)` |
+| `Bytes(x)` | `String` (its UTF-8 bytes) | `CAST(x AS BLOB)` |
+| `Uuid(x)` | `String` (gives `Uuid?`, lowercased) | `CASE WHEN lower(x) GLOB '<8-4-4-4-12 hex>' THEN lower(x) END` |
+| `Json(x)` | `String` (gives `Json?`) | `CASE WHEN json_valid(x) THEN x END` |
 | `Date(x)` | `DateTime` (the day), `String` (gives `Date?`) | `date(x)` |
 | `DateTime(x)` | `Date` (midnight), `String` (gives `DateTime?`) | `datetime(x)` |
 | `Time(x)` | `DateTime` (the time of day), `String` (gives `Time?`) | `time(x)` |
@@ -721,9 +725,11 @@ the database can't do them safely:
   yet (E0316).
 - **Converting to the type a value already has** (`i64(.Milliseconds)`, or `String(.Name)` on any
   string) is E0319. A conversion that does nothing is a sign of a misunderstanding.
-- **Text to a date or time** is allowed, but SQLite turns text it cannot read into NULL, so
-  `Date("2024-05-06")` is a `Date?` and must be handled like any nullable value (chapter 7).
-- `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)` are planned (E0110).
+- **Text to a date or time, a UUID or JSON** is allowed, but text that isn't one becomes NULL, so
+  `Date("2024-05-06")` is a `Date?` and `Uuid(s)` a `Uuid?`, to be handled like any nullable value
+  (chapter 7).
+- **Bytes to text** is refused: bytes need not be valid text. So is `bool` to text; write the text
+  you want with `if`.
 
 ```yql error=E0316
 Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
@@ -953,9 +959,14 @@ Music.Track.where(.TrackId == 1).select(.Name ++ "!" as loud)!;
 | `.ends_with(s)` | `bool` | `substr(x, -n) = s` | the same |
 | `.like(pattern)` | `bool` | `x GLOB …` | `%` any text, `_` one character (§8.6) |
 | `.truncate(n)` | `String<n>` | `substr(x, 1, n)` | the first `n` characters |
+| `.substr(start, len)` | `String<len>` | `substr(x, start + 1, len)` | `len` characters from position `start`, **counting from 0** |
+| `.repeat(k)` | `String<N*k>` | `replace(hex(zeroblob(k)), '00', x)` | the text `k` times |
 
-The receiver and every argument must be non-null strings. `.truncate(n)` takes a non-negative
-integer literal, because the result type needs `n` at compile time.
+The receiver and every argument must be non-null. `.truncate(n)` takes a non-negative integer
+literal, because the result type needs `n` at compile time. `.substr` and `.repeat` also take
+computed `i64` values: the result is then as long as the text (`.substr`) or an unbounded `String`
+(`.repeat`), and a negative computed start, length or count counts as 0. A negative literal is
+E0313.
 
 String matching is **case-sensitive** on every database. `.contains`, `.starts_with` and
 `.ends_with` treat their argument as literal text, so user input can never act as a wildcard. They
@@ -3501,8 +3512,6 @@ rather than a confusing message:
 - named arguments (`f(x: 1)`), except `partition_by:` and `order_by:` in `.over(...)`;
 - `.like(...)` with a non-literal pattern, computed row counts in `.limit` / `.offset`, and a
   non-literal length in `.truncate`;
-- the string methods `.substr` and `.repeat`;
-- the conversions `bool(…)`, `Bytes(…)`, `Uuid(…)` and `Json(…)`. Narrowing with `i32(…)` is
-  refused for now (E0316), because SQLite cannot detect the overflow;
+- narrowing with `i32(…)`, refused for now (E0316) because SQLite cannot detect the overflow;
 - the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
 - the dialect-aware passes of `-O2`.

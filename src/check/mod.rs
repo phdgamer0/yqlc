@@ -55,15 +55,16 @@ pub(crate) const QUERY_METHODS: &[&str] = &[
 ];
 pub(crate) const SCALAR_METHODS: &[&str] = &[
     "is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between", "year", "month", "day", "hour", "minute",
-    "second", "date", "diff_days",
+    "second", "date", "diff_days", "substr", "repeat",
 ];
-const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat"];
+const FUTURE_SCALAR_METHODS: &[&str] = &[];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
 pub(crate) const FUNCTIONS: &[&str] = &[
     "i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max", "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil",
     "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+    "bool", "Bytes", "Uuid", "Json",
 ];
-const FUTURE_FUNCTIONS: &[&str] = &["raw", "bool", "Bytes", "Uuid", "Json"];
+const FUTURE_FUNCTIONS: &[&str] = &["raw"];
 const SCALAR_TYPES: &[&str] = &["i32", "i64", "f64", "Decimal", "bool", "String", "Date", "Time", "DateTime", "Bytes", "Uuid", "Json"];
 
 struct DbEntry {

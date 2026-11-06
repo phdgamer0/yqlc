@@ -47,6 +47,13 @@ pub enum Func {
     Round(u8),
     Greatest,
     Least,
+    /// `.substr(start, len)` with a 0-based start: args `[x, start, len]`
+    Substr,
+    /// `.repeat(k)`: args `[x, k]`
+    Repeat,
+    /// `Uuid(text)` / `Json(text)`: NULL unless the text is valid
+    ParseUuid,
+    ParseJson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -117,11 +117,13 @@ pub fn expr(e: &TExpr) -> String {
         // SQLite's one-argument trim only strips spaces; YQL trims all ASCII whitespace
         TKind::Func { func: Func::Trim, args } => format!("trim({}, char(32, 9, 10, 11, 12, 13))", expr(&args[0])),
         TKind::Func { func, args } => func_call(*func, args),
+        TKind::Cast { expr: x, to: Base::Bool } => format!("({} <> 0)", operand(x)),
         TKind::Cast { expr: x, to } => {
             let t = match to {
                 Base::I32 | Base::I64 => "INTEGER",
                 Base::F64 => "REAL",
                 Base::Decimal => "NUMERIC",
+                Base::Bytes => "BLOB",
                 _ => "TEXT",
             };
             format!("CAST({} AS {t})", expr(x))
@@ -252,6 +254,31 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
         Func::Round(n) => format!("round({}, {n})", expr(&args[0])),
         Func::Greatest => format!("max({})", list()),
         Func::Least => format!("min({})", list()),
+        // YQL counts from 0; a negative computed start or length counts as 0 (SQLite would count
+        // from the end, or take characters before the start)
+        Func::Substr => {
+            let start = match args[1].kind {
+                TKind::Int(v) => (v + 1).to_string(),
+                _ => format!("max({}, 0) + 1", expr(&args[1])),
+            };
+            let len = match args[2].kind {
+                TKind::Int(v) => v.to_string(),
+                _ => format!("max({}, 0)", expr(&args[2])),
+            };
+            format!("substr({}, {start}, {len})", expr(&args[0]))
+        }
+        // k zero bytes give 2k hex zeros, each pair replaced by the text
+        Func::Repeat => format!("replace(hex(zeroblob({})), '00', {})", expr(&args[1]), expr(&args[0])),
+        Func::ParseUuid => {
+            let x = expr(&args[0]);
+            let hex = "[0-9a-f]";
+            let pattern = [8, 4, 4, 4, 12].iter().map(|n| hex.repeat(*n)).collect::<Vec<_>>().join("-");
+            format!("CASE WHEN lower({x}) GLOB '{pattern}' THEN lower({x}) END")
+        }
+        Func::ParseJson => {
+            let x = expr(&args[0]);
+            format!("CASE WHEN json_valid({x}) THEN {x} END")
+        }
     }
 }
 
