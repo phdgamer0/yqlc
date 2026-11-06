@@ -1,4 +1,4 @@
-//! Runtime guards (docs/SPEC.md §24): a statement either returns values that are exactly what their
+//! Runtime guards (docs/SPEC.md §22): a statement either returns values that are exactly what their
 //! YQL types say, or fails with `yqlc: …`. Parameters are always checked; columns whose type
 //! nothing in the database enforces are checked when read, unless the file allows
 //! `unenforced_types`.

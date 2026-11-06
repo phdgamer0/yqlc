@@ -162,7 +162,7 @@ pub enum TKind {
     Guard { expr: Box<TExpr>, check: Check, msg: String },
 }
 
-/// What a runtime guard checks (docs/SPEC.md §24).
+/// What a runtime guard checks (docs/SPEC.md §22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     I32,
