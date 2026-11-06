@@ -31,7 +31,7 @@ SELECT "Track"."TrackId", "Track"."Name", … FROM "Track" WHERE "Track"."TrackI
 
 - **[The YQL Programming Language](docs/BOOK.md)**: the book. Start here. It covers the language from the first program to schema changes, the compiler, diagnostics and a cookbook.
 - [Language specification](docs/SPEC.md): the precise rules. It is the source of truth for the syntax.
-- [Examples](examples/README.md): 37 small programs, from beginner to advanced, all compiled and run by the test suite.
+- [Examples](examples/README.md): 39 small programs, from beginner to advanced, all compiled and run by the test suite.
 - [Editor support](editors/README.md): VS Code extension and Neovim plugin (highlighting, plus a language server with diagnostics, quick fixes, completion and hover).
 
 ## Install
