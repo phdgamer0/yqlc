@@ -1,4 +1,4 @@
-use crate::types::{Ty, map_sqlite_type};
+use crate::types::{Base, Ty, map_sqlite_type};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
@@ -14,6 +14,9 @@ pub struct Column {
     pub generated: bool,
     /// `INTEGER PRIMARY KEY` in SQLite: an alias for the rowid, filled in automatically.
     pub rowid_alias: bool,
+    /// A `Date` / `Time` / `DateTime` column whose canonical text format is enforced by a CHECK
+    /// constraint (`"d" IS date("d")`), so date functions on it never give NULL.
+    pub format_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +306,12 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             }
         }
         let strict = conn.query_row("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'", [&name], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        if !is_view {
+            let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
+            if let Some(sql) = sql {
+                mark_format_checks(&mut columns, &sql);
+            }
+        }
         tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new() });
     }
     normalize_references(&mut tables);
@@ -347,10 +356,87 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
             let generated = hidden == 2 || hidden == 3;
             // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
             let has_default = has_default && !(notnull && dflt_is_null);
-            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false });
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false });
         }
     }
     Ok((columns, pk_count))
+}
+
+/// Marks the date columns whose format a CHECK constraint enforces. The whole constraint must be
+/// `c IS date(c)` (or `=`; `datetime` / `time` for the other types), or exactly what
+/// `create table` writes; a check that adds `OR …` does not enforce the format.
+fn mark_format_checks(columns: &mut [Column], sql: &str) {
+    let (flat, in_str) = flatten_sql(sql);
+    let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
+    for c in columns.iter_mut() {
+        let (f, ours) = match c.ty.base {
+            Base::Date => ("date", None),
+            Base::DateTime => ("datetime", Some("%y-%m-%d %h:%m:%f")),
+            Base::Time => ("time", Some("%h:%m:%f")),
+            _ => continue,
+        };
+        let n: String = c.name.chars().flat_map(char::to_lowercase).collect();
+        let mut pats = vec![format!("check({n}is{f}({n}))"), format!("check({n}={f}({n}))"), format!("check({n}=={f}({n}))")];
+        if let Some(fmt) = ours {
+            pats.push(format!("check({n}is{f}({n})or{n}isstrftime('{fmt}',{n}))"));
+        }
+        c.format_checked = pats.iter().any(|p| at_code(p));
+    }
+}
+
+/// Lowercased SQL without comments, identifier quotes and whitespace outside string literals,
+/// and for each byte whether it is inside a string literal.
+fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
+    let mut out = String::new();
+    let mut in_str = Vec::new();
+    let push = |out: &mut String, in_str: &mut Vec<bool>, c: char, s: bool| {
+        for l in c.to_lowercase() {
+            out.push(l);
+            in_str.extend(std::iter::repeat_n(s, l.len_utf8()));
+        }
+    };
+    let cs: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '-' && cs.get(i + 1) == Some(&'-') {
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+        }
+        else if c == '/' && cs.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < cs.len() && !(cs[i] == '*' && cs.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        }
+        else if c == '\'' {
+            push(&mut out, &mut in_str, c, true);
+            i += 1;
+            while i < cs.len() {
+                push(&mut out, &mut in_str, cs[i], true);
+                if cs[i] == '\'' {
+                    if cs.get(i + 1) == Some(&'\'') {
+                        i += 1;
+                        push(&mut out, &mut in_str, '\'', true);
+                    }
+                    else {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+        }
+        else {
+            if !(c.is_whitespace() || matches!(c, '"' | '`' | '[' | ']')) {
+                push(&mut out, &mut in_str, c, false);
+            }
+            i += 1;
+        }
+    }
+    (out, in_str)
 }
 
 /// The identifier-like words of some SQL, with quotes removed.

@@ -454,7 +454,13 @@ impl<'p> Checker<'p, '_> {
                             let os = self.op_span(&l, &r, "+");
                             d = d.suggest("strings are concatenated with `++`", os, "++", Applicability::MachineApplicable);
                         }
-                        if matches!(l.ty.base, Base::Date | Base::DateTime) && matches!(op, BinOp::Add | BinOp::Sub) {
+                        if let ExprKind::Call { name, .. } = &re.kind
+                            && funcs::INTERVALS.contains(&name.name.as_str())
+                            && self.fns.contains_key(&name.name)
+                        {
+                            d = d.note(format!("`{}(...)` here calls the fn `{}` of this file, which hides the built-in interval", name.name, name.name));
+                        }
+                        else if matches!(l.ty.base, Base::Date | Base::DateTime) && matches!(op, BinOp::Add | BinOp::Sub) {
                             d = d.help(if op == BinOp::Sub && r.ty.base == l.ty.base { "for the days between two dates use `a.diff_days(b)`" } else { "shift a date with an interval: `x + days(n)`, `x - hours(n)`" });
                         }
                         self.emit(d);

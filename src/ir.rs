@@ -9,6 +9,9 @@ pub struct TExpr {
     pub kind: TKind,
     pub ty: Ty,
     pub span: Span,
+    /// A column holding date text whose format nothing enforces (no CHECK constraint): date
+    /// functions on it could return NULL (lint `unchecked_date_format`).
+    pub unchecked_date: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +262,9 @@ pub struct Select {
 pub struct ExportParam {
     pub name: String,
     pub ty: Ty,
+    /// Allowed values, for a count of a date interval (`x + days(n)`): outside them SQLite's
+    /// date functions would return NULL. Recorded in the manifest so applications check it.
+    pub range: Option<(i64, i64)>,
 }
 
 /// A fired fn: a named prepared statement for host applications.
