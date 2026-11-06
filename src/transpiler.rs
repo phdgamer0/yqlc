@@ -549,8 +549,12 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         None => {}
     }
     match &c.ty.base {
+        // SQLite's length() stops at a NUL character, so text must not contain one
         Base::Str(Some(n)) => {
-            let _ = write!(out, " CHECK (length({q}) <= {n})");
+            let _ = write!(out, " CHECK (length({q}) <= {n}) CHECK (instr(CAST({q} AS BLOB), x'00') = 0)");
+        }
+        Base::Str(None) => {
+            let _ = write!(out, " CHECK (instr(CAST({q} AS BLOB), x'00') = 0)");
         }
         Base::Bool => {
             let _ = write!(out, " CHECK ({q} IN (0, 1))");

@@ -395,11 +395,14 @@ fn mark_format_checks(columns: &mut [Column], sql: &str) {
         let Base::Str(Some(n)) = c.ty.base else { continue };
         let name: String = c.name.chars().flat_map(char::to_lowercase).collect();
         let pat = format!("check(length({name})<=");
-        c.length_checked = flat.match_indices(&pat).any(|(i, _)| {
+        let length = flat.match_indices(&pat).any(|(i, _)| {
             let rest = &flat[i + pat.len()..];
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             !in_str[i] && rest[digits.len()..].starts_with(')') && digits.parse::<u64>().is_ok_and(|k| k <= n)
         });
+        // length() stops at a NUL character, so the length is only bounded when NUL is refused
+        let no_nul = flat.match_indices(&format!("check(instr(cast({name}asblob),x'00')=0)")).any(|(i, _)| !in_str[i]);
+        c.length_checked = length && no_nul;
     }
 }
 

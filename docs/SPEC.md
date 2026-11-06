@@ -610,7 +610,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
 | `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
-| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce) |
+| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce, so integer-range reasoning only ever raises this lint, never the always-true error E0321) |
 | `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
@@ -1088,7 +1088,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `f64` → `REAL`, `Decimal` → `NUMERIC`, `bool` → `BOOLEAN`, `String<N>` → `VARCHAR(N)`, `String` → `TEXT`,
   `Date`/`Time`/`DateTime` → `DATE`/`TIME`/`DATETIME`, `Bytes` → `BLOB`, `Uuid` → `UUID`, `Json` → `JSON`.
   `i32` columns are E0347 on SQLite (fix: `i64`), because they would read back as `i64`.
-- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>`,
+- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>` and,
+  for every text column, `CHECK (instr(CAST(c AS BLOB), x'00') = 0)` (no NUL, which `length()` stops at;
+  a length CHECK is only trusted on introspection together with this one),
   `CHECK (c IN (0, 1))` for `bool`, and the canonical text format for dates: `CHECK (c IS date(c))`,
   `CHECK (c IS datetime(c) OR c IS strftime('%Y-%m-%d %H:%M:%f', c))` and the same with `time` (§21). Columns are `NOT NULL` unless their type is `T?`.
 - **Keys.** One primary key per table: `@pk` on one column, or `@pk(a, b)` after the columns; key

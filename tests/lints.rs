@@ -65,12 +65,15 @@ fn unguarded_length_only_where_the_text_can_end_up() {
     // so does an existing table with such a CHECK, and only it
     let db = temp_db(
         "checked",
-        "CREATE TABLE A (id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL CHECK (length(name) <= 20));
+        "CREATE TABLE A (id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL CHECK (length(name) <= 20) CHECK (instr(CAST(name AS BLOB), x'00') = 0));
+         CREATE TABLE A2 (id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL CHECK (length(name) <= 20));
          CREATE TABLE B (id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL CHECK (length(name) <= 30));
          CREATE TABLE C (id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL);",
     );
     assert_eq!(codes_on(&db, "--- x\nfn add(n: String<20>) = M.A.insert({ name: n })!;"), Vec::<String>::new());
     assert!(codes_on(&db, "--- x\nfn add(n: String<20>) = M.B.insert({ name: n })!;").contains(&lint));
+    // length() stops at NUL: without refusing NUL, the length is not bounded
+    assert!(codes_on(&db, "--- x\nfn add(n: String<20>) = M.A2.insert({ name: n })!;").contains(&lint));
     assert!(codes_on(&db, "--- x\nfn add(n: String<20>) = M.C.insert({ name: n })!;").contains(&lint));
     // returning the stored (checked) column is fine; returning the parameter's own text is not
     assert_eq!(codes_on(&db, "--- x\nfn add(n: String<20>) = M.A.insert({ name: n }).returning(.name)!;"), Vec::<String>::new());
@@ -123,4 +126,27 @@ fn quoted_text_is_not_a_check() {
         let got = codes_on(&db, &format!("--- x\nfn f(p: String<5>) = M.{t}.insert({{ name: p }})!;"));
         assert!(got.contains(&"unguarded_length".to_string()), "{t}: {got:?}");
     }
+}
+
+#[test]
+fn integer_ranges_never_make_an_error() {
+    // a non-STRICT table can hold 5.5 in an integer column, so this may match: no hard error
+    assert_eq!(codes("M.Track.where(!(.Milliseconds > 5 && .Milliseconds < 6)).select(.Name)!;"), Vec::<String>::new());
+    // the lint still says so, and can be allowed
+    assert!(codes("M.Track.where(.Milliseconds > 5 && .Milliseconds < 6).select(.Name)!;").contains(&"contradiction".to_string()));
+}
+
+#[test]
+fn created_text_columns_refuse_nul() {
+    let db = temp_db("nul", "CREATE TABLE X (id INTEGER PRIMARY KEY);");
+    let src = format!("#M = sqlite(\"{db}\");\nM.create table Tag {{ id: i64 @pk @auto, name: String<5>, note: String }}!;\n");
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(&c.outputs[0].sql).unwrap();
+    // 1 character before the NUL, 8 after: length() would say 1
+    assert!(conn.execute("INSERT INTO Tag (name, note) VALUES (?1, 'x')", ["a\0bcdefgh"]).is_err());
+    assert!(conn.execute("INSERT INTO Tag (name, note) VALUES ('ok', ?1)", ["a\0b"]).is_err());
+    conn.execute("INSERT INTO Tag (name, note) VALUES ('héllo', 'fine')", []).unwrap();
+    // read back, the table counts as length-checked: no lint for writing a parameter into it
+    assert_eq!(codes_on(&db, "--- x\nfn add(n: String<5>) = M.Tag.insert({ name: n, note: \"\" })!;"), Vec::<String>::new());
 }

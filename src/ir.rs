@@ -777,7 +777,6 @@ impl TExpr {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
                     _ if is_negation_of(lhs, rhs) => Some(false),
-                    _ if empty_integer_range(self) => Some(false),
                     _ => None,
                 },
                 BinOp::Or => match (lhs.always(), rhs.always()) {
@@ -815,6 +814,21 @@ impl TExpr {
 
     pub fn depth(&self) -> usize {
         1 + self.children().iter().map(|c| c.depth()).max().unwrap_or(0)
+    }
+}
+
+impl TExpr {
+    /// Never true, judged also by integer ranges (`.x > 5 && .x < 3`). That relies on stored values
+    /// having their declared type, so it only feeds the `contradiction` lint, never an error.
+    pub fn never_by_range(&self) -> bool {
+        if self.always() == Some(false) {
+            return true;
+        }
+        match &self.kind {
+            TKind::Binary { op: BinOp::And, lhs, rhs } => lhs.never_by_range() || rhs.never_by_range() || empty_integer_range(self),
+            TKind::Binary { op: BinOp::Or, lhs, rhs } => lhs.never_by_range() && rhs.never_by_range(),
+            _ => false,
+        }
     }
 }
 

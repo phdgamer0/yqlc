@@ -2409,7 +2409,8 @@ compiler looks at the database. SQLite itself checks almost none of them, so yql
 **CHECK constraints** where the difference matters: a `String<N>` can never be longer than N
 characters, a `bool` is always 0 or 1, and a `Date`, `Time` or `DateTime` is always text in the
 canonical format (`CHECK ("d" IS date("d"))`), so the date functions of §8.10 never return NULL on
-it. This holds even when another program writes to the table.
+it. Text columns also refuse the NUL character, at which SQLite's `length()` stops counting. This
+holds even when another program writes to the table.
 
 | YQL | Declared as |
 |---|---|
