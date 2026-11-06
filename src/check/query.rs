@@ -620,7 +620,8 @@ impl<'p> Checker<'p, '_> {
         }
         let mut folded = p.clone();
         crate::optimizer::expr(&mut folded);
-        match folded.always() {
+        let never = folded.never_by_range();
+        match folded.always().or(never.then_some(false)) {
             Some(true) => {
                 self.emit(
                     Diagnostic::error("E0321", "this condition is always true, so the query reads every row")
