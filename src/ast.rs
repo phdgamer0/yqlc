@@ -20,6 +20,15 @@ pub struct LintAttr {
     pub span: Span,
 }
 
+/// How long a `let` lives: one statement (a CTE), the database (a VIEW) or the connection (a
+/// TEMP VIEW).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetLife {
+    Cte,
+    View,
+    Temp,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     /// Item-scoped lint attributes written directly before the item.
@@ -54,7 +63,8 @@ pub enum ItemKind {
     /// `#pedantic;`: enables the pedantic lint group for this file.
     Pedantic,
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
-    Let { name: Ident, value: Expr, rec: bool },
+    /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`
+    Let { name: Ident, value: Expr, rec: bool, life: LetLife },
 }
 
 /// A `match` arm pattern: a literal, or `_`.

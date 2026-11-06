@@ -852,6 +852,14 @@ fn ddl(d: &Ddl) -> String {
         Ddl::DropColumn { table, column } => format!("ALTER TABLE {} DROP COLUMN {};", quote_ident(table), quote_ident(column)),
         Ddl::AddIndex { table, name, cols } => create_index(name, table, cols),
         Ddl::Drop { table } => format!("DROP TABLE {};", quote_ident(table)),
+        // the `let`s the view reads go inside it: a view cannot see the statement's WITH
+        // SQLite keeps the text of a view, comments included, but knows no types for computed
+        // columns: the YQL types are recorded in a comment that introspection reads back
+        Ddl::CreateView { name, select, temp, ctes } => {
+            let types: serde_json::Map<String, serde_json::Value> = select.cols.iter().map(|c| (c.name.clone(), serde_json::Value::String(c.expr.ty.to_string()))).collect();
+            let types = serde_json::Value::Object(types).to_string().replace("*/", "*\\/");
+            format!("CREATE {}VIEW {} AS /* yqlc: {types} */ {}{};", if *temp { "TEMP " } else { "" }, quote_ident(name), with(ctes), select_body(select, false))
+        }
         // SQLite has no TRUNCATE; a DELETE without WHERE empties the table just as fast
         Ddl::Truncate { table } => format!("DELETE FROM {};", quote_ident(table)),
     }
