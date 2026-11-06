@@ -765,18 +765,28 @@ Invariants:
 - `.between` / `.in([single])` normalization (`.in([5])` → `= 5`).
 - `??` on a non-nullable operand is removed (this is also the `useless_default` warning at check time).
 
-**CTE / subquery** (`-O1`)
+**CTE / subquery** (`-O1`, not implemented yet)
 - `let` CTEs used once are inlined. Unused CTEs are removed. `let rec` is never inlined.
 - Predicate pushdown into CTEs and derived tables when the predicate only references passed-through columns.
 - `.in(subquery)` → `EXISTS` / semi-join when the subquery column is non-nullable (keeps NOT IN semantics safe).
 
-**Join / projection** (`-O2`)
-- Projection pruning: unused columns of inner queries and CTEs are dropped.
-- Join elimination: an inner join whose columns are never used is removed **only** when an FK plus
-  NOT NULL guarantee exactly one match. A `left_join` is removed when the joined key is unique.
-- `.distinct()` is removed when the projection includes a PK or unique key of every source.
+**Join / projection** (`-O2`, implemented for SQLite)
+- Projection pruning: output columns of a `let` that nothing in the statement reads (any column
+  reference by that name counts) are dropped. Not for `let`s with `.distinct()`, set operations or
+  `let rec`. Writes are left alone.
+- Join elimination: a `left_join` none of whose columns are used anywhere (projection, filters,
+  grouping, ordering, other joins, subqueries) is removed when its condition fixes every column of a
+  unique key of the joined table with `=` conjuncts. For text keys, the key column must be the left
+  operand or the other side must not be a column, because SQLite compares with the left column's
+  collation and keys are BINARY.
+- An inner join is never removed on SQLite: foreign keys are enforced only on connections with
+  `PRAGMA foreign_keys = ON`, so an FK does not guarantee a match.
+- `.distinct()` is removed when the projection includes, as bare columns, a NOT NULL unique key
+  (or primary key) of every source, and the query has no grouping, aggregates or set operation.
+- Joins are not reordered: SQLite's planner orders inner joins itself, and outer joins cannot be
+  reordered without changing results.
 
-**Dialect-aware** (`-O2`)
+**Dialect-aware** (`-O2`, for the other dialects)
 - Array `.in(param)` → `= ANY($1)` (PG).
 - `.first()` → `LIMIT 1` / `TOP 1` / `FETCH FIRST 1 ROWS ONLY`, whichever is native.
 - `EXISTS` vs `IN` chosen per dialect when they are equivalent.

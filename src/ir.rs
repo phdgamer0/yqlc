@@ -201,6 +201,9 @@ pub enum JoinKind {
 pub struct From {
     pub table: String,
     pub alias: String,
+    /// The table's unique keys (the primary key and BINARY unique indexes), each with whether all
+    /// its columns are NOT NULL. Used by the optimizer; empty for `let`s and views.
+    pub keys: Vec<(Vec<String>, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -427,6 +430,20 @@ pub fn index_name(table: &str, cols: &[String]) -> String {
 }
 
 impl Select {
+    /// Mutable access to the expressions of this select itself (not of its compound parts).
+    pub fn own_exprs_mut(&mut self) -> Vec<&mut TExpr> {
+        let mut v: Vec<&mut TExpr> = Vec::new();
+        v.extend(self.cols.iter_mut().map(|c| &mut c.expr));
+        v.extend(self.joins.iter_mut().filter_map(|j| j.on.as_mut()));
+        v.extend(self.wheres.iter_mut());
+        v.extend(self.group_by.iter_mut());
+        v.extend(self.having.iter_mut());
+        v.extend(self.order.iter_mut().map(|k| &mut k.expr));
+        v.extend(self.limit.iter_mut());
+        v.extend(self.offset.iter_mut());
+        v
+    }
+
     /// Mutable access to every expression of this select and its compound parts.
     pub fn exprs_mut(&mut self) -> Vec<&mut TExpr> {
         let mut v: Vec<&mut TExpr> = Vec::new();
@@ -578,6 +595,23 @@ impl TExpr {
             TKind::Agg { arg: Some(a), .. } => vec![a],
             TKind::Window(w) => w.exprs().collect(),
             TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter().map(|b| &**b).chain(whens.iter().flat_map(|(w, t)| [w, t])).chain(otherwise.iter().map(|b| &**b)).collect(),
+            TKind::InSubquery { expr, .. } => vec![expr],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Mutable access to the direct children (not into subqueries), like `children`.
+    pub fn children_mut(&mut self) -> Vec<&mut TExpr> {
+        match &mut self.kind {
+            TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => vec![expr],
+            TKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+            TKind::StrMatch { expr, pat, .. } => vec![expr, pat],
+            TKind::Func { args, .. } => args.iter_mut().collect(),
+            TKind::InList { expr, items } => std::iter::once(&mut **expr).chain(items.iter_mut()).collect(),
+            TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
+            TKind::Agg { arg: Some(a), .. } => vec![a],
+            TKind::Window(w) => w.exprs_mut().collect(),
+            TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter_mut().map(|b| &mut **b).chain(whens.iter_mut().flat_map(|(w, t)| [w, t])).chain(otherwise.iter_mut().map(|b| &mut **b)).collect(),
             TKind::InSubquery { expr, .. } => vec![expr],
             _ => Vec::new(),
         }

@@ -45,9 +45,202 @@ pub fn optimize(stmts: &mut [Stmt], level: u8) -> Log {
             StmtKind::Delete(d) => dedupe(&mut d.wheres, &mut log),
             StmtKind::Insert(_) | StmtKind::Ddl(_) => {}
         }
+        if level >= 2 {
+            for_each_select(s, &mut |sel| {
+                eliminate_left_joins(sel, &mut log);
+                drop_distinct(sel, &mut log);
+            });
+            prune_ctes(s, &mut log);
+        }
     }
     log.sort_by_key(|(s, _)| (s.start, s.end));
     log
+}
+
+// ----- -O2: joins and projections -------------------------------------------------------------
+
+/// Runs `f` on every select of a statement: the statement's own, its `let`s, the parts of set
+/// operations and every subquery.
+fn for_each_select(s: &mut Stmt, f: &mut dyn FnMut(&mut Select)) {
+    fn walk_select(sel: &mut Select, f: &mut dyn FnMut(&mut Select)) {
+        f(sel);
+        for (_, part) in &mut sel.compound {
+            walk_select(part, f);
+        }
+        for e in sel.own_exprs_mut() {
+            walk_expr(e, f);
+        }
+    }
+    fn walk_expr(e: &mut TExpr, f: &mut dyn FnMut(&mut Select)) {
+        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &mut e.kind {
+            walk_select(select, f);
+        }
+        for c in e.children_mut() {
+            walk_expr(c, f);
+        }
+    }
+    for c in &mut s.ctes {
+        walk_select(&mut c.select, f);
+    }
+    match &mut s.kind {
+        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => walk_select(sel, f),
+        _ => {
+            for e in s.kind.exprs_mut() {
+                walk_expr(e, f);
+            }
+        }
+    }
+}
+
+/// Whether `e` (or a subquery in it) refers to a column of the source named `alias`. Subqueries
+/// with a source of the same alias count too, which only makes the caller more careful.
+fn mentions(e: &TExpr, alias: &str) -> bool {
+    if matches!(&e.kind, TKind::Column { table, .. } if table == alias) {
+        return true;
+    }
+    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind
+        && select.exprs().iter().any(|x| mentions(x, alias))
+    {
+        return true;
+    }
+    e.children().iter().any(|c| mentions(c, alias))
+}
+
+fn conjuncts(e: &TExpr) -> Vec<&TExpr> {
+    match &e.kind {
+        TKind::Binary { op: BinOp::And, lhs, rhs } => {
+            let mut v = conjuncts(lhs);
+            v.extend(conjuncts(rhs));
+            v
+        }
+        _ => vec![e],
+    }
+}
+
+/// The columns of `alias` that a join condition fixes to one value each: conjuncts `alias.c = x`
+/// where `x` does not depend on `alias`. SQLite compares text with the collation of the left
+/// operand when it is a column, so for text `alias.c` must be on the left, or `x` must not be a
+/// column (the key is BINARY; another collation could match several rows).
+fn pinned_columns<'a>(on: &'a TExpr, alias: &str) -> Vec<&'a str> {
+    conjuncts(on)
+        .into_iter()
+        .filter_map(|c| {
+            let TKind::Binary { op: BinOp::Eq, lhs, rhs } = &c.kind else { return None };
+            let col = |e: &'a TExpr| match &e.kind {
+                TKind::Column { table, name } if table == alias => Some(name.as_str()),
+                _ => None,
+            };
+            match (col(lhs), col(rhs)) {
+                (Some(n), None) if !mentions(rhs, alias) => Some(n),
+                (None, Some(n)) if !mentions(lhs, alias) && !(lhs.ty.base.is_str() && matches!(lhs.kind, TKind::Column { .. })) => Some(n),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A `left_join` none of whose columns are used, joined on a unique key of its table: every row
+/// has at most one match, so the join neither adds nor removes rows and can be dropped.
+fn eliminate_left_joins(sel: &mut Select, log: &mut Log) {
+    let mut i = sel.joins.len();
+    while i > 0 {
+        i -= 1;
+        let j = &sel.joins[i];
+        if j.kind != JoinKind::Left {
+            continue;
+        }
+        let alias = j.source.alias.as_str();
+        let Some(on) = &j.on else { continue };
+        let pinned = pinned_columns(on, alias);
+        if !j.source.keys.iter().any(|(k, _)| k.iter().all(|c| pinned.contains(&c.as_str()))) {
+            continue;
+        }
+        let used = sel.cols.iter().map(|c| &c.expr).chain(&sel.wheres).chain(&sel.group_by).chain(&sel.having).chain(sel.order.iter().map(|k| &k.expr))
+            .chain(sel.joins.iter().enumerate().filter(|(k, _)| *k != i).filter_map(|(_, j)| j.on.as_ref()))
+            .any(|e| mentions(e, alias));
+        if used {
+            continue;
+        }
+        log.push((on.span.clone(), format!("removed `left_join` of `{}`: none of its columns are used, and it matches at most one row", j.source.table)));
+        sel.joins.remove(i);
+    }
+}
+
+/// `.distinct()` when every row already differs: the selected columns include a NOT NULL unique
+/// key of every source.
+fn drop_distinct(sel: &mut Select, log: &mut Log) {
+    if !sel.distinct || !sel.compound.is_empty() || !sel.group_by.is_empty() || sel.cols.iter().any(|c| c.expr.has_agg()) {
+        return;
+    }
+    let selected: Vec<(&str, &str)> = sel
+        .cols
+        .iter()
+        .filter_map(|c| match &c.expr.kind {
+            TKind::Column { table, name } => Some((table.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect();
+    let keyed = |s: &From| s.keys.iter().any(|(k, not_null)| *not_null && k.iter().all(|c| selected.contains(&(s.alias.as_str(), c.as_str()))));
+    if keyed(&sel.from) && sel.joins.iter().all(|j| keyed(&j.source)) {
+        let at = sel.cols.first().map(|c| c.expr.span.clone()).unwrap_or(0..0);
+        log.push((at, "removed `.distinct()`: the selected columns include a unique key of every table, so the rows are already distinct".to_string()));
+        sel.distinct = false;
+    }
+}
+
+/// Every column name referred to in `e`, including inside subqueries.
+fn column_names<'a>(e: &'a TExpr, out: &mut Vec<&'a str>) {
+    if let TKind::Column { name, .. } = &e.kind {
+        out.push(name);
+    }
+    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind {
+        for x in select.exprs() {
+            column_names(x, out);
+        }
+        // `x.in(q)` reads the subquery's first output column by name
+        out.extend(select.cols.iter().map(|c| c.name.as_str()));
+    }
+    for c in e.children() {
+        column_names(c, out);
+    }
+}
+
+/// Output columns of a `let` that nothing in the statement reads are dropped. Any use of the
+/// name, in any table, keeps the column.
+fn prune_ctes(s: &mut Stmt, log: &mut Log) {
+    // writes are left alone: their filters and values are not collected here
+    let main: Select = match &s.kind {
+        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => (**sel).clone(),
+        _ => return,
+    };
+    for i in 0..s.ctes.len() {
+        let c = &s.ctes[i];
+        if c.recursive || c.select.distinct || !c.select.compound.is_empty() {
+            continue;
+        }
+        let mut names: Vec<&str> = Vec::new();
+        let mut exprs: Vec<&TExpr> = Vec::new();
+        let parts: Vec<&Select> = s.ctes.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, o)| &o.select).chain(std::iter::once(&main)).collect();
+        for sel in parts {
+            exprs.extend(sel.exprs());
+            names.extend(sel.cols.iter().map(|c| c.name.as_str()));
+        }
+        for e in exprs {
+            column_names(e, &mut names);
+        }
+        let unused: Vec<usize> = c.select.cols.iter().enumerate().filter(|(_, col)| !names.contains(&col.name.as_str())).map(|(k, _)| k).collect();
+        // a select needs at least one column
+        let unused = if unused.len() == c.select.cols.len() { unused[1..].to_vec() } else { unused };
+        if unused.is_empty() {
+            continue;
+        }
+        let name = c.name.clone();
+        let c = &mut s.ctes[i];
+        for k in unused.into_iter().rev() {
+            let col = c.select.cols.remove(k);
+            log.push((col.expr.span.clone(), format!("removed column `{}` of `let {name}`: nothing reads it", col.name)));
+        }
+    }
 }
 
 /// Identical predicates are only needed once.

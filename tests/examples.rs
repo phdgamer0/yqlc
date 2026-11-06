@@ -4,7 +4,8 @@
 //! - every emitted statement is executed with rusqlite: read-only programs on the real database,
 //!   opened read-only, and programs that write on a private copy, with foreign keys enforced;
 //! - parameters of exported functions are bound with plausible values for their declared type;
-//! - read-only programs are also compiled at `-O0`, and both levels must return the same rows.
+//! - every program is also compiled at `-O0` and `-O2`, and all levels must return the same rows
+//!   (programs that write run each level on its own copy).
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
@@ -125,21 +126,26 @@ fn examples_compile_and_run() {
         let ro = Connection::open_with_flags(chinook(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         // a statement that cannot be prepared yet uses a table the file creates: it writes
         let writes = stmts.iter().any(|s| ro.prepare(&s.sql).map(|st| !st.readonly()).unwrap_or(true));
-        if writes {
+        let run = |stmts: &[Stmt]| {
+            if !writes {
+                return run_all(&ro, stmts, &file);
+            }
             let n = COPY.fetch_add(1, Ordering::SeqCst);
             let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("examples_{}_{n}.sqlite", std::process::id()));
             std::fs::copy(chinook(), &copy).unwrap();
             let conn = Connection::open(&copy).unwrap();
             conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-            run_all(&conn, &stmts, &file);
+            let out = run_all(&conn, stmts, &file);
             drop(conn);
             let _ = std::fs::remove_file(copy);
-        } else {
-            let o1 = run_all(&ro, &stmts, &file);
-            let stmts0 = compile_example(path, 0).unwrap_or_else(|d| panic!("{file} fails at -O0:\n{d}"));
-            let o0 = run_all(&ro, &stmts0, &file);
-            if o0 != o1 {
-                failures.push(format!("examples/{file}: -O0 and -O1 return different rows"));
+            out
+        };
+        let o1 = run(&stmts);
+        for level in [0, 2] {
+            let other = compile_example(path, level).unwrap_or_else(|d| panic!("{file} fails at -O{level}:\n{d}"));
+            // `now()` differs between runs; compare only programs that don't read the clock
+            if run(&other) != o1 && !stmts.iter().any(|s| s.sql.contains("'now'")) {
+                failures.push(format!("examples/{file}: -O{level} and -O1 return different rows"));
             }
         }
     }
