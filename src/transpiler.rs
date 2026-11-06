@@ -380,9 +380,96 @@ pub fn stmt(k: &StmtKind) -> String {
             }
             returning(&mut out, &d.returning);
         }
+        StmtKind::Ddl(d) => return ddl(d),
     }
     out.push(';');
     out
+}
+
+fn quoted_list(cols: &[String]) -> String {
+    cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")
+}
+
+/// A column of `CREATE TABLE` / `ADD COLUMN`. SQLite does not enforce declared types, so the
+/// YQL types it would not check are enforced with CHECK constraints.
+/// `pk_here`: the column is the whole primary key, declared on the column; `single_pk`: the
+/// table's key is this one column (then an `i64` key is `BIGINT`, so it is not a rowid alias).
+fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
+    let q = quote_ident(&c.name);
+    let decl = crate::types::sqlite_decl(&c.ty.base, c.auto, c.pk && single_pk).unwrap_or_default();
+    let mut out = format!("{q} {decl}");
+    if c.auto {
+        // the rowid alias: never NULL, filled in on insert
+        out.push_str(" PRIMARY KEY");
+    }
+    else {
+        if !c.ty.nullable {
+            out.push_str(" NOT NULL");
+        }
+        if pk_here {
+            out.push_str(" PRIMARY KEY");
+        }
+    }
+    if c.unique {
+        out.push_str(" UNIQUE");
+    }
+    match &c.default {
+        Some(DefaultValue::Value(e)) => {
+            let _ = write!(out, " DEFAULT {}", expr(e));
+        }
+        Some(DefaultValue::CurrentTimestamp) => out.push_str(" DEFAULT CURRENT_TIMESTAMP"),
+        Some(DefaultValue::CurrentDate) => out.push_str(" DEFAULT CURRENT_DATE"),
+        None => {}
+    }
+    match &c.ty.base {
+        Base::Str(Some(n)) => {
+            let _ = write!(out, " CHECK (length({q}) <= {n})");
+        }
+        Base::Bool => {
+            let _ = write!(out, " CHECK ({q} IN (0, 1))");
+        }
+        _ => {}
+    }
+    if let Some(r) = &c.refs {
+        let _ = write!(out, " REFERENCES {} ({})", quote_ident(&r.table), quote_ident(&r.column));
+        if let Some(a) = r.on_delete {
+            let _ = write!(out, " ON DELETE {}", a.sql());
+        }
+        if let Some(a) = r.on_update {
+            let _ = write!(out, " ON UPDATE {}", a.sql());
+        }
+    }
+    out
+}
+
+fn create_index(name: &str, table: &str, cols: &[String]) -> String {
+    format!("CREATE INDEX {} ON {} ({});", quote_ident(name), quote_ident(table), quoted_list(cols))
+}
+
+/// A schema change; `create table` with `@index(...)` is several statements.
+fn ddl(d: &Ddl) -> String {
+    match d {
+        Ddl::CreateTable(t) => {
+            let single = t.columns.iter().filter(|c| c.pk).count() == 1;
+            let mut lines: Vec<String> = t.columns.iter().map(|c| column_sql(c, c.pk && t.pk.is_empty(), single)).collect();
+            if !t.pk.is_empty() {
+                lines.push(format!("PRIMARY KEY ({})", quoted_list(&t.pk)));
+            }
+            lines.extend(t.uniques.iter().map(|u| format!("UNIQUE ({})", quoted_list(u))));
+            let mut out = format!("CREATE TABLE {} (\n  {}\n);", quote_ident(&t.name), lines.join(",\n  "));
+            for (name, cols) in &t.indexes {
+                let _ = write!(out, "\n{}", create_index(name, &t.name, cols));
+            }
+            out
+        }
+        Ddl::AddColumn { table, col } => format!("ALTER TABLE {} ADD COLUMN {};", quote_ident(table), column_sql(col, false, false)),
+        Ddl::RenameColumn { table, from, to } => format!("ALTER TABLE {} RENAME COLUMN {} TO {};", quote_ident(table), quote_ident(from), quote_ident(to)),
+        Ddl::DropColumn { table, column } => format!("ALTER TABLE {} DROP COLUMN {};", quote_ident(table), quote_ident(column)),
+        Ddl::AddIndex { table, name, cols } => create_index(name, table, cols),
+        Ddl::Drop { table } => format!("DROP TABLE {};", quote_ident(table)),
+        // SQLite has no TRUNCATE; a DELETE without WHERE empties the table just as fast
+        Ddl::Truncate { table } => format!("DELETE FROM {};", quote_ident(table)),
+    }
 }
 
 /// The SQL counting the rows a write would touch, if it has a filter-shaped source.
@@ -402,6 +489,7 @@ pub fn impact_count(s: &Stmt) -> Option<(String, String)> {
         StmtKind::Insert(Insert { table, source: InsertSource::Query(q), .. }) => {
             Some((format!("{with}SELECT COUNT(*) FROM ({})", select_body(q, false)), format!("SELECT COUNT(*) FROM {}", quote_ident(table))))
         }
+        StmtKind::Ddl(Ddl::Drop { table } | Ddl::Truncate { table }) => Some(filtered(table, &[])),
         _ => None,
     }
 }

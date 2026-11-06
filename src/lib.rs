@@ -93,6 +93,13 @@ impl SchemaLoader for FsLoader {
             other => Err(format!("counting rows on `{other}` is not supported yet")),
         }
     }
+
+    fn validate_ddl(&self, dialect: &str, conn: &str, stmts: &[String]) -> Result<Vec<Option<String>>, String> {
+        match dialect {
+            "sqlite" => schema::validate_ddl_sqlite(&self.base_dir.join(conn), stmts),
+            other => Err(format!("checking schema changes on `{other}` is not supported yet")),
+        }
+    }
 }
 
 pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Options) -> Compiled {
@@ -144,6 +151,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     if opts.explain_opt {
         diags.extend(rewrites.into_iter().map(|(span, what)| Diagnostic::named(Severity::Info, "opt", what).primary(span, "rewritten by the optimizer")));
     }
+    diags.extend(validate_ddl(&stmts, &checked.dbs, loader));
     // `#allow(impact, "reason")` on an item exempts its statements from thresholds
     let allows_impact = |ls: &[(diag::Lint, Level)]| ls.iter().any(|(l, lv)| *l == diag::Lint::Impact && *lv == Level::Allow);
     let file_exempt = allows_impact(&checked.file_lints);
@@ -390,12 +398,76 @@ pub fn manifest_path(sql_path: &Path) -> PathBuf {
     sql_path.with_extension("json")
 }
 
+/// Runs each database's schema changes on an empty copy of its schema (docs/SPEC.md §10), and
+/// reports the ones SQLite rejects.
+fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &dyn SchemaLoader) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (name, dialect, conn) in dbs {
+        let ddl: Vec<&ir::Stmt> = stmts.iter().filter(|s| s.db == *name && matches!(s.kind, ir::StmtKind::Ddl(_))).collect();
+        if ddl.is_empty() {
+            continue;
+        }
+        let sql: Vec<String> = ddl.iter().map(|s| transpiler::stmt(&s.kind)).collect();
+        match loader.validate_ddl(dialect, conn, &sql) {
+            Ok(results) => {
+                for (s, r) in ddl.iter().zip(results) {
+                    if let Some(e) = r {
+                        let label = if e.starts_with("SQLite rejects") { "rejected by SQLite" } else { "leaves something broken" };
+                        let mut d = Diagnostic::error("E0504", e).primary(s.span.clone(), label).note("yqlc ran the schema changes of this file on an empty copy of the database's schema");
+                        d.item = Some(s.item);
+                        out.push(d);
+                    }
+                }
+            }
+            Err(e) => {
+                let mut d = Diagnostic::named(Severity::Info, "ddl", "could not check the schema changes against SQLite").primary(ddl[0].span.clone(), e);
+                d.item = Some(ddl[0].item);
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 /// Counts the rows each write would touch, on databases where that is allowed, and turns the
 /// counts into `info` diagnostics, or warnings/errors when they cross a threshold.
 fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[check::Threshold], explicit: Option<bool>, loader: &dyn SchemaLoader, exempt: &dyn Fn(usize) -> bool) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    // tables the script changes (shape or rows): the live database does not show the change
+    let mut changed: Vec<(String, String)> = Vec::new();
+    let mut created: Vec<(String, String)> = Vec::new();
     // exported fns run later, at a time the compiler cannot know, so only the script is counted
     for s in stmts.iter().filter(|s| s.export.is_none()) {
+        let is_write = !matches!(s.kind, ir::StmtKind::Select(_) | ir::StmtKind::Ddl(_)) || matches!(s.kind, ir::StmtKind::Ddl(ir::Ddl::Drop { .. } | ir::Ddl::Truncate { .. }));
+        let tables = s.tables();
+        let stale = tables.iter().find(|t| changed.iter().any(|(d, c)| *d == s.db && c == *t)).cloned();
+        // a table the script created holds only rows the script put there: nothing to count
+        let on_new = tables.iter().any(|t| created.iter().any(|(d, c)| *d == s.db && c == t));
+        if let ir::StmtKind::Ddl(d) = &s.kind {
+            if let ir::Ddl::CreateTable(t) = d {
+                created.push((s.db.clone(), t.name.clone()));
+            }
+            else if !matches!(d, ir::Ddl::AddIndex { .. }) {
+                changed.push((s.db.clone(), d.table().to_string()));
+            }
+        }
+        if on_new {
+            continue;
+        }
+        if let Some(t) = stale.filter(|_| is_write) {
+            // the count would describe the database as it is now, not as the script leaves it
+            let guarded = !exempt(s.item) && !thresholds.is_empty();
+            let severity = if guarded { Severity::Warning } else { Severity::Info };
+            let mut d = Diagnostic::named(severity, "impact", "the rows this statement affects cannot be counted")
+                .primary(s.span.clone(), format!("`{t}` is changed earlier in this script"))
+                .note("counts are taken on the database as it is now, before the script runs");
+            if guarded {
+                d = d.help("the `#warn` / `#deny` thresholds cannot be checked for it; run the earlier changes first, or exempt it with `#allow(impact, \"<why>\")`");
+            }
+            d.item = Some(s.item);
+            out.push(d);
+            continue;
+        }
         let Some((dialect, conn)) = dbs.iter().find(|(n, _, _)| *n == s.db).map(|(_, d, c)| (d.as_str(), c.as_str())) else { continue };
         // on by default for local SQLite files; servers are only queried when asked to
         let enabled = explicit.unwrap_or(dialect == "sqlite");
@@ -412,7 +484,9 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             ir::StmtKind::Update(u) => ("update", u.table.as_str()),
             ir::StmtKind::Delete(d) => ("delete", d.table.as_str()),
             ir::StmtKind::Insert(i) => ("insert", i.table.as_str()),
-            ir::StmtKind::Select(_) => continue,
+            ir::StmtKind::Ddl(ir::Ddl::Drop { table }) => ("drop", table.as_str()),
+            ir::StmtKind::Ddl(ir::Ddl::Truncate { table }) => ("truncate", table.as_str()),
+            ir::StmtKind::Ddl(_) | ir::StmtKind::Select(_) => continue,
         };
         let counts = loader.count(dialect, conn, &count_sql).and_then(|n| loader.count(dialect, conn, &total_sql).map(|t| (n, t)));
         let (rows, total) = match counts {
@@ -427,6 +501,8 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
         let plural = if rows == 1 { "" } else { "s" };
         let message = match verb {
             "insert" => format!("this insert adds {rows} row{plural} to `{table}`"),
+            "drop" => format!("dropping `{table}` deletes its {rows} row{plural}"),
+            "truncate" => format!("this truncate deletes all {rows} row{plural} of `{table}`"),
             v => format!("this {v} affects {rows} row{plural} of `{table}`"),
         };
         let ratio = if total > 0 { rows as f64 / total as f64 } else { 0.0 };
@@ -446,7 +522,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             d = d.note(format!("exceeds `{c}`"));
         }
         if severity != Severity::Info {
-            d = d.help("narrow the `.where(...)`, or raise the threshold if this is intended");
+            d = d.help(if matches!(verb, "drop" | "truncate") { "raise the threshold, or exempt this statement with `#allow(impact, \"<why>\")`, if this is intended" } else { "narrow the `.where(...)`, or raise the threshold if this is intended" });
         }
         d.item = Some(s.item);
         out.push(d);

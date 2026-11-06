@@ -27,17 +27,25 @@ struct Stmt {
     params: Vec<String>,
 }
 
-/// Splits a generated `.sql` file into statements. Every statement is on one line; an exported
-/// function's statement is preceded by `-- name:` and, if it has parameters, `-- params:`.
+/// Splits a generated `.sql` file into statements. A statement ends with the line that ends in
+/// `;` (`CREATE TABLE` spans several lines); an exported function's statement is preceded by
+/// `-- name:` and, if it has parameters, `-- params:`.
 fn statements(sql: &str) -> Vec<Stmt> {
     let mut out = Vec::new();
     let mut params = Vec::new();
+    let mut cur = String::new();
     for line in sql.lines() {
         if let Some(p) = line.strip_prefix("-- params: ") {
             // `?1 id i64, ?2 name String<120>?`: keep the type of each placeholder, in order
             params = p.split(", ").map(|one| one.split_whitespace().nth(2).expect("malformed params line").to_string()).collect();
         } else if !line.starts_with("--") && !line.trim().is_empty() {
-            out.push(Stmt { sql: line.to_string(), params: std::mem::take(&mut params) });
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(line);
+            if line.ends_with(';') {
+                out.push(Stmt { sql: std::mem::take(&mut cur), params: std::mem::take(&mut params) });
+            }
         }
     }
     out
@@ -115,7 +123,8 @@ fn examples_compile_and_run() {
             }
         };
         let ro = Connection::open_with_flags(chinook(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let writes = stmts.iter().any(|s| !ro.prepare(&s.sql).unwrap_or_else(|e| panic!("{file}: bad SQL: {e}\n{}", s.sql)).readonly());
+        // a statement that cannot be prepared yet uses a table the file creates: it writes
+        let writes = stmts.iter().any(|s| ro.prepare(&s.sql).map(|st| !st.readonly()).unwrap_or(true));
         if writes {
             let n = COPY.fetch_add(1, Ordering::SeqCst);
             let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("examples_{}_{n}.sqlite", std::process::id()));

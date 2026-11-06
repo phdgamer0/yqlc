@@ -70,6 +70,12 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0345" => "An aggregate inside a subquery must aggregate a column of that subquery. `max(a.AlbumId)` where `a` is the enclosing query's row would be computed by the enclosing query in SQL, silently turning it into an aggregate query.",
         "E0501" => "The schema of a database could not be read at compile time. For sqlite, the path is resolved relative to the .yql file and the file must exist; it is opened read-only.",
         "E0502" => "A column's declared type has no YQL equivalent (see docs/SPEC.md §7). Select other columns explicitly.",
+        "E0346" => "A name is already taken: a table that already exists in the database (SQLite ignores letter case in names), a column defined twice, an index on columns that already have one.\n\n    Music.create table Genre { id: i64 @pk @auto }!;   -- Genre exists already\n\nTo change an existing table, use `.add_column(...)`, `.rename_column(...)` or `.drop_column(...)`.",
+        "E0347" => "A column or table definition is invalid.\n\n    Music.create table Tag {\n        id:    i64 @pk @auto,             -- the database fills it in\n        name:  String<40> @unique,\n        owner: i64? @ref(Music.Customer.CustomerId) @on_delete(set_null),\n        added: DateTime = now(),\n        @index(owner),\n    }!;\n\nColumn attributes: `@pk`, `@auto` (an `i64 @pk`), `@unique`, `@ref(Db.Table.Col)` (a primary key or unique column), `@on_delete(...)` / `@on_update(...)` (`cascade`, `restrict`, `set_null`, `no_action`). Table attributes: `@pk(a, b)`, `@unique(a, b)`, `@index(a, b)`.\nDefaults are constants of the column's type, or `now()` (DateTime) / `today()` (Date).\nSQLite cannot add a primary-key or unique column to an existing table, nor a NOT NULL column without a default, and it has no 32-bit integer columns (use `i64`).",
+        "E0348" => "A column or table cannot be dropped (or a table truncated) because something depends on it: it is (part of) the primary key, a unique key, an index or a foreign key, or it is the table's only column; or other tables refer to it, so their rows would point at rows that no longer exist. Remove what depends on it first. A table can be truncated after the tables that refer to it were truncated earlier in the file, or when their references delete along (`@on_delete(cascade)` / `set_null`).",
+        "E0350" => "A `let` or a view was checked against a table that a later schema change in the same file altered (a renamed or dropped column, a dropped table). Its SQL would still use the old shape.\n\n    let g = Music.Genre.all_rows().select(.Name);\n    Music.Genre.rename_column(.Name, \"Title\")!;\n    g.all_rows().all_cols()!;          -- E0350\n\nDefine the `let` after the change. For a view, run the schema changes first: the view's new columns are then read from the database.",
+        "E0349" => "Schema changes (`create table`, `.add_column(...)`, `.drop()` …) are statements of the script. They cannot be the body of an exported fn, which the application runs many times as a prepared statement, and they cannot be used as values.",
+        "E0504" => "SQLite rejected a schema change. yqlc copies the database's schema (without any rows) into memory and runs the file's schema changes there, in order, so mistakes that only SQLite knows about (a view or trigger using a dropped column, a duplicate index name, …) are found at compile time. The database itself is never changed.",
         "E0503" => "`.join(T)` without a condition uses the foreign key between T and the query. There must be exactly one; otherwise give the condition:\n\n    M.Employee.join(M.Employee, (e, m) => e.ReportsTo == m.EmployeeId)",
         "E0999" => "Internal compiler error: a statement produced neither SQL nor an error. This is a bug in yqlc; please report it with the source file.",
         "E0701" => "`#allow(lint, \"reason\")` requires a reason. Reasons are recorded so reviewers can audit silenced lints.",
@@ -103,7 +109,7 @@ mod tests {
 
     #[test]
     fn planned_lints_are_exactly_the_ones_never_emitted() {
-        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("lib.rs")].concat();
+        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("lib.rs")].concat();
         for l in crate::diag::ALL_LINTS {
             // `impact` is reported by the threshold check, not as a lint diagnostic
             let emitted = *l == crate::diag::Lint::Impact || sources.contains(&format!("Lint::{l:?},")) || sources.contains(&format!("Lint::{l:?})"));
@@ -114,7 +120,7 @@ mod tests {
 
     #[test]
     fn every_emitted_code_is_explained() {
-        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("lib.rs")];
+        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("lib.rs")];
         let mut missing = Vec::new();
         for src in sources {
             let mut rest = src;

@@ -240,7 +240,6 @@ impl Lint {
                 | Lint::OrderByInSubquery
                 | Lint::Tautology
                 | Lint::LikeParam
-                | Lint::DropInScript
                 | Lint::RawSql
                 | Lint::UnusedType
                 | Lint::MagicNumber

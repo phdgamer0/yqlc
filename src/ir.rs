@@ -239,6 +239,105 @@ pub enum StmtKind {
     Insert(Insert),
     Update(Update),
     Delete(Delete),
+    Ddl(Ddl),
+}
+
+/// A schema change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ddl {
+    CreateTable(TableSpec),
+    AddColumn { table: String, col: ColumnSpec },
+    RenameColumn { table: String, from: String, to: String },
+    DropColumn { table: String, column: String },
+    AddIndex { table: String, name: String, cols: Vec<String> },
+    Drop { table: String },
+    Truncate { table: String },
+}
+
+impl Ddl {
+    /// The table the change applies to.
+    pub fn table(&self) -> &str {
+        match self {
+            Ddl::CreateTable(t) => &t.name,
+            Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } => table,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSpec {
+    pub name: String,
+    pub columns: Vec<ColumnSpec>,
+    /// A composite primary key (`@pk(a, b)`); a single-column key is on its column.
+    pub pk: Vec<String>,
+    /// `@unique(a, b)` constraints.
+    pub uniques: Vec<Vec<String>>,
+    /// `@index(a, b)`: (index name, columns).
+    pub indexes: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSpec {
+    pub name: String,
+    pub ty: Ty,
+    pub pk: bool,
+    /// `@pk @auto`: SQLite's rowid alias, filled in on insert.
+    pub auto: bool,
+    pub unique: bool,
+    pub default: Option<DefaultValue>,
+    pub refs: Option<ForeignRef>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DefaultValue {
+    /// A constant of the column's type.
+    Value(TExpr),
+    /// `now()`
+    CurrentTimestamp,
+    /// `today()`
+    CurrentDate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignRef {
+    pub table: String,
+    pub column: String,
+    pub on_delete: Option<FkAction>,
+    pub on_update: Option<FkAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FkAction {
+    Cascade,
+    Restrict,
+    SetNull,
+    NoAction,
+}
+
+impl FkAction {
+    pub fn from_name(s: &str) -> Option<FkAction> {
+        Some(match s {
+            "cascade" => FkAction::Cascade,
+            "restrict" => FkAction::Restrict,
+            "set_null" => FkAction::SetNull,
+            "no_action" => FkAction::NoAction,
+            _ => return None,
+        })
+    }
+
+    pub fn sql(self) -> &'static str {
+        match self {
+            FkAction::Cascade => "CASCADE",
+            FkAction::Restrict => "RESTRICT",
+            FkAction::SetNull => "SET NULL",
+            FkAction::NoAction => "NO ACTION",
+        }
+    }
+}
+
+/// The name yqlc gives an index: `Track_Name_AlbumId_idx`.
+pub fn index_name(table: &str, cols: &[String]) -> String {
+    format!("{table}_{}_idx", cols.join("_"))
 }
 
 impl Select {
@@ -275,6 +374,19 @@ impl Select {
         }
     }
 
+    /// Every table (or `let`) this select reads: its sources, compound parts and subqueries.
+    pub fn tables(&self) -> Vec<String> {
+        let mut out = vec![self.from.table.clone()];
+        out.extend(self.joins.iter().map(|j| j.source.table.clone()));
+        for (_, part) in &self.compound {
+            out.extend(part.tables());
+        }
+        for e in self.exprs() {
+            e.subquery_tables(&mut out);
+        }
+        out
+    }
+
     /// Every expression of this select and its compound parts (not of nested subqueries).
     pub fn exprs(&self) -> Vec<&TExpr> {
         let mut v: Vec<&TExpr> = Vec::new();
@@ -301,6 +413,7 @@ impl StmtKind {
             StmtKind::Insert(i) => &i.returning,
             StmtKind::Update(u) => &u.returning,
             StmtKind::Delete(d) => &d.returning,
+            StmtKind::Ddl(_) => &[],
         }
     }
 
@@ -332,6 +445,19 @@ impl StmtKind {
                 let mut v: Vec<&mut TExpr> = d.wheres.iter_mut().collect();
                 v.extend(d.returning.iter_mut().map(|c| &mut c.expr));
                 v
+            }
+            StmtKind::Ddl(d) => {
+                let cols: Vec<&mut ColumnSpec> = match d {
+                    Ddl::CreateTable(t) => t.columns.iter_mut().collect(),
+                    Ddl::AddColumn { col, .. } => vec![col],
+                    _ => Vec::new(),
+                };
+                cols.into_iter()
+                    .filter_map(|c| match &mut c.default {
+                        Some(DefaultValue::Value(e)) => Some(e),
+                        _ => None,
+                    })
+                    .collect()
             }
         }
     }
@@ -367,6 +493,16 @@ impl TExpr {
             TKind::Case { scrutinee, whens, otherwise } => scrutinee.iter().map(|b| &**b).chain(whens.iter().flat_map(|(w, t)| [w, t])).chain(otherwise.iter().map(|b| &**b)).collect(),
             TKind::InSubquery { expr, .. } => vec![expr],
             _ => Vec::new(),
+        }
+    }
+
+    /// The tables read by the subqueries in this tree.
+    pub fn subquery_tables(&self, out: &mut Vec<String>) {
+        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &self.kind {
+            out.extend(select.tables());
+        }
+        for c in self.children() {
+            c.subquery_tables(out);
         }
     }
 
@@ -526,4 +662,33 @@ impl TExpr {
 fn is_negation_of(a: &TExpr, b: &TExpr) -> bool {
     let neg = |x: &TExpr, y: &TExpr| matches!(&x.kind, TKind::Unary { op: UnOp::Not, expr } if expr.same(y));
     neg(a, b) || neg(b, a)
+}
+
+impl Stmt {
+    /// Every table (or `let`) the statement reads or writes, including its CTEs' tables.
+    pub fn tables(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in &self.ctes {
+            out.extend(c.select.tables());
+        }
+        match &self.kind {
+            StmtKind::Select(s) => out.extend(s.tables()),
+            StmtKind::Insert(i) => {
+                out.push(i.table.clone());
+                if let InsertSource::Query(q) = &i.source {
+                    out.extend(q.tables());
+                }
+            }
+            StmtKind::Update(u) => out.push(u.table.clone()),
+            StmtKind::Delete(d) => out.push(d.table.clone()),
+            StmtKind::Ddl(d) => out.push(d.table().to_string()),
+        }
+        let mut kind = self.kind.clone();
+        for e in kind.exprs_mut() {
+            e.subquery_tables(&mut out);
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
 }

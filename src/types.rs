@@ -129,6 +129,29 @@ pub fn map_sqlite_type(decl: &str) -> Base {
     }
 }
 
+/// The declared SQLite type of a column; introspection maps it back to the same YQL type.
+/// `rowid` is `@pk @auto` (`INTEGER PRIMARY KEY`); any other single-column `i64` key is declared
+/// `BIGINT`, because SQLite would make an `INTEGER PRIMARY KEY` fill itself in.
+pub fn sqlite_decl(base: &Base, rowid: bool, pk: bool) -> Option<String> {
+    Some(match base {
+        Base::I64 if rowid => "INTEGER".to_string(),
+        Base::I64 if pk => "BIGINT".to_string(),
+        Base::I64 => "INTEGER".to_string(),
+        Base::F64 => "REAL".to_string(),
+        Base::Decimal => "NUMERIC".to_string(),
+        Base::Bool => "BOOLEAN".to_string(),
+        Base::Str(Some(n)) => format!("VARCHAR({n})"),
+        Base::Str(None) => "TEXT".to_string(),
+        Base::Date => "DATE".to_string(),
+        Base::Time => "TIME".to_string(),
+        Base::DateTime => "DATETIME".to_string(),
+        Base::Bytes => "BLOB".to_string(),
+        Base::Uuid => "UUID".to_string(),
+        Base::Json => "JSON".to_string(),
+        Base::I32 | Base::Unmappable(_) | Base::Error => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +166,21 @@ mod tests {
         assert_eq!(map_sqlite_type("TEXT"), Base::Str(None));
         assert_eq!(map_sqlite_type(""), Base::Unmappable(String::new()));
         assert_eq!(map_sqlite_type("GEOMETRY"), Base::Unmappable("GEOMETRY".into()));
+    }
+
+    #[test]
+    fn declared_types_read_back_as_the_same_type() {
+        let bases = [Base::I64, Base::F64, Base::Decimal, Base::Bool, Base::Str(Some(120)), Base::Str(None), Base::Date, Base::Time, Base::DateTime, Base::Bytes, Base::Uuid, Base::Json];
+        for b in bases {
+            for (rowid, pk) in [(false, false), (true, true), (false, true)] {
+                if rowid && b != Base::I64 {
+                    continue;
+                }
+                let decl = sqlite_decl(&b, rowid, pk).unwrap();
+                assert_eq!(map_sqlite_type(&decl), b, "{decl}");
+            }
+        }
+        assert_eq!(sqlite_decl(&Base::I32, false, false), None);
     }
 
     #[test]

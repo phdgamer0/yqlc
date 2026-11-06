@@ -43,7 +43,7 @@ pub fn optimize(stmts: &mut [Stmt], level: u8) -> Log {
             // Filters of writes are only de-duplicated: a write never loses a filter.
             StmtKind::Update(u) => dedupe(&mut u.wheres, &mut log),
             StmtKind::Delete(d) => dedupe(&mut d.wheres, &mut log),
-            StmtKind::Insert(_) => {}
+            StmtKind::Insert(_) | StmtKind::Ddl(_) => {}
         }
     }
     log.sort_by_key(|(s, _)| (s.start, s.end));

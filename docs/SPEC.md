@@ -474,7 +474,7 @@ Music.create table Playlist2 {
 }!;
 ```
 - Column attributes: `@pk`, `@auto`, `@unique`, `@ref(DB.Table.Col)`, `@on_delete(cascade|restrict|set_null|no_action)`,
-  `@on_update(...)`. Defaults use `= expr`.
+  `@on_update(...)`. Defaults use `= expr` (a constant, or `now()` / `today()`). Details in §20.
 - Table-level attributes: `@index(cols…)`, `@unique(cols…)`, `@pk(cols…)` (composite).
 
 ### Alter / drop
@@ -731,9 +731,9 @@ Rules:
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
 | E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on |
 | E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
-| E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join |
+| E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
 | E09xx | internal | E0999 a statement produced neither SQL nor an error (a compiler bug) |
 | E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name, E0703 item attribute with nothing after it |
@@ -1024,15 +1024,94 @@ These rules were not spelled out above and were fixed while implementing the SQL
   group, aggregate or use `.distinct()` (E0342). Termination is the query's responsibility.
 - Unused `let`s raise `unused_let`. A `let` that fails to check does not cause follow-on errors at its uses.
 
-## 20. Open questions
+## 20. Semantics decided during implementation (milestone 5: schema changes)
+
+- **Order.** Each fired schema change updates the compiler's schema model at its position: later
+  statements (and templates and aliases expanded later) see the change, earlier ones do not. A
+  dropped table's name is free again afterwards.
+- **Exported fns run after the script**, so their bodies are checked after every item, against the
+  schema the script leaves (names stay scoped as before: an exported fn sees the items above it).
+  A fn may use a table the script creates below it, and must use a renamed column's new name.
+  The output keeps source order.
+- **Stale definitions (E0350).** A `let` or a view that reads a table whose column is later renamed
+  or dropped, or that is later dropped, was checked against the old shape; using it after that
+  change is E0350 (also through other `let`s and views). A view's tables are every table name that
+  occurs as a word in its SQL (a safe superset). Adding a column or an index does not invalidate.
+- **Errors about removed names** (E0201 / E0202 for a name a schema change renamed or dropped)
+  point at that change.
+- **Names** compare like SQLite compares them, ignoring ASCII case: a table or column whose name
+  differs only in case from an existing one (or from a `let`) is E0346. Names starting with `sqlite_`
+  are reserved (E0347). New names follow the tokenizer's identifier rules (Unicode letters, digits, `_`).
+- **Introspection** normalizes foreign keys to the real table and column names (SQLite keeps
+  `REFERENCES parent` as written, in any case and possibly without a column). A unique index counts
+  as a key only with the default (`BINARY`) collation. A view that no longer compiles is left out of
+  the model instead of failing the build.
+- **`create table` on an existing table is E0346.** There is no `IF NOT EXISTS`: skipping a create
+  could leave a table with an older shape in place, and the compiler knows the live schema anyway.
+- **Types.** Each YQL type is declared so that introspection reads back the same type: `i64` →
+  `INTEGER` (`BIGINT` for a one-column primary key without `@auto`, so it is not a rowid alias),
+  `f64` → `REAL`, `Decimal` → `NUMERIC`, `bool` → `BOOLEAN`, `String<N>` → `VARCHAR(N)`, `String` → `TEXT`,
+  `Date`/`Time`/`DateTime` → `DATE`/`TIME`/`DATETIME`, `Bytes` → `BLOB`, `Uuid` → `UUID`, `Json` → `JSON`.
+  `i32` columns are E0347 on SQLite (fix: `i64`), because they would read back as `i64`.
+- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>` and
+  `CHECK (c IN (0, 1))` for `bool`. Columns are `NOT NULL` unless their type is `T?`.
+- **Keys.** One primary key per table: `@pk` on one column, or `@pk(a, b)` after the columns; key
+  columns cannot be nullable. `@auto` (only on an `i64 @pk`, not with a default) emits SQLite's
+  `INTEGER PRIMARY KEY` rowid alias, without `AUTOINCREMENT`; ids of deleted rows may be reused.
+  `@unique` on a primary key, a second index on the same columns (a key, a unique column, an
+  `@index` or `.add_index`) are errors.
+- **References.** `@ref(Db.Table.Col)` must name the same database (E0204), a table (not a view),
+  and a primary key or one-column unique key of the same type; for strings, the referenced length
+  must fit the column. A column may refer to its own table. `@on_delete` / `@on_update` take
+  `cascade | restrict | set_null | no_action`, need `@ref`, and `set_null` needs a nullable column.
+  SQLite enforces foreign keys only when a connection enables `PRAGMA foreign_keys`.
+- **Defaults** are constants of the column's type after folding (integer, Decimal, string `++` and
+  boolean constant expressions fold; `f64` arithmetic does not), `null` on nullable columns, or `now()` (`DateTime`, `CURRENT_TIMESTAMP`) and `today()` (`Date`, `CURRENT_DATE`),
+  which are allowed only as defaults for now.
+- **`.add_column(def)`** takes a column definition. SQLite's limits are compile errors (E0347): no
+  `@pk`/`@unique`, a NOT NULL column needs a default, no `now()`/`today()` default, and a `@ref`
+  column needs a NULL default.
+- **`.rename_column(.Old, "New")`**: the new name is a string literal shaped like an identifier.
+  The model renames the column in indexes, keys and every foreign key that points at it.
+- **`.drop_column(.Col)`** is E0348 for a key column, a unique, indexed or foreign-key column, a column
+  other tables refer to, and a table's only column. **`.add_index(.A, …)`** and `@index(A, …)` create
+  `Table_A_…_idx`, or `…_idx_2`, `_3` … when the name is taken (index and table names share one namespace).
+- **STRICT tables** only take `INTEGER`, `REAL`, `TEXT` and `BLOB` columns from `.add_column(...)`:
+  `i64`, `f64`, `String` and `Bytes` (E0347 otherwise). `String<0>` columns are E0347.
+- **`.drop()` and `.truncate()`** need `.all_rows()` (E0304) and cannot be filtered (E0332).
+  `.truncate()` emits `DELETE FROM`. A table other tables refer to cannot be dropped (E0348). It can
+  be truncated when every referring foreign key is `ON DELETE CASCADE` / `SET NULL`, or the referring
+  tables were truncated earlier in the file and nothing was inserted into them since; E0348 otherwise.
+- **Shape.** A schema change applies to a bare table: no joins, projections, filters, ordering or
+  limits before it (E0332), `.all_rows()` only before `.drop()`/`.truncate()` (E0306 otherwise), and
+  nothing after it. `create table` must be fired directly (E0349 as a value). Schema changes are
+  statements of the script or of `tx { }`; an exported fn cannot be one (E0349), and a `let`,
+  subquery or insert source cannot be one (E0312).
+- **`drop_in_script`** (warn): `.drop()`, `.truncate()` and `.drop_column(...)` outside `tx { }`.
+- **Validation by SQLite.** After checking, the schema changes of each database are run in order on
+  an in-memory database built from the live schema (`sqlite_schema`), without rows and with
+  foreign keys on (shadow tables of virtual tables are left to their virtual table). A rejected
+  change is E0504, and later changes are not tried. After each change every view is compiled, and every
+  trigger by preparing (not running) a statement of its own event on its table. A view or trigger that
+  is broken after the **last** change is E0504 at the change that broke it; one that a later change
+  repairs (drop and recreate) is fine, and one broken before the file is not blamed on it. If the
+  schema cannot be copied, an `info[ddl]` says so.
+- **Impact.** `.drop()` and `.truncate()` are counted like deletes (and against thresholds). Counts
+  are taken on the database as it is before the script. A write that reads or writes a table the
+  script changed earlier (anything but `.add_index`) is therefore not counted: an `info[impact]`
+  says so, and a **warning** when `#warn` / `#deny` thresholds are set (they cannot be checked;
+  `#allow(impact, "reason")` exempts it). Writes to tables the script created are not counted
+  and need no note: such a table holds only rows the script put there.
+
+## 21. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 21. Implementation notes
+## 22. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split
-  `>=` when it closes a generic argument list (needed once DDL defaults are implemented).
+  `>=` when it closes a generic argument list (`eat_assign` does this for fn bodies and defaults).
 - Milestone 1 (done): SQLite only. Directives, `alias`, fired SELECT queries with
   `where/select/all_rows/all_cols/order_by/limit/offset/distinct/first`, the scalar operators and methods listed in §8,
   casts, `abs`, all literals, lint attributes, rustc-style and JSON diagnostics, `yqlc explain`, -O0/-O1.
@@ -1044,6 +1123,8 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   data-safety lints `plaintext_secret`, `update_pk` and `delete_without_returning_in_tx`.
 - Milestone 4 (done): `if` / `match`, correlated subqueries (`.exists()`, `.in(query)`), set
   operations, `let` and `let rec` CTEs.
+- Milestone 5 (done): schema changes (§10, §20) with CHECK-enforced types, the schema model updated
+  in order, and validation of every change by SQLite on an empty copy of the schema.
 - Everything else in this spec currently reports E0110 "not supported yet". In particular: `type`,
-  `let` inside fns, scalar subqueries, window functions, `raw`, date functions, DDL, `use`, and the
-  other dialects.
+  `let` inside fns, scalar subqueries, window functions, `raw`, date functions (except `now()` /
+  `today()` as defaults), `use`, and the other dialects.

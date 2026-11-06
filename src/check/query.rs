@@ -11,8 +11,8 @@ pub(super) struct QState {
     pub(super) source_span: Span,
     /// Set when the query comes from an alias or fn whose body already applied methods.
     pub(super) via_alias: Option<String>,
-    all_rows: Option<Span>,
-    first_where: Option<Span>,
+    pub(super) all_rows: Option<Span>,
+    pub(super) first_where: Option<Span>,
     wheres: Vec<TExpr>,
     group: Option<(Vec<TExpr>, Span)>,
     having: Vec<(TExpr, Span)>,
@@ -40,14 +40,17 @@ pub(super) enum Dml {
     Insert { cols: Vec<String>, source: InsertSource },
     Update(Vec<(String, TExpr)>),
     Delete,
+    /// A schema change (checked in `ddl.rs`).
+    Ddl(Ddl),
 }
 
 impl Dml {
-    fn verb(&self) -> &'static str {
+    pub(super) fn verb(&self) -> &'static str {
         match self {
             Dml::Insert { .. } => "insert",
             Dml::Update(_) => "update",
             Dml::Delete => "delete",
+            Dml::Ddl(d) => Dml::ddl_verb(d),
         }
     }
 }
@@ -86,7 +89,11 @@ impl QState {
     }
 
     /// Clauses that cannot be combined with an update or delete.
-    fn read_only_clause(&self) -> Option<(&'static str, Span)> {
+    pub(super) fn has_compound(&self) -> bool {
+        self.compound.is_some()
+    }
+
+    pub(super) fn read_only_clause(&self) -> Option<(&'static str, Span)> {
         Self::earliest(vec![
             ("join", self.joins.first().map(|j| j.2.clone())),
             ("group_by", self.group.as_ref().map(|g| g.1.clone())),
@@ -326,19 +333,14 @@ impl<'p> Checker<'p, '_> {
     pub(super) fn query_method(&mut self, mut q: QState, name: &Ident, args: &'p [Arg], call: &Span) -> Val {
         let m = name.name.as_str();
         if !QUERY_METHODS.contains(&m) {
-            if FUTURE_QUERY_METHODS.contains(&m) {
-                self.emit(Diagnostic::error("E0110", format!("`.{m}()` is not supported yet")).primary(name.span.clone(), "planned for a later milestone"));
+            let mut d = Diagnostic::error("E0206", format!("queries have no method `{m}`")).primary(name.span.clone(), "unknown method");
+            if let Some(s) = did_you_mean(m, QUERY_METHODS.iter().copied()) {
+                d = d.suggest(format!("did you mean `.{s}()`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
             }
-            else {
-                let mut d = Diagnostic::error("E0206", format!("queries have no method `{m}`")).primary(name.span.clone(), "unknown method");
-                if let Some(s) = did_you_mean(m, QUERY_METHODS.iter().copied()) {
-                    d = d.suggest(format!("did you mean `.{s}()`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
-                }
-                else if SCALAR_METHODS.contains(&m) {
-                    d = d.help(format!("`.{m}()` works on values; use it on a column, e.g. `.where(.Name.{m}(...))`"));
-                }
-                self.emit(d);
+            else if SCALAR_METHODS.contains(&m) {
+                d = d.help(format!("`.{m}()` works on values; use it on a column, e.g. `.where(.Name.{m}(...))`"));
             }
+            self.emit(d);
             return Val::Error;
         }
         if !matches!(m, "select" | "returning") && !self.no_as(name, args) {
@@ -360,13 +362,19 @@ impl<'p> Checker<'p, '_> {
                 "update" | "ignore" => q.conflict.is_some() && q.conflict_action.is_none(),
                 _ => false,
             };
+            let allowed = allowed && !matches!(dml, Dml::Ddl(_));
             if !allowed {
                 let verb = dml.verb();
+                let note = match dml {
+                    Dml::Insert { .. } => "after `.insert(...)` only `.on_conflict(...)`, `.update(...)` / `.ignore()` and `.returning(...)` may follow",
+                    Dml::Ddl(_) => "nothing may follow a schema change",
+                    _ => "after an update or delete only `.returning(...)` may follow",
+                };
                 self.emit(
                     Diagnostic::error("E0332", format!("`.{m}()` cannot follow `.{verb}()`"))
                         .primary(call.clone(), "not allowed here")
                         .secondary(dspan.clone(), format!("the `.{verb}()`"))
-                        .note(if verb == "insert" { "after `.insert(...)` only `.on_conflict(...)`, `.update(...)` / `.ignore()` and `.returning(...)` may follow" } else { "after an update or delete only `.returning(...)` may follow" }),
+                        .note(note),
                 );
                 return Val::Error;
             }
@@ -406,6 +414,14 @@ impl<'p> Checker<'p, '_> {
             "returning" => self.m_returning(&mut q, name, args, call),
             "on_conflict" => self.m_on_conflict(&mut q, name, args, call),
             "ignore" => self.m_ignore(&mut q, name, args, call),
+            "drop" | "truncate" => self.m_drop_or_truncate(&mut q, name, args, call),
+            "rename_column" => self.m_rename_column(&mut q, name, args, call),
+            "drop_column" => self.m_drop_column(&mut q, name, args, call),
+            "add_index" => self.m_add_index(&mut q, name, args, call),
+            "add_column" => {
+                self.emit(Diagnostic::error("E0347", "expected a column definition").primary(call.clone(), "write `.add_column(name: T = default)`"));
+                false
+            }
             _ => unreachable!("checked against QUERY_METHODS"),
         };
         q.correlated |= self.outer_hits > hits;
@@ -539,6 +555,7 @@ impl<'p> Checker<'p, '_> {
             unique_keys: Vec::new(),
             is_view: true,
             is_cte: false,
+            ..Default::default()
         });
         q.sources = vec![Source { name: String::new(), alias: String::new(), table, nullable: false }];
         q.joins.clear();
@@ -943,7 +960,7 @@ impl<'p> Checker<'p, '_> {
     // ----- writes -----------------------------------------------------------------------------
 
     /// Views can be read but not written.
-    fn writable(&mut self, q: &QState, call: &Span, verb: &str) -> bool {
+    pub(super) fn writable(&mut self, q: &QState, call: &Span, verb: &str) -> bool {
         if q.sources[0].table.is_view {
             let what = if q.sources[0].table.is_cte { "a `let`" } else { "a view" };
             self.emit(
@@ -1594,6 +1611,9 @@ impl<'p> Checker<'p, '_> {
 
     /// Checks a fired statement. Returns its database, its IR and whether it yields at most one row.
     pub(super) fn fire(&mut self, expr: &'p Expr, bang: &Span) -> Option<(String, StmtKind, bool)> {
+        if let ExprKind::CreateTable(ct) = &expr.kind {
+            return self.create_table(ct);
+        }
         let v = self.expr(expr, None);
         let q = match v {
             Val::Query(q) => *q,
@@ -1619,8 +1639,8 @@ impl<'p> Checker<'p, '_> {
         let table = q.table_name().to_string();
         let returning = q.returning.clone().map(|r| r.0).unwrap_or_default();
         let is_update = matches!(dml, Dml::Update(_));
-        let _ = dspan;
         match dml {
+            Dml::Ddl(d) => self.finish_ddl(q, d, dspan),
             Dml::Insert { cols, source } => {
                 if let (Some((_, cs)), None) = (&q.conflict, &q.conflict_action) {
                     self.emit(
@@ -1630,13 +1650,15 @@ impl<'p> Checker<'p, '_> {
                     );
                     return None;
                 }
+                // the table has rows again: a truncate before this no longer clears the way
+                self.emptied.retain(|(d, t)| !(*d == q.db && *t == table));
                 let one = matches!(&source, InsertSource::Values(rows) if rows.len() == 1) && !returning.is_empty();
                 let conflict = q.conflict.zip(q.conflict_action).map(|((target, _), (action, _))| Conflict { target, action });
                 Some((StmtKind::Insert(Insert { table, cols, source, conflict, returning }), one))
             }
             Dml::Update(_) | Dml::Delete if q.first_where.is_none() && q.all_rows.is_none() => {
                 let (verb, every) = if is_update { ("an update", "this updates every row of") } else { ("a delete", "this deletes every row of") };
-                self.missing_all_rows(&q, verb, every);
+                self.missing_all_rows(&q, verb, every, true);
                 None
             }
             Dml::Update(sets) => Some((StmtKind::Update(Update { table, sets, wheres: q.wheres, returning }), false)),
@@ -1644,25 +1666,35 @@ impl<'p> Checker<'p, '_> {
         }
     }
 
-    fn missing_all_rows(&mut self, q: &QState, what: &str, every: &str) {
+    /// `filterable`: suggest `.where(...)` as the alternative (not for drop / truncate).
+    pub(super) fn missing_all_rows(&mut self, q: &QState, what: &str, every: &str, filterable: bool) {
         let at = q.source_span.end;
         let mut d = Diagnostic::error("E0304", format!("{what} without a filter needs `.all_rows()`"))
             .primary(q.source_span.clone(), format!("{every} `{}`", q.table_name()))
             .note("reading, updating or deleting a whole table must be explicit");
         d = match &q.via_alias {
-            None => d
-                .suggest("if you really mean every row, say so", at..at, ".all_rows()", Applicability::MachineApplicable)
-                .suggest("or add a filter", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
-            Some(a) => d
-                .help(format!("`{a}` already applies methods, so `.all_rows()` must go directly after the table inside it"))
-                .suggest("or add a filter here", at..at, ".where(<condition>)", Applicability::HasPlaceholders),
+            None => d.suggest("if you really mean every row, say so", at..at, ".all_rows()", Applicability::MachineApplicable),
+            Some(a) => d.help(format!("`{a}` already applies methods, so `.all_rows()` must go directly after the table inside it")),
         };
+        if filterable {
+            let msg = if q.via_alias.is_some() { "or add a filter here" } else { "or add a filter" };
+            d = d.suggest(msg, at..at, ".where(<condition>)", Applicability::HasPlaceholders);
+        }
         self.emit(d);
     }
 
     /// The checks a SELECT needs before it can run: safety markers, grouping, ordering rules.
     /// `cols_at` is where a missing `.all_cols()` would be inserted.
     pub(super) fn finish_select(&mut self, q: QState, expr_span: &Span, cols_at: usize, implicit_cols: bool) -> Option<Select> {
+        // a query used for its rows (a subquery, a `let`, an insert's source) must only read
+        if let Some((dml, dspan)) = &q.dml {
+            self.emit(
+                Diagnostic::error("E0312", "expected a query that reads rows")
+                    .primary(expr_span.clone(), "this query writes")
+                    .secondary(dspan.clone(), format!("the `.{}()`", dml.verb())),
+            );
+            return None;
+        }
         if let Some((mut sel, _)) = q.compound {
             // each part was checked when it was combined; ordering and limits apply to the whole
             sel.order = q.order.map(|o| o.0).unwrap_or_default();
@@ -1674,7 +1706,7 @@ impl<'p> Checker<'p, '_> {
         let mut ok = true;
         if q.first_where.is_none() && q.all_rows.is_none() {
             ok = false;
-            self.missing_all_rows(&q, "a query", "this reads every row of");
+            self.missing_all_rows(&q, "a query", "this reads every row of", true);
         }
         if q.select.is_none() && q.all_cols.is_none() && !implicit_cols {
             ok = false;

@@ -39,6 +39,9 @@ impl Ctx {
                 }
                 ItemKind::Alias { name, value } => ctx.aliases.push((name.name.clone(), text(&value.span))),
                 ItemKind::Let { name, value, rec } => ctx.lets.push((name.name.clone(), format!("let {}{} = {}", if *rec { "rec " } else { "" }, name.name, text(&value.span)))),
+                // schema changes of the file, in order
+                ItemKind::Fire { expr, .. } | ItemKind::Bare { expr } => ctx.follow(expr),
+                ItemKind::Tx { stmts, .. } => stmts.iter().for_each(|(e, _)| ctx.follow(e)),
                 ItemKind::Fn(def) => {
                     let sig_end = def.ret.as_ref().map_or_else(|| def.params.last().map_or(def.name.span.end, |p| p.ty.span.end + 1), |r| r.span.end);
                     let sig = format!("fn {}", src.get(def.name.span.start..sig_end).unwrap_or(&def.name.name));
@@ -50,6 +53,54 @@ impl Ctx {
         ctx
     }
 
+    /// Applies a schema change of the file (`create table`, `.add_column(...)`, `.drop()`) to the
+    /// schemas, so later completions see it.
+    fn follow(&mut self, e: &crate::ast::Expr) {
+        use crate::ast::ExprKind;
+        // the `Db.Table` a method chain starts with
+        fn source(e: &crate::ast::Expr) -> Option<(&str, &str)> {
+            match &e.kind {
+                ExprKind::Member { recv, name } => match &recv.kind {
+                    ExprKind::Name(db) => Some((&db.name, &name.name)),
+                    _ => None,
+                },
+                ExprKind::Method { recv, .. } | ExprKind::AddColumn { recv, .. } => source(recv),
+                _ => None,
+            }
+        }
+        let (db, change) = match &e.kind {
+            ExprKind::CreateTable(ct) => match &ct.db.kind {
+                ExprKind::Name(db) => (db.name.as_str(), e),
+                _ => return,
+            },
+            ExprKind::AddColumn { .. } | ExprKind::Method { .. } => match source(e) {
+                Some((db, _)) => (db, e),
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(schema) = self.dbs.iter_mut().find(|d| d.name == db).and_then(|d| d.schema.as_mut()) else { return };
+        match &change.kind {
+            ExprKind::CreateTable(ct) => {
+                schema.tables.retain(|t| t.name != ct.name.name);
+                schema.tables.push(defined_table(ct));
+            }
+            ExprKind::AddColumn { col, .. } => {
+                let Some((_, table)) = source(change) else { return };
+                let defined = defined_table(&crate::ast::CreateTable { db: change.clone(), name: col.name.clone(), columns: vec![(**col).clone()], attrs: Vec::new(), head_span: 0..0 });
+                if let Some(t) = schema.tables.iter_mut().find(|t| t.name == table) {
+                    t.columns.extend(defined.columns);
+                }
+            }
+            ExprKind::Method { name, .. } if name.name == "drop" => {
+                if let Some((_, table)) = source(change) {
+                    schema.tables.retain(|t| t.name != table);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn db(&self, name: &str) -> Option<&DbInfo> {
         self.dbs.iter().find(|d| d.name == name)
     }
@@ -57,6 +108,37 @@ impl Ctx {
     fn table(&self, db: &str, table: &str) -> Option<&Table> {
         self.db(db)?.schema.as_ref()?.table(table)
     }
+}
+
+/// The table a `create table` defines, for completion and hover.
+fn defined_table(ct: &crate::ast::CreateTable) -> Table {
+    use crate::ast::TypeArg;
+    use crate::types::{Base, Ty};
+    let columns = ct
+        .columns
+        .iter()
+        .map(|c| {
+            let base = match (c.ty.path[0].name.as_str(), c.ty.args.first()) {
+                ("i32", _) => Base::I32,
+                ("i64", _) => Base::I64,
+                ("f64", _) => Base::F64,
+                ("Decimal", _) => Base::Decimal,
+                ("bool", _) => Base::Bool,
+                ("String", Some(TypeArg::Num(n, _))) => Base::Str(Some(*n)),
+                ("String", _) => Base::Str(None),
+                ("Date", _) => Base::Date,
+                ("Time", _) => Base::Time,
+                ("DateTime", _) => Base::DateTime,
+                ("Bytes", _) => Base::Bytes,
+                ("Uuid", _) => Base::Uuid,
+                ("Json", _) => Base::Json,
+                (other, _) => Base::Unmappable(other.to_string()),
+            };
+            let pk = c.attrs.iter().any(|a| a.name.name == "pk");
+            crate::schema::Column { name: c.name.name.clone(), ty: Ty { base, nullable: c.ty.nullable }, decl: String::new(), pk, has_default: c.default.is_some(), generated: false, rowid_alias: false }
+        })
+        .collect();
+    Table { name: ct.name.name.clone(), columns, ..Default::default() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +197,12 @@ const QUERY_METHODS: &[(&str, &str, &str, &str)] = &[
     ("intersect", "intersect(query)", "Rows in both queries.", "intersect(${1})"),
     ("except", "except(query)", "Rows of this query that are not in the other.", "except(${1})"),
     ("exists", "exists()", "`true` if the query has any row. Use it inside a condition.", "exists()"),
+    ("add_column", "add_column(name: T @attr = default)", "Adds a column to the table. A NOT NULL column needs a default.", "add_column(${1:name}: ${2:T})"),
+    ("rename_column", "rename_column(.Old, \"New\")", "Renames a column; indexes, foreign keys and views follow.", "rename_column(.${1}, \"${2}\")"),
+    ("drop_column", "drop_column(.Col)", "Removes a column and its data. Not allowed for keys, indexed columns and foreign keys.", "drop_column(.${1})"),
+    ("add_index", "add_index(.A, .B, …)", "Adds an index on the columns, named `Table_A_B_idx`.", "add_index(.${1})"),
+    ("drop", "drop()", "Drops the table with all its rows. Needs `.all_rows()` before it.", "drop()"),
+    ("truncate", "truncate()", "Deletes every row, keeping the table. Needs `.all_rows()` before it.", "truncate()"),
 ];
 
 const SCALAR_METHODS: &[(&str, &str, &str, &str)] = &[
@@ -369,6 +457,13 @@ pub fn complete(src: &str, offset: usize, ctx: &Ctx) -> Vec<Item> {
                 })
                 .collect();
             v.push(item("tx", Kind::Keyword, "Db.tx { … } — a transaction"));
+            v.push(Item {
+                label: "create table".into(),
+                kind: Kind::Keyword,
+                detail: "Db.create table Name { col: T, … }".into(),
+                doc: Some("Creates a table. Column attributes: `@pk`, `@auto`, `@unique`, `@ref(Db.Table.Col)`; table attributes: `@pk(a, b)`, `@unique(a, b)`, `@index(a, b)`.".into()),
+                snippet: Some("create table ${1:Name} {\n\tid: i64 @pk @auto,\n\t${2}\n}!;".into()),
+            });
             return v;
         }
         // `.Table.` inside a joined query -> that table's columns
@@ -551,6 +646,17 @@ mod tests {
         // template parameter of type Query<Track>: its columns
         let l = labels(&format!("{HEAD}fn f(q: Query<Track>) = q.where(.|"));
         assert!(l.contains(&"Milliseconds".to_string()), "{l:?}");
+        // a table the file creates, and its columns
+        let created = format!("{HEAD}Music.create table Tag {{ id: i64 @pk @auto, label: String<40> }}!;\n");
+        assert!(labels(&format!("{created}Music.|")).contains(&"Tag".to_string()));
+        assert!(labels(&format!("{created}Music.Tag.where(.|")).contains(&"label".to_string()));
+        // inside a transaction, and `.add_column` / `.drop()`
+        let tx = format!("{HEAD}Music.tx {{ Music.create table Tag {{ id: i64 @pk @auto }}!; }}\nMusic.Track.add_column(rating: i64? = null)!;\nMusic.tx {{ Music.Genre.all_rows().drop()!; }}\n");
+        let l = labels(&format!("{tx}Music.|"));
+        assert!(l.contains(&"Tag".to_string()) && !l.contains(&"Genre".to_string()), "{l:?}");
+        assert!(labels(&format!("{tx}Music.Track.where(.|")).contains(&"rating".to_string()));
+        // `Music.` offers `create table`
+        assert!(labels(&format!("{HEAD}Music.|")).contains(&"create table".to_string()));
     }
 
     fn hover_at(src: &str) -> Option<String> {

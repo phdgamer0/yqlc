@@ -102,6 +102,10 @@ fn random_input_never_panics() {
         "Music.tx {", "Music.Genre", "#warn rows > 10;\n", "#deny ratio > 0.5;\n", "#impact off;\n", "null", "Music.Genre.insert(Music.MediaType", "{ a: 1 }", "{}", " == { x: ", "#allow(impact, \"r\")\n",
         "if ", " else ", " else if ", "match ", " => ", "_ => ", "let x = ", "let rec c = ", "x", "c", ".exists()", ".in(Music.Album.where(", ".union(", ".union_all(",
         ".intersect(", ".except(", "Music.Genre.where(.GenreId < 3).select(.Name)", "a => Music.Track.where(t => t.AlbumId == a.AlbumId)", "true =>", "false =>",
+        "Music.create table T {", "Music.create table Genre {", "id: i64 @pk @auto", "n: String<5> = \"ab\"", "d: DateTime = now()", "t: Date = today()",
+        "@index(n)", "@unique(id, n)", "@pk(id)", "@ref(Music.Genre.GenreId)", "@ref(Music.T.id)", "@on_delete(cascade)", "@on_update(set_null)", "@bogus",
+        ".add_column(r: i64? = null)", ".add_column(", ".rename_column(.Name, \"X\")", ".drop_column(.Bytes)", ".add_index(.Name, .AlbumId)", ".drop()",
+        ".truncate()", "Music.T", ".id", ".n", "@", "@pk", "@auto", "@unique", "T", "b: bool = true",
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for _ in 0..6000 {

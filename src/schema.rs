@@ -21,9 +21,12 @@ pub struct ForeignKey {
     pub from: Vec<String>,
     pub table: String,
     pub to: Vec<String>,
+    /// `ON DELETE CASCADE` / `SET NULL` / `SET DEFAULT`: deleting the referenced rows also
+    /// deletes or detaches the referring ones, so the reference cannot dangle.
+    pub follows_deletes: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Table {
     pub name: String,
     pub columns: Vec<Column>,
@@ -36,6 +39,13 @@ pub struct Table {
     pub is_view: bool,
     /// A `let` (CTE) of the program, not a table of the database.
     pub is_cte: bool,
+    /// Names of the table's indexes. Index names are unique per database.
+    pub index_names: Vec<String>,
+    /// A `STRICT` table: only `INTEGER`, `REAL`, `TEXT`, `BLOB` and `ANY` columns.
+    pub strict: bool,
+    /// For a view: the tables (and views) it may read. A superset: every name of the database
+    /// that occurs as a word in its SQL.
+    pub view_reads: Vec<String>,
 }
 
 impl Table {
@@ -63,6 +73,95 @@ fn quote_ident(s: &str) -> String {
 /// or modified by the compiler.
 pub fn introspect_sqlite(path: &Path) -> Result<Schema, String> {
     introspect_conn(&open_read_only(path)?)
+}
+
+/// Runs schema changes on an in-memory database that has the same schema as `path` but no rows,
+/// with foreign keys enforced. Per statement, a message if it fails: SQLite rejecting a change
+/// stops the run, and a view or trigger that the changes break, and that is still broken after the
+/// last change, is reported at the change that broke it.
+pub fn validate_ddl_sqlite(path: &Path, stmts: &[String]) -> Result<Vec<Option<String>>, String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    let src = open_read_only(path)?;
+    // the shadow tables of virtual tables (FTS5's `F_data`, …) are made by the virtual table itself
+    let shadow_tables: Vec<String> = column_strings(&src, "SELECT name FROM pragma_table_list WHERE type = 'shadow'").unwrap_or_default();
+    let mut st = src.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid").map_err(err)?;
+    let schema: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    let shadow = Connection::open_in_memory().map_err(err)?;
+    for (name, sql) in schema.iter().filter(|(n, _)| !shadow_tables.contains(n)) {
+        shadow.execute_batch(sql).map_err(|e| format!("cannot copy the schema: `{name}`: {e}"))?;
+    }
+    shadow.execute_batch("PRAGMA foreign_keys = ON;").map_err(err)?;
+    let before: Vec<String> = broken_objects(&shadow)?.into_iter().map(|(k, _, _)| k).collect();
+    let mut out: Vec<Option<String>> = Vec::new();
+    // object -> (statement that broke it, description, SQLite's error)
+    let mut broke_at: Vec<(String, usize, String, String)> = Vec::new();
+    for (i, sql) in stmts.iter().enumerate() {
+        if let Err(e) = shadow.execute_batch(sql) {
+            out.push(Some(format!("SQLite rejects this schema change: {e}")));
+            return Ok(out);
+        }
+        out.push(None);
+        let now = broken_objects(&shadow)?;
+        // repaired by this change: forget it
+        broke_at.retain(|(k, ..)| now.iter().any(|(n, _, _)| n == k));
+        for (key, what, e) in now {
+            if !before.contains(&key) && !broke_at.iter().any(|(k, ..)| *k == key) {
+                broke_at.push((key, i, what, e));
+            }
+        }
+    }
+    for (_, i, what, e) in broke_at {
+        if out[i].is_none() {
+            out[i] = Some(format!("this schema change breaks {what}, and nothing later in the file repairs it ({e})"));
+        }
+    }
+    Ok(out)
+}
+
+fn column_strings(c: &Connection, sql: &str) -> Result<Vec<String>, String> {
+    let mut st = c.prepare(sql).map_err(|e| e.to_string())?;
+    st.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// Views and triggers that no longer compile: (key, description, SQLite's error). A view is
+/// compiled by selecting from it; a trigger by preparing (never running) a statement of its
+/// event on its table, which compiles the trigger's body.
+fn broken_objects(c: &Connection) -> Result<Vec<(String, String, String)>, String> {
+    let mut out = Vec::new();
+    for v in column_strings(c, "SELECT name FROM sqlite_schema WHERE type = 'view' ORDER BY name")? {
+        if let Err(e) = c.prepare(&format!("SELECT * FROM {} LIMIT 0", quote_ident(&v))) {
+            out.push((format!("view {v}"), format!("the view `{v}`"), e.to_string()));
+        }
+    }
+    let mut st = c.prepare("SELECT name, tbl_name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name").map_err(|e| e.to_string())?;
+    let triggers: Vec<(String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    for (name, table, sql) in triggers {
+        let q = quote_ident(&table);
+        let upper = sql.to_ascii_uppercase();
+        let words: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+        let after = words.iter().position(|w| *w == "TRIGGER").map_or(&words[..], |i| &words[i + 1..]);
+        let stmt = match after.iter().find(|w| matches!(**w, "INSERT" | "DELETE" | "UPDATE")) {
+            Some(&"INSERT") => format!("INSERT INTO {q} DEFAULT VALUES"),
+            Some(&"DELETE") => format!("DELETE FROM {q}"),
+            Some(_) => {
+                // only stored columns can be set (table_xinfo: hidden 0)
+                let cols = column_strings(c, &format!("SELECT name FROM pragma_table_xinfo({}) WHERE hidden = 0", quote_str_sql(&table)))?;
+                if cols.is_empty() {
+                    continue;
+                }
+                format!("UPDATE {q} SET {}", cols.iter().map(|c| format!("{0} = {0}", quote_ident(c))).collect::<Vec<_>>().join(", "))
+            }
+            None => continue,
+        };
+        if let Err(e) = c.prepare(&stmt) {
+            out.push((format!("trigger {name}"), format!("the trigger `{name}` on `{table}`"), e.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn quote_str_sql(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 /// How long one impact count may run before it is abandoned (reported as an `info`).
@@ -130,38 +229,12 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
     let mut tables = Vec::new();
     for (name, is_view) in names {
         let q = quote_ident(&name);
-        let mut columns = Vec::new();
-        let mut pk_count = 0;
-        {
-            // table_xinfo also lists generated columns (hidden = 2 or 3); hidden = 1 marks
-            // virtual-table internals, which are not real columns
-            let mut st = conn.prepare(&format!("PRAGMA table_xinfo({q})")).map_err(err)?;
-            let rows = st
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                        r.get::<_, i64>(3)? != 0,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, i64>(5)? > 0,
-                        r.get::<_, i64>(6)?,
-                    ))
-                })
-                .map_err(err)?;
-            for r in rows {
-                let (cname, decl, notnull, dflt, pk, hidden) = r.map_err(err)?;
-                let has_default = dflt.is_some();
-                let dflt_is_null = dflt.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("NULL"));
-                if hidden == 1 {
-                    continue;
-                }
-                pk_count += usize::from(pk);
-                let generated = hidden == 2 || hidden == 3;
-                // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
-                let has_default = has_default && !(notnull && dflt_is_null);
-                columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false });
-            }
-        }
+        // a view whose tables are gone cannot be read; it is left out rather than failing the compile
+        let (mut columns, pk_count) = match columns_of(conn, &q) {
+            Ok(c) => c,
+            Err(_) if is_view => continue,
+            Err(e) => return Err(e),
+        };
         // `INTEGER PRIMARY KEY` is an alias for the rowid: it can never be NULL, even without
         // NOT NULL, and an insert may leave it out. (Not for views or WITHOUT ROWID tables, where
         // it is an ordinary column; those are rare and treated conservatively as non-aliases.)
@@ -179,13 +252,14 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
         {
             let mut st = conn.prepare(&format!("PRAGMA foreign_key_list({q})")).map_err(err)?;
             let rows = st
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)))
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(6)?)))
                 .map_err(err)?;
             let mut last_id = None;
             for r in rows {
-                let (id, table, from, to) = r.map_err(err)?;
+                let (id, table, from, to, on_delete) = r.map_err(err)?;
                 if last_id != Some(id) {
-                    fks.push(ForeignKey { from: Vec::new(), table, to: Vec::new() });
+                    let follows_deletes = matches!(on_delete.to_ascii_uppercase().as_str(), "CASCADE" | "SET NULL" | "SET DEFAULT");
+                    fks.push(ForeignKey { from: Vec::new(), table, to: Vec::new(), follows_deletes });
                     last_id = Some(id);
                 }
                 let fk = fks.last_mut().expect("pushed above");
@@ -195,6 +269,7 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
         }
         let mut indexes: Vec<Vec<String>> = Vec::new();
         let mut unique_keys: Vec<Vec<String>> = Vec::new();
+        let mut index_names: Vec<String> = Vec::new();
         let pk_cols: Vec<String> = columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect();
         if !pk_cols.is_empty() {
             indexes.push(pk_cols.clone());
@@ -208,22 +283,101 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 .collect::<Result<_, _>>()
                 .map_err(err)?;
             for (idx_name, unique, partial) in idx {
-                let mut st = conn.prepare(&format!("PRAGMA index_info({})", quote_ident(&idx_name))).map_err(err)?;
-                let cols: Vec<Option<String>> = st.query_map([], |r| r.get::<_, Option<String>>(2)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+                index_names.push(idx_name.clone());
+                // key columns only (`key` = 1), with their collation
+                let mut st = conn.prepare(&format!("SELECT name, coll FROM pragma_index_xinfo({}) WHERE key = 1 ORDER BY seqno", quote_str_sql(&idx_name))).map_err(err)?;
+                let info: Vec<(Option<String>, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+                // a key compared with another collation (`COLLATE NOCASE`) is not what a foreign key
+                // or a conflict target means by "equal"
+                let binary = info.iter().all(|(_, c)| c.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY")));
+                let cols: Vec<Option<String>> = info.into_iter().map(|(n, _)| n).collect();
                 // expression indexes have NULL column names; they cannot serve plain column filters
                 if cols.iter().all(|c| c.is_some()) {
                     let cols: Vec<String> = cols.into_iter().flatten().collect();
                     // a partial unique index is only unique for some rows, so it is no conflict target
-                    if unique && !partial && !unique_keys.contains(&cols) {
+                    if unique && !partial && binary && !unique_keys.contains(&cols) {
                         unique_keys.push(cols.clone());
                     }
                     indexes.push(cols);
                 }
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false });
+        let strict = conn.query_row("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'", [&name], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new() });
+    }
+    normalize_references(&mut tables);
+    let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
+    for t in tables.iter_mut().filter(|t| t.is_view) {
+        let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = ?1", [&t.name], |r| r.get(0)).map_err(err)?;
+        let words = sql.map(|s| words(&s)).unwrap_or_default();
+        t.view_reads = names.iter().filter(|n| **n != t.name && words.iter().any(|w| w.eq_ignore_ascii_case(n))).cloned().collect();
     }
     Ok(Schema { tables })
+}
+
+/// The columns of a table or view, and how many are part of the primary key.
+fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    let mut columns = Vec::new();
+    let mut pk_count = 0;
+    {
+        // table_xinfo also lists generated columns (hidden = 2 or 3); hidden = 1 marks
+        // virtual-table internals, which are not real columns
+        let mut st = conn.prepare(&format!("PRAGMA table_xinfo({q})")).map_err(err)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)? > 0,
+                    r.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(err)?;
+        for r in rows {
+            let (cname, decl, notnull, dflt, pk, hidden) = r.map_err(err)?;
+            let has_default = dflt.is_some();
+            let dflt_is_null = dflt.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case("NULL"));
+            if hidden == 1 {
+                continue;
+            }
+            pk_count += usize::from(pk);
+            let generated = hidden == 2 || hidden == 3;
+            // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
+            let has_default = has_default && !(notnull && dflt_is_null);
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false });
+        }
+    }
+    Ok((columns, pk_count))
+}
+
+/// The identifier-like words of some SQL, with quotes removed.
+fn words(sql: &str) -> Vec<String> {
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// SQLite stores `REFERENCES parent(id)` as written: in any letter case, and with no column when
+/// the parent's primary key is meant. Foreign keys are rewritten to the real names, so the rest of
+/// the compiler can compare names exactly.
+fn normalize_references(tables: &mut [Table]) {
+    let snapshot: Vec<(String, Vec<String>, Vec<String>)> =
+        tables.iter().map(|t| (t.name.clone(), t.columns.iter().map(|c| c.name.clone()).collect(), t.columns.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect())).collect();
+    for t in tables.iter_mut() {
+        for fk in &mut t.fks {
+            let Some((name, cols, pk)) = snapshot.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(&fk.table)) else { continue };
+            fk.table = name.clone();
+            if fk.to.iter().all(|c| c.is_empty()) && pk.len() == fk.to.len() {
+                fk.to = pk.clone();
+            }
+            for c in &mut fk.to {
+                if let Some(real) = cols.iter().find(|x| x.eq_ignore_ascii_case(c)) {
+                    *c = real.clone();
+                }
+            }
+        }
+    }
 }
 
 /// Whether the table uses the column-constraint form `PRIMARY KEY DESC`. (The table-constraint

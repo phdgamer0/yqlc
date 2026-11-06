@@ -202,6 +202,40 @@ pub enum ExprKind {
     /// `match x { 1 => a, 2 => b, _ => c }`
     Match { scrutinee: Box<Expr>, arms: Vec<(Pattern, Expr)> },
     Paren(Box<Expr>),
+    /// `Db.create table Name { col: T @attr = default, …, @index(a, b) }`
+    CreateTable(Box<CreateTable>),
+    /// `table.add_column(name: T @attr = default)`
+    AddColumn { recv: Box<Expr>, col: Box<ColumnDef>, call_span: Span },
     /// Placeholder after a syntax error.
     Error,
+}
+
+/// `@name` or `@name(args)` on a column or table definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attr {
+    pub name: Ident,
+    pub args: Vec<Expr>,
+    pub span: Span,
+}
+
+/// `name: T @attr… = default` in `create table` or `.add_column(...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDef {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub attrs: Vec<Attr>,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTable {
+    /// The database: `Music` in `Music.create table …`.
+    pub db: Expr,
+    pub name: Ident,
+    pub columns: Vec<ColumnDef>,
+    /// Table attributes: `@index(a, b)`, `@unique(a, b)`, `@pk(a, b)`.
+    pub attrs: Vec<Attr>,
+    /// `create table Name`, for messages.
+    pub head_span: Span,
 }

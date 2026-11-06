@@ -1,0 +1,48 @@
+-- Schema changes: create a table for track reviews, extend Track, and clean up.
+-- Every change updates the compiler's model in order, so later statements see it, and the
+-- changes are tried on an empty copy of the schema before anything runs.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+--- A review of a track by a customer.
+Music.create table Review {
+    id: i64 @pk @auto,
+    track: i64 @ref(Music.Track.TrackId) @on_delete(cascade),
+    customer: i64? @ref(Music.Customer.CustomerId) @on_delete(set_null),
+    stars: i64,
+    title: String<80>,
+    body: String?,
+    verified: bool = false,
+    created: DateTime = now(),
+    @index(track, stars),
+}!;
+
+-- The new table is usable right away.
+Music.Review.insert([
+    { track: 1, customer: 1, stars: 5, title: "A classic", verified: true },
+    { track: 1, customer: null, stars: 4, title: "Still great", verified: false },
+])!;
+
+-- Extend an existing table: a nullable column, and a NOT NULL one with a default.
+Music.Track.add_column(rating: i64? = null)!;
+Music.Track.add_column(featured: bool = false)!;
+Music.Track.add_index(.rating)!;
+
+-- Fill the new column from the reviews.
+Music.Track.where(.TrackId.in(Music.Review.where(.stars >= 4).select(.track))).update({ featured: true })!;
+
+--- Featured tracks with their best review.
+fn featured_tracks(min_stars: i64) = Music.Track
+    .join(Music.Review, (t, r) => t.TrackId == r.track)
+    .where(.Track.featured && .Review.stars >= min_stars)
+    .select(.Track.Name, .Review.title as review, .Review.stars)
+    .order_by(.Review.stars.desc(), .Track.Name)!;
+
+-- Rename a column; later statements use the new name.
+Music.Track.rename_column(.Composer, "Writer")!;
+Music.Track.where(.featured && .Writer.is_some()).select(.Name, .Writer)!;
+
+-- Destructive changes go inside a transaction (`drop_in_script` otherwise).
+Music.tx {
+    Music.Track.drop_column(.Bytes)!;
+    Music.Review.where(.stars < 2).delete().returning(.id)!;
+}

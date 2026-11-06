@@ -154,13 +154,18 @@ impl<'a> Parser<'a> {
 
     /// A name after `.`: identifiers and keywords both work (columns may be called `type`).
     fn member_name(&mut self) -> PResult<Ident> {
+        self.any_name("a name after `.`")
+    }
+
+    /// An identifier or keyword; `what` describes it in the error.
+    fn any_name(&mut self, what: &str) -> PResult<Ident> {
         let t = self.peek();
         if t.is_name() {
             self.bump();
             Ok(Ident { name: t.value.clone(), span: t.span.clone() })
         }
         else {
-            self.error_expected("a name after `.`");
+            self.error_expected(what);
             Err(Reported)
         }
     }
@@ -537,8 +542,15 @@ impl<'a> Parser<'a> {
         let dot = self.bump().span.clone();
         let name = self.member_name()?;
         if name.name == "create" && self.at(T::Table) {
-            self.unsupported(dot.start..self.peek().span.end, "`create table`");
-            return Err(Reported);
+            return self.create_table(recv, name.span.start);
+        }
+        if name.name == "add_column" && self.at(T::Lpar) {
+            self.bump();
+            let col = self.column_def()?;
+            self.expect(T::Rpar, "`)`")?;
+            let call_span = dot.start..self.prev_end();
+            let span = recv.span.start..self.prev_end();
+            return Ok(Expr { kind: ExprKind::AddColumn { recv: Box::new(recv), col: Box::new(col), call_span }, span });
         }
         if self.at(T::Lpar) {
             let args = self.args()?;
@@ -550,6 +562,62 @@ impl<'a> Parser<'a> {
             let span = recv.span.start..name.span.end;
             Ok(Expr { kind: ExprKind::Member { recv: Box::new(recv), name }, span })
         }
+    }
+
+    /// `create table Name { col: T @attr = default, …, @index(a, b), }` after `Db.`.
+    fn create_table(&mut self, db: Expr, start: usize) -> PResult<Expr> {
+        self.expect(T::Table, "`table`")?;
+        let name = self.ident("a table name")?;
+        let head_span = start..name.span.end;
+        self.expect(T::LBrace, "`{`")?;
+        let mut columns = Vec::new();
+        let mut attrs = Vec::new();
+        while !self.at(T::RBrace) {
+            if self.at(T::At) {
+                attrs.push(self.attr()?);
+            }
+            else {
+                columns.push(self.column_def()?);
+            }
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::RBrace, "`,` or `}`")?;
+        let span = db.span.start..self.prev_end();
+        Ok(Expr { kind: ExprKind::CreateTable(Box::new(CreateTable { db, name, columns, attrs, head_span })), span })
+    }
+
+    /// `name: T @attr… = default`
+    fn column_def(&mut self) -> PResult<ColumnDef> {
+        let name = self.any_name("a column name")?;
+        self.expect(T::Colon, "`:` and the column type")?;
+        let ty = self.ty()?;
+        let mut attrs = Vec::new();
+        // `String<20> @unique`: a `>` closing the type cannot have merged with `@`
+        while self.split_gte.is_none() && self.at(T::At) {
+            attrs.push(self.attr()?);
+        }
+        let default = if self.eat_assign() { Some(self.expr(0)?) } else { None };
+        let span = name.span.start..self.prev_end();
+        Ok(ColumnDef { name, ty, attrs, default, span })
+    }
+
+    /// `@name` or `@name(arg, …)`
+    fn attr(&mut self) -> PResult<Attr> {
+        let start = self.expect(T::At, "`@`")?.span.start;
+        let name = self.any_name("an attribute name after `@`")?;
+        let mut args = Vec::new();
+        if self.eat(T::Lpar) {
+            while !self.at(T::Rpar) {
+                args.push(self.expr(0)?);
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            self.expect(T::Rpar, "`,` or `)`")?;
+        }
+        Ok(Attr { name, args, span: start..self.prev_end() })
     }
 
     fn args(&mut self) -> PResult<Vec<Arg>> {
