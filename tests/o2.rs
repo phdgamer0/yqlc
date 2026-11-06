@@ -1,5 +1,7 @@
-//! `-O2`: left join elimination, `.distinct()` removal and pruning of unused `let` columns. Each
-//! rewrite must happen where it is provably safe, never elsewhere, and the rows must not change.
+//! The `let`, subquery, join and projection passes of the optimizer: `-O1` merges single-use
+//! `let`s, pushes filters into grouped ones and turns correlated `.in` into EXISTS; `-O2` removes
+//! left joins, `.distinct()` and unused `let` columns. Each rewrite must happen where it is
+//! provably safe, never elsewhere, and the rows must not change.
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use std::path::PathBuf;
@@ -15,7 +17,7 @@ fn comp(db: &str, body: &str, opt: u8) -> (String, Vec<String>) {
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, explain_opt: true, ..Options::default() });
     let bad: Vec<_> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).collect();
     assert!(bad.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
-    let notes = c.diags.iter().map(|d| d.message.clone()).filter(|m| m.starts_with("removed `left_join") || m.starts_with("removed `.distinct") || m.starts_with("removed column")).collect();
+    let notes = c.diags.iter().map(|d| d.message.clone()).filter(|m| ["removed `left_join", "removed `.distinct", "removed column", "inlined", "moved a filter", "rewrote `.in"].iter().any(|p| m.starts_with(p))).collect();
     let sql = c.outputs[0].sql.lines().rfind(|l| !l.starts_with("--") && !l.is_empty()).unwrap().to_string();
     (sql, notes)
 }
@@ -126,7 +128,8 @@ fn distinct_is_removed_only_over_unique_keys() {
 #[test]
 fn unused_let_columns_are_pruned() {
     let db = chinook();
-    let (sql, notes) = o2(&db, "let l = M.Track.all_rows().select(.TrackId, .Name, .Milliseconds);\nl.where(.Milliseconds > 300000).select(.Name)!;");
+    // (ordered and limited, so `-O1` does not merge it into the query)
+    let (sql, notes) = o2(&db, "let l = M.Track.all_rows().order_by(.TrackId).limit(500).select(.TrackId, .Name, .Milliseconds);\nl.where(.Milliseconds > 300000).select(.Name)!;");
     assert!(sql.contains("WITH \"l\" AS (SELECT \"Track\".\"Name\", \"Track\".\"Milliseconds\" FROM"), "{sql}");
     assert_eq!(notes.len(), 1, "{notes:?}");
     // columns read by a subquery, by another `let`, or by `.in(...)` stay
@@ -205,4 +208,82 @@ fn unordered_limits_are_left_alone() {
     // with an order, the rows are determined and the rewrite is safe
     let (_, notes) = o2(&db, "M.Track.all_rows().left_join(M.Album).order_by(.Track.TrackId).select(.Track.GenreId).limit(5).offset(3000)!;");
     assert_eq!(notes.len(), 1, "{notes:?}");
+}
+
+// ----- -O1: `let`s and subqueries ------------------------------------------------------------------
+
+fn has(notes: &[String], prefix: &str) -> bool {
+    notes.iter().any(|n| n.starts_with(prefix))
+}
+
+#[test]
+fn single_use_plain_lets_are_merged() {
+    let db = chinook();
+    for body in [
+        "let long = M.Track.where(.Milliseconds > 300000).select(.TrackId, .Name, .Milliseconds // 1000 as secs);\nlong.where(.secs < 400).order_by(.TrackId).select(.Name, .secs)!;",
+        // through a chain of lets, with joins inside and outside
+        "let a = M.Track.left_join(M.Album).where(.Track.Milliseconds > 300000).select(.Track.TrackId, .Track.Name, .Album.Title);\nlet b = a.where(.TrackId > 100).select(.TrackId, .Name, .Title);\nb.all_rows().join(M.InvoiceLine, (x, l) => x.TrackId == l.TrackId).select((x, l) => (x.Name, x.Title, l.Quantity))!;",
+    ] {
+        let (sql, notes) = o2(&db, body);
+        assert!(!sql.contains("WITH"), "{body}\n{sql}");
+        assert!(has(&notes, "inlined"), "{body}: {notes:?}");
+    }
+    for body in [
+        // grouping, de-duplication, limits, windows: the `let`'s rows are not rows of its sources
+        "let l = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n);\nl.where(.n > 10).select(.AlbumId)!;",
+        "let l = M.Track.all_rows().select(.AlbumId).distinct();\nl.all_rows().select(.AlbumId)!;",
+        "let l = M.Track.all_rows().order_by(.TrackId).limit(10).select(.TrackId, .Name);\nl.where(.TrackId > 3).select(.Name)!;",
+        "let l = M.Track.all_rows().select(.TrackId, row_number().over(order_by: .Milliseconds) as rn);\nl.where(.rn <= 3).select(.TrackId)!;",
+        // read twice
+        "let l = M.Track.where(.Milliseconds > 300000).select(.TrackId, .AlbumId);\nl.all_rows().join(l, (a, b) => a.AlbumId == b.AlbumId).select((a, b) => (a.TrackId, b.TrackId as other))!;",
+        // a right join could keep rows the `let` filtered out
+        "let l = M.Album.where(.ArtistId < 5).select(.AlbumId, .Title);\nl.all_rows().right_join(M.Track, (a, t) => (t.AlbumId ?? 0) == a.AlbumId).select((a, t) => t.Name)!;",
+        // read by a correlated subquery
+        "let l = M.Album.where(.ArtistId < 5).select(.AlbumId, .Title);\nl.where(a => M.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId).exists()).select(.Title)!;",
+    ] {
+        let (_, notes) = o2(&db, body);
+        assert!(!has(&notes, "inlined"), "{body}: {notes:?}");
+    }
+}
+
+#[test]
+fn filters_on_group_keys_move_into_grouped_lets() {
+    let db = chinook();
+    let (sql, notes) = o2(&db, "let per = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n);\nper.where((.AlbumId ?? 0) < 10 && .n > 5).order_by(.n).select(.AlbumId, .n)!;");
+    assert!(has(&notes, "moved a filter"), "{notes:?}");
+    assert!(sql.contains("WHERE COALESCE(\"Track\".\"AlbumId\", 0) < 10 GROUP BY"), "{sql}");
+    assert!(sql.contains("WHERE \"per\".\"n\" > 5"), "{sql}");
+    for body in [
+        // on an aggregate, or a column that is not a key
+        "let per = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n);\nper.where(.n > 5).select(.AlbumId)!;",
+        "let per = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, max(.Milliseconds) as m);\nper.where(.m > 300000).select(.AlbumId)!;",
+        // a window over the groups would see fewer groups
+        "let per = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, rank().over(order_by: count().desc()) as r);\nper.where((.AlbumId ?? 0) < 10).select(.AlbumId, .r)!;",
+        // read twice
+        "let per = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n);\nper.where((.AlbumId ?? 0) < 10).select(.AlbumId).union(per.where(.n > 20).select(.AlbumId))!;",
+    ] {
+        let (_, notes) = o2(&db, body);
+        assert!(!has(&notes, "moved a filter"), "{body}: {notes:?}");
+    }
+}
+
+#[test]
+fn correlated_in_becomes_exists() {
+    let db = chinook();
+    let (sql, notes) = o2(&db, "M.Track.where(t => t.TrackId.in(M.Track.where(u => (u.AlbumId ?? 0) == (t.AlbumId ?? 0) && u.Milliseconds > 600000).select(.TrackId))).select(.Name)!;");
+    assert!(has(&notes, "rewrote `.in"), "{notes:?}");
+    assert!(sql.contains("EXISTS") && !sql.contains(" IN "), "{sql}");
+    for body in [
+        // uncorrelated: SQLite computes the list once
+        "M.Track.where(.TrackId.in(M.InvoiceLine.where(.Quantity > 1).select(.TrackId))).select(.Name)!;",
+        // the subquery column can be NULL
+        "M.Album.where(a => a.AlbumId.in(M.Track.where(t => t.Milliseconds > a.ArtistId * 10000).select(.AlbumId))).select(.Title)!;",
+        // a limit decides which rows are in the list
+        "M.Album.where(a => a.AlbumId.in(M.Track.where(t => t.Milliseconds > a.ArtistId * 10000).order_by(.TrackId).limit(3).select((.AlbumId ?? 0) as x))).select(.Title)!;",
+    ] {
+        let (_, notes) = o2(&db, body);
+        assert!(!has(&notes, "rewrote `.in"), "{body}: {notes:?}");
+    }
+    // NOT IN keeps its meaning: nothing in it is NULL
+    o2(&db, "M.Track.where(t => !t.TrackId.in(M.Track.where(u => (u.AlbumId ?? 0) == (t.AlbumId ?? 0) && u.Milliseconds > 400000).select(.TrackId))).select(.Name)!;");
 }

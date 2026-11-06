@@ -165,8 +165,12 @@ fn set_operation_rules() {
 fn let_is_a_cte() {
     let got = run("let long = M.Track.where(.Milliseconds > 600000);\nlong.all_rows().order_by(.TrackId).select(.Name)!;");
     assert_eq!(got, query("SELECT Name FROM Track WHERE Milliseconds > 600000 ORDER BY TrackId"));
-    let (c, _) = comp("let long = M.Track.where(.Milliseconds > 600000).select(.TrackId, .Name);\nlong.where(.TrackId > 100).select(.Name)!;", 1);
+    let body = "let long = M.Track.where(.Milliseconds > 600000).select(.TrackId, .Name);\nlong.where(.TrackId > 100).select(.Name)!;";
+    let (c, _) = comp(body, 0);
     assert!(c.outputs[0].sql.contains("WITH \"long\" AS"), "{}", c.outputs[0].sql);
+    // read once: -O1 merges it into the query
+    let (c, _) = comp(body, 1);
+    assert!(c.outputs[0].sql.contains("WHERE (\"Track\".\"Milliseconds\" > 600000) AND (\"Track\".\"TrackId\" > 100)"), "{}", c.outputs[0].sql);
 }
 
 #[test]

@@ -45,6 +45,13 @@ pub fn optimize(stmts: &mut [Stmt], level: u8) -> Log {
             StmtKind::Delete(d) => dedupe(&mut d.wheres, &mut log),
             StmtKind::Insert(_) | StmtKind::Ddl(_) => {}
         }
+        inline_ctes(s, &mut log);
+        push_into_grouped_ctes(s, &mut log);
+        for_each_select(s, &mut |sel| {
+            for e in sel.own_exprs_mut() {
+                in_to_exists(e, &mut log);
+            }
+        });
         if level >= 2 {
             for_each_select(s, &mut |sel| {
                 eliminate_left_joins(sel, &mut log);
@@ -55,6 +62,195 @@ pub fn optimize(stmts: &mut [Stmt], level: u8) -> Log {
     }
     log.sort_by_key(|(s, _)| (s.start, s.end));
     log
+}
+
+// ----- -O1: `let`s and subqueries -------------------------------------------------------------
+
+/// How many sources (`FROM` / joins, in every select of the statement) read the `let` `name`.
+fn source_count(s: &mut Stmt, name: &str) -> usize {
+    let mut n = 0;
+    for_each_select(s, &mut |sel| {
+        n += usize::from(sel.from.table == name) + sel.joins.iter().filter(|j| j.source.table == name).count();
+    });
+    n
+}
+
+/// The statement's own select (a query, or the rows of an insert), if it has one.
+fn main_select(s: &mut Stmt) -> Option<&mut Select> {
+    match &mut s.kind {
+        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => Some(sel),
+        _ => None,
+    }
+}
+
+/// Whether a subquery in `e` refers to the source `alias` (a correlated reference).
+fn mentioned_in_subquery(e: &TExpr, alias: &str) -> bool {
+    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind
+        && select.exprs().iter().any(|x| mentions(x, alias))
+    {
+        return true;
+    }
+    e.children().iter().any(|c| mentioned_in_subquery(c, alias))
+}
+
+/// Replaces the columns of `alias` with the expressions of the `let`'s output columns.
+fn substitute(e: &mut TExpr, alias: &str, cols: &[OutCol]) {
+    if let TKind::Column { table, name } = &e.kind
+        && table == alias
+        && let Some(c) = cols.iter().find(|c| c.name == *name)
+    {
+        let span = e.span.clone();
+        *e = c.expr.clone();
+        e.span = span;
+        return;
+    }
+    for c in e.children_mut() {
+        substitute(c, alias, cols);
+    }
+}
+
+/// A `let` that only filters and projects rows (its rows are in one-to-one correspondence with
+/// rows of its sources), so its filters and expressions can move into the query that reads it.
+fn plain(sel: &Select) -> bool {
+    sel.compound.is_empty()
+        && sel.group_by.is_empty()
+        && sel.having.is_empty()
+        && !sel.distinct
+        && sel.order.is_empty()
+        && sel.limit.is_none()
+        && sel.offset.is_none()
+        && !sel.one
+        && !sel.cols.iter().any(|c| c.expr.has_agg() || c.expr.has_window())
+}
+
+/// The outer query keeps every row of its main source through its joins: filtering that source
+/// before or after them is the same.
+fn joins_keep_main_rows(sel: &Select) -> bool {
+    sel.joins.iter().all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross))
+}
+
+/// A `let` read once, as the main source of the statement's query, whose query only filters and
+/// projects: its sources, joins and filters move into the outer query and its columns are
+/// replaced by their expressions (`WITH l AS (SELECT … WHERE a) SELECT … FROM l WHERE b` →
+/// `SELECT … WHERE a AND b`).
+fn inline_ctes(s: &mut Stmt, log: &mut Log) {
+    loop {
+        let mut done = None;
+        for i in (0..s.ctes.len()).rev() {
+            let c = &s.ctes[i];
+            if c.recursive || !plain(&c.select) {
+                continue;
+            }
+            let name = c.name.clone();
+            if source_count(s, &name) != 1 {
+                continue;
+            }
+            let inner = s.ctes[i].select.clone();
+            let Some(outer) = main_select(s) else { break };
+            if outer.from.table != name || !outer.compound.is_empty() || !joins_keep_main_rows(outer) {
+                continue;
+            }
+            let alias = outer.from.alias.clone();
+            let inner_aliases: Vec<&str> = std::iter::once(inner.from.alias.as_str()).chain(inner.joins.iter().map(|j| j.source.alias.as_str())).collect();
+            if outer.joins.iter().any(|j| inner_aliases.contains(&j.source.alias.as_str())) || outer.own_exprs_mut().iter().any(|e| mentioned_in_subquery(e, &alias)) {
+                continue;
+            }
+            for e in outer.own_exprs_mut() {
+                substitute(e, &alias, &inner.cols);
+            }
+            outer.from = inner.from;
+            outer.joins.splice(0..0, inner.joins);
+            outer.wheres.splice(0..0, inner.wheres);
+            done = Some(i);
+            break;
+        }
+        let Some(i) = done else { return };
+        let c = s.ctes.remove(i);
+        let at = c.select.cols.first().map(|c| c.expr.span.clone()).unwrap_or(0..0);
+        log.push((at, format!("inlined `let {}`, which is read once, into the query that reads it", c.name)));
+    }
+}
+
+/// Filters of the outer query on the group keys of a grouped `let` it reads once, as its main
+/// source, move into the `let`: filtering rows by a key before grouping keeps exactly the groups
+/// that filtering after grouping would keep.
+fn push_into_grouped_ctes(s: &mut Stmt, log: &mut Log) {
+    for i in 0..s.ctes.len() {
+        let c = &s.ctes[i];
+        let sel = &c.select;
+        if c.recursive || sel.group_by.is_empty() || !sel.compound.is_empty() || sel.limit.is_some() || sel.offset.is_some() || sel.cols.iter().any(|c| c.expr.has_window()) {
+            continue;
+        }
+        let name = c.name.clone();
+        if source_count(s, &name) != 1 {
+            continue;
+        }
+        let cols = s.ctes[i].select.cols.clone();
+        let keys = s.ctes[i].select.group_by.clone();
+        let Some(outer) = main_select(s) else { return };
+        if outer.from.table != name || !outer.compound.is_empty() || !joins_keep_main_rows(outer) {
+            continue;
+        }
+        let alias = outer.from.alias.clone();
+        // columns of the `let` that are group keys
+        let key_cols: Vec<&str> = cols.iter().filter(|c| keys.iter().any(|k| k.same(&c.expr))).map(|c| c.name.as_str()).collect();
+        let movable = |w: &TExpr| -> bool {
+            fn only_keys(e: &TExpr, alias: &str, keys: &[&str]) -> bool {
+                match &e.kind {
+                    TKind::Column { table, name } => table == alias && keys.contains(&name.as_str()),
+                    TKind::Exists { .. } | TKind::InSubquery { .. } => false,
+                    _ => e.children().iter().all(|c| only_keys(c, alias, keys)),
+                }
+            }
+            !w.has_agg() && !w.has_window() && w.has_column() && only_keys(w, &alias, &key_cols)
+        };
+        // `a && b` filters like two filters, so each conjunct may move on its own
+        fn split(e: TExpr, out: &mut Vec<TExpr>) {
+            match e.kind {
+                TKind::Binary { op: BinOp::And, lhs, rhs } => {
+                    split(*lhs, out);
+                    split(*rhs, out);
+                }
+                _ => out.push(e),
+            }
+        }
+        if !outer.wheres.iter().any(|w| conjuncts(w).iter().any(|c| movable(c))) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for w in std::mem::take(&mut outer.wheres) {
+            split(w, &mut parts);
+        }
+        let (moved, kept): (Vec<TExpr>, Vec<TExpr>) = parts.into_iter().partition(|w| movable(w));
+        outer.wheres = kept;
+        let target = &mut s.ctes[i].select;
+        for mut w in moved {
+            substitute(&mut w, &alias, &cols);
+            log.push((w.span.clone(), format!("moved a filter on a group key into `let {name}`, before grouping")));
+            target.wheres.push(w);
+        }
+    }
+}
+
+/// A correlated `x.in(q)` whose column can't be NULL → `EXISTS (q WHERE x = col)`, which can stop
+/// at the first match and use an index on `col`. An uncorrelated one is left alone: SQLite
+/// computes it once.
+fn in_to_exists(e: &mut TExpr, log: &mut Log) {
+    for c in e.children_mut() {
+        in_to_exists(c, log);
+    }
+    let TKind::InSubquery { expr, select, skip_nulls: false, correlated: true } = &e.kind else { return };
+    let simple = select.cols.len() == 1 && !select.cols[0].expr.ty.nullable && select.compound.is_empty() && select.group_by.is_empty() && select.limit.is_none() && select.offset.is_none() && !select.cols[0].expr.has_agg() && !select.cols[0].expr.has_window();
+    if !simple || expr.has_agg() || expr.has_window() {
+        return;
+    }
+    let mut sel = (**select).clone();
+    let col = sel.cols[0].expr.clone();
+    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone(), unchecked_date: false };
+    sel.wheres.push(eq);
+    sel.distinct = false;
+    log.push((e.span.clone(), "rewrote `.in(subquery)` as EXISTS: the column is never NULL, and EXISTS stops at the first match".to_string()));
+    e.kind = TKind::Exists { select: Box::new(sel), correlated: true };
 }
 
 // ----- -O2: joins and projections -------------------------------------------------------------
