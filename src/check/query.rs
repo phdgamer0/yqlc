@@ -1848,5 +1848,5 @@ fn ir_from(s: &Source) -> From {
         .filter(|k| !t.has_collate || !k.iter().any(|c| text(c)))
         .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
         .collect();
-    From { table: t.name.clone(), alias: s.alias.clone(), keys }
+    From { table: t.name.clone(), alias: s.alias.clone(), keys, collate: t.has_collate }
 }
