@@ -617,11 +617,10 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         if !l.ty.nullable {
-            let os = self.op_span(&l, &r, "??");
             self.emit(
                 Diagnostic::lint(Lint::UselessDefault, format!("`??` on a value that is never NULL (`{}`)", l.ty))
                     .primary(l.span.clone(), "this can never be NULL")
-                    .suggest("remove the default", os.start..r.span.end, "", Applicability::MachineApplicable),
+                    .suggest("remove the default", l.span.end..r.span.end, "", Applicability::MachineApplicable),
             );
         }
         let base = match (&l.ty.base, &r.ty.base) {
