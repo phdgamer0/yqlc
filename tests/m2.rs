@@ -245,8 +245,10 @@ fn fn_rules() {
     assert!(codes("fn f(x: Integer) = .TrackId > 1;").contains(&"E0208".to_string()));
     assert_eq!(codes("fn f(x: i64) = .TrackId > 1;\nM.Genre.where(.GenreId == 1).select(.Name)!;"), ["unused_fn"]);
     assert_eq!(codes("fn f(x: i64) = .TrackId > 1;\nM.Track.where(f(2)).select(.Name)!;"), ["unused_param"]);
-    // String<N> parameters cannot be checked by SQLite
-    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Track.where(.Name == n).select(.Name)!;"), ["unguarded_length"]);
+    // String<N> parameters cannot be checked by SQLite: it matters where their text can end up
+    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Track.where(.Name == n).select(.Name)!;"), Vec::<String>::new());
+    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Track.where(.TrackId == 1).select(.Name, n as tag)!;"), ["unguarded_length"]);
+    assert_eq!(codes("--- x\nfn f(n: String<5>) = M.Genre.insert({ GenreId: 900, Name: n })!;"), ["unguarded_length"]);
     // nullable parameters must be handled
     assert_eq!(codes("--- x\nfn f(n: String?) = M.Track.where(.Name == n).select(.Name)!;"), ["E0302"]);
     assert!(codes("--- x\nfn f(n: String?) = M.Track.where(.Name == (n ?? \"\")).select(.Name)!;").is_empty());

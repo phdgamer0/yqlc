@@ -1940,9 +1940,11 @@ can never turn a limited query into a full table scan. Placeholders are numbered
 used twice is bound once.
 
 Parameters of exported functions must be values (E0328); a `Query<T>` parameter only makes sense
-for templates. A `String<N>` parameter raises `unguarded_length` on SQLite (§18.2), because plain
-SQL cannot reject a longer value there; the limit goes into the manifest instead. Use `String` when
-the length doesn't matter, as `tracks_starting_with` does in §8.5.
+for templates. A `String<N>` parameter whose text can end up in the result, or be written into a
+column that does not check its length, raises `unguarded_length` on SQLite (§18.2), because plain
+SQL cannot reject a longer value there; the limit goes into the manifest instead. Columns of tables
+made with `create table` check their length, and a parameter used only in filters is fine: a longer
+value simply matches nothing.
 
 Exported functions are statements, not functions you can call from YQL (E0326). To reuse their
 logic, put it in a template and call the template from both places. A parameter that is never used
@@ -2989,7 +2991,8 @@ by default), and you decide:
 - **`ascii_case_mapping`.** `lower` and `upper` only change ASCII letters, so `"É".lower()` stays
   `É`. Raised for every `.lower()` / `.upper()`, except on ASCII-only literals.
 - **`unguarded_length`.** SQLite can't reject a too-long `String<N>` parameter in plain SQL (it has
-  no `RAISE` outside triggers), so the limit is only in the manifest.
+  no `RAISE` outside triggers), so the limit is only in the manifest. It is raised when the
+  parameter's text can reach a result column or a column without a `CHECK (length(c) <= N)`.
 
 ### 18.3 Known limitations
 
@@ -3066,9 +3069,9 @@ SELECT "Track"."TrackId", "Track"."Name", "Track"."Milliseconds" / 1000 - (…) 
 
 ### 19.2 A search box
 
-User input is matched as plain text, never as a pattern. The parameter is an unbounded `String`,
-so there is no length to guard; to limit what the application may send, declare `String<N>` and
-allow `unguarded_length` with a reason (§13.2, Appendix D).
+User input is matched as plain text, never as a pattern. The parameter is an unbounded `String`;
+a `String<N>` would work just as well here, because a parameter used only in a filter can't put
+too-long text anywhere (§13.2).
 
 ```yql
 --- Tracks whose name or composer contains the search text.
@@ -3453,11 +3456,11 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `float_equality` | warn | `==`, `!=` or `.in` on `f64` | `f64(.Milliseconds) == 1.5` |
 | `useless_default` | warn | `x ?? d` where `x` is never NULL | `.Name ?? ""` |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL | `.Name.is_null()` |
-| `contradiction` | warn | a `.where` that folds to `false` | `.TrackId == 1 && false` |
+| `contradiction` | warn | a `.where` that is never true: it folds to `false`, or its integer conditions leave no value | `.TrackId > 5 && .TrackId < 3` |
 | `count_nullable` | warn | `count(x)` on a nullable `x` | `count(.Composer)` |
 | `inexact_decimal` | warn | `Decimal` arithmetic on columns, `sum`/`avg` of `Decimal`, on SQLite | `.UnitPrice * 2d` |
 | `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite, except on ASCII literals | `.Name.lower()` |
-| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite | `fn f(s: String<50>) = …!` |
+| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite whose text can reach the result or a column without a length CHECK | `fn f(s: String<50>) = M.Genre.insert({ GenreId: 9, Name: s })!` |
 | `update_pk` | warn | an update that sets a primary key column | `.update({ TrackId: 6 })` |
 | `delete_without_returning_in_tx` | warn | a delete inside `tx { }` without `.returning(...)` | §14.7 |
 | `drop_in_script` | warn | `.drop()`, `.truncate()` or `.drop_column(...)` outside `tx { }` | §15.4 |
