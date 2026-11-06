@@ -376,8 +376,17 @@ fn agg_name(f: AggFunc) -> &'static str {
     }
 }
 
+/// A sort or group key. SQLite reads an integer literal there as a column position, which a
+/// merged `let` column could produce (`1 as k`), so it is written as an expression.
+fn key(e: &TExpr) -> String {
+    match e.kind {
+        TKind::Int(v) => format!("CAST({v} AS INTEGER)"),
+        _ => direct(e),
+    }
+}
+
 fn order_key(k: &OrderKey) -> String {
-    let mut key = direct(&k.expr);
+    let mut key = key(&k.expr);
     if k.desc {
         key.push_str(" DESC");
     }
@@ -917,7 +926,7 @@ fn select_core(s: &Select, force_where: bool, cols_override: Option<&str>) -> St
         out.push_str(" WHERE 1");
     }
     if !s.group_by.is_empty() {
-        let _ = write!(out, " GROUP BY {}", s.group_by.iter().map(direct).collect::<Vec<_>>().join(", "));
+        let _ = write!(out, " GROUP BY {}", s.group_by.iter().map(key).collect::<Vec<_>>().join(", "));
     }
     if !s.having.is_empty() {
         let _ = write!(out, " HAVING {}", conjunction(&s.having));
