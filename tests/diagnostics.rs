@@ -109,7 +109,7 @@ fn random_input_never_panics() {
         "now()", "today()", " + days(", " - months(", "hours(1)", ".year()", ".hour()", ".date()", ".diff_days(", "Date(", "DateTime(", "Time(", "ceil(", "floor(",
         "round(", ", 2)", "greatest(", "least(", "row_number()", "rank()", "lag(", "lead(", "ntile(", "first_value(", ".over(", ".over()", "partition_by: ",
         "order_by: ", "[.Name, .TrackId]", "sum(.Milliseconds).over(", "count().over(", "let r = Music.Track.all_rows().select(.Name, row_number().over(order_by: .Name) as rn);",
-        "r.where(.rn < 3)", ".Invoice", ".InvoiceDate", "datetime\"2020-01-01T00:00:00\"",
+        "r.where(.rn < 3)", ".Invoice", ".InvoiceDate", "datetime\"2020-01-01T00:00:00\"", "bool(", "Bytes(", "Uuid(", "Json(", ".substr(", ".repeat(",
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for i in 0..6000 {

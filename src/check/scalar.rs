@@ -682,6 +682,10 @@ impl<'p> Checker<'p, '_> {
             "i64" => Base::I64,
             "f64" => Base::F64,
             "Decimal" => Base::Decimal,
+            "bool" => Base::Bool,
+            "Bytes" => Base::Bytes,
+            "Uuid" => Base::Uuid,
+            "Json" => Base::Json,
             _ => Base::Str(None),
         };
         if t.ty.base.same_kind(&to) {
@@ -696,18 +700,30 @@ impl<'p> Checker<'p, '_> {
         }
         let from = &t.ty.base;
         let allowed = match &to {
-            Base::Str(_) => !matches!(from, Base::Bytes | Base::Json | Base::Bool),
+            Base::Str(_) => !matches!(from, Base::Bytes | Base::Bool),
             Base::I32 => false,
+            Base::I64 => from.is_numeric() || *from == Base::Bool,
+            Base::Bool => from.is_integer(),
+            Base::Bytes | Base::Uuid | Base::Json => from.is_str(),
             _ => from.is_numeric(),
         };
         if !allowed {
             let why = match (&to, from) {
                 (Base::I32, _) => "narrowing to `i32` is not supported yet: SQLite cannot detect the overflow",
+                (Base::Bool, _) => "only integers convert to `bool` (0 is false, anything else true); for text, compare it: `x == \"true\"`",
+                (Base::Bytes | Base::Uuid | Base::Json, _) => "only text converts to this type",
+                (Base::Str(_), Base::Bytes) => "bytes are not necessarily valid text",
+                (Base::Str(_), Base::Bool) => "write the text you want: `if b { \"yes\" } else { \"no\" }`",
                 (_, Base::Str(_)) => "parsing strings into numbers is not supported: SQLite silently turns invalid text into 0",
                 _ => "these types cannot be converted",
             };
             self.emit(Diagnostic::error("E0316", format!("cannot convert `{}` to `{to}`", t.ty)).primary(sp, "unsupported conversion").note(why));
             return None;
+        }
+        // text that is not a valid UUID or JSON document becomes NULL
+        if matches!(to, Base::Uuid | Base::Json) {
+            let func = if to == Base::Uuid { Func::ParseUuid } else { Func::ParseJson };
+            return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to, nullable: true }, sp));
         }
         let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
         Some(texpr(TKind::Cast { expr: Box::new(t), to }, ty, sp))
@@ -1143,6 +1159,72 @@ impl<'p> Checker<'p, '_> {
                     return None;
                 }
                 Some(texpr(TKind::Like { expr: Box::new(t), pattern: pattern.clone() }, Ty::bool(), sp))
+            }
+            "substr" | "repeat" => {
+                let n_args = if m == "substr" { 2 } else { 1 };
+                if !self.arg_count(name, args, n_args, &call) || !want_str(self, &t) || !self.not_null(&t, &format!("with `.{m}()`")) {
+                    return None;
+                }
+                let mut nums = Vec::new();
+                for (k, a) in args.iter().enumerate() {
+                    let v = self.scalar(&a.expr, row)?;
+                    if v.ty.is_error() {
+                        return None;
+                    }
+                    let what = match (m, k) {
+                        ("substr", 0) => "the start of `.substr()`",
+                        ("substr", _) => "the length of `.substr()`",
+                        _ => "the count of `.repeat()`",
+                    };
+                    if v.ty.base != Base::I64 {
+                        self.emit(Diagnostic::error("E0301", format!("{what} must be `i64`, found `{}`", v.ty)).primary(v.span.clone(), format!("this is `{}`", v.ty)));
+                        return None;
+                    }
+                    if !self.not_null(&v, &format!("as {what}")) {
+                        return None;
+                    }
+                    if let TKind::Int(x) = v.kind
+                        && x < 0
+                    {
+                        self.emit(Diagnostic::error("E0313", format!("{what} cannot be negative")).primary(v.span.clone(), "negative"));
+                        return None;
+                    }
+                    nums.push(v);
+                }
+                let bound = match t.ty.base {
+                    Base::Str(b) => b,
+                    _ => None,
+                };
+                let lit = |e: &TExpr| match e.kind {
+                    TKind::Int(v) => Some(v as u64),
+                    _ => None,
+                };
+                let (func, len) = if m == "substr" {
+                    // at most `len` characters, and never longer than the text
+                    let len = match (lit(&nums[1]), bound) {
+                        (Some(l), Some(n)) => Some(l.min(n)),
+                        (Some(l), None) => Some(l),
+                        (None, b) => b,
+                    };
+                    (Func::Substr, len)
+                }
+                else {
+                    let len = match (lit(&nums[0]), bound) {
+                        // SQLite's default limit on the length of a string or blob
+                        (Some(k), Some(n)) => match n.checked_mul(k).filter(|l| *l <= 1_000_000_000) {
+                            Some(l) => Some(l),
+                            None => {
+                                self.emit(Diagnostic::error("E0313", "the repeated text would be too long").primary(nums[0].span.clone(), "too many repetitions").note("SQLite's strings are at most 1,000,000,000 bytes by default"));
+                                return None;
+                            }
+                        },
+                        _ => None,
+                    };
+                    (Func::Repeat, len)
+                };
+                let mut all = vec![t];
+                all.extend(nums);
+                Some(texpr(TKind::Func { func, args: all }, Ty::new(Base::Str(len)), sp))
             }
             "truncate" => {
                 if !self.arg_count(name, args, 1, &call) || !want_str(self, &t) || !self.not_null(&t, "with `.truncate()`") {

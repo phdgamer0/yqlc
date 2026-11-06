@@ -228,8 +228,10 @@ An unmappable type is a compile error that names the column.
   ```
   Music.Track.where(.TrackId == 5).update({ Name: (.Name ++ " (live)").truncate(200) })!;
   ```
-- Other string-producing methods: `.lower()`, `.upper()`, `.trim()` keep N; `.substr(s, len)` with a
-  literal `len` gives `String<len>`; `.repeat(k)` with literal `k` gives `String<N*k>`.
+- Other string-producing methods: `.lower()`, `.upper()`, `.trim()` keep N; `.substr(start, len)`
+  (0-based `start`) with a literal `len` gives `String<min(len, N)>`, and otherwise `String<N>`;
+  `.repeat(k)` with literal `k` gives `String<N*k>` (at most SQLite's 1,000,000,000), and otherwise
+  an unbounded `String`. Negative literal arguments are E0313; negative computed ones count as 0.
 - **fn params** typed `String<N>` are checked at runtime:
   1. The max length is recorded in the JSON manifest so generated bindings validate it.
   2. yqlc emits a guard in the SQL where the dialect allows it. PG uses a `CASE` that raises an error via a cast, T-SQL uses `IF LEN(@p1) > N THROW …`, and MySQL uses `SIGNAL`. SQLite has no RAISE outside triggers, so the guard is skipped there and yqlc warns that only the manifest enforces the limit.
@@ -838,8 +840,10 @@ These rules were not spelled out above and were fixed while implementing the SQL
   compile to `instr`/`substr` (the argument is never a pattern). `.like(pattern)` compiles to a
   case-sensitive `GLOB`. `.like` patterns use `%`, `_` and `\` as the escape for `%`, `_` and `\`. On SQLite,
   `.lower()` / `.upper()` only change ASCII letters.
-- **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes`, `Json` and `bool` can become
-  `String`. String → number is rejected (SQLite silently turns bad text into 0). Narrowing to `i32` is not
+- **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes` and `bool` can become
+  `String` (`Json` too, later). `bool(int)` is `x <> 0` and `i64(bool)` is 0 or 1; `Bytes(text)`
+  is its UTF-8 bytes; `Uuid(text)` (lowercased) and `Json(text)` are nullable, NULL when the text is
+  not a UUID (`8-4-4-4-12` hex digits) or valid JSON (`json_valid`). String → number is rejected (SQLite silently turns bad text into 0). Narrowing to `i32` is not
   supported yet (no overflow detection on SQLite).
 - **`.in([])`** is an error (E0318).
 - **Unmappable column types** are only an error when such a column is used (directly or through `.all_cols()`).
