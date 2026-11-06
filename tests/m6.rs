@@ -12,7 +12,7 @@ fn chinook() -> String {
 }
 
 fn comp(body: &str, opt: u8) -> (Compiled, String) {
-    let src = format!("#M = sqlite(\"{}\");\n{body}\n", chinook());
+    let src = format!("#M = sqlite(\"{}\");\n#allow(unchecked_date_format, \"Chinook dates are canonical\");\n{body}\n", chinook());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, ..Options::default() });
     (c, src)
 }
@@ -490,4 +490,171 @@ fn window_errors() {
         let got = codes(body);
         assert!(got.contains(&code.to_string()), "{body}: expected {code}, got {got:?}");
     }
+}
+
+// ----- date safety: checked formats, interval ranges, shadowed built-ins --------------------------
+
+fn temp_db(name: &str, ddl: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("m6_{name}_{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    Connection::open(&p).unwrap().execute_batch(ddl).unwrap();
+    p.display().to_string()
+}
+
+/// Codes from compiling `body` against `db`, with no allows added.
+fn codes_on(db: &str, body: &str) -> Vec<String> {
+    let src = format!("#M = sqlite(\"{db}\");\n{body}\n");
+    compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default()).diags.iter().map(|d| d.code_str()).collect()
+}
+
+#[test]
+fn date_functions_need_a_checked_format() {
+    let chinook = chinook();
+    let lint = "unchecked_date_format".to_string();
+    // Chinook's date columns have no CHECK on their format
+    for body in [
+        "M.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;",
+        "M.Invoice.where(.InvoiceId == 1).select((.InvoiceDate + days(1)) as d)!;",
+        "M.Invoice.where(.InvoiceId == 1).select(Date(.InvoiceDate) as d)!;",
+        "M.Invoice.where(.InvoiceId == 1).select(now().diff_days(.InvoiceDate) as d)!;",
+        "M.Invoice.where(.InvoiceId == 1).select(max(.InvoiceDate).over().year() as y)!;",
+        "let l = M.Invoice.all_rows().select(.InvoiceId, .InvoiceDate);\nl.where(.InvoiceId == 1).select(.InvoiceDate.month() as m)!;",
+    ] {
+        assert!(codes_on(&chinook, body).contains(&lint), "{body}");
+    }
+    // literals, the clock and date functions produce canonical text; plain comparisons do not parse
+    for body in [
+        "M.Invoice.where(.InvoiceDate >= datetime\"2022-01-01T00:00:00\").select(.InvoiceId)!;",
+        "M.Genre.where(.GenreId == 1).select(now().year() as y, (today() - days(1)).day() as d)!;",
+        "#allow(unchecked_date_format, \"canonical\");\nM.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;",
+    ] {
+        assert_eq!(codes_on(&chinook, body), Vec::<String>::new(), "{body}");
+    }
+    // a hand-written CHECK is recognized, with `=` or `IS`
+    let db = temp_db(
+        "checked",
+        "CREATE TABLE E (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d = date(d)), t DATETIME NOT NULL, CHECK (\"t\" IS datetime(\"t\")));
+         CREATE TABLE U (id INTEGER PRIMARY KEY, d DATE NOT NULL);",
+    );
+    assert_eq!(codes_on(&db, "M.E.all_rows().select(.d.year() as y, .t.hour() as h)!;"), Vec::<String>::new());
+    assert!(codes_on(&db, "M.U.all_rows().select(.d.year() as y)!;").contains(&lint));
+}
+
+#[test]
+fn created_tables_check_their_date_formats() {
+    let db = temp_db("created", "CREATE TABLE X (id INTEGER PRIMARY KEY);");
+    let body = "M.create table Ev { id: i64 @pk @auto, d: Date, dt: DateTime?, t: Time = time\"10:00:00\" }!;
+M.Ev.add_column(later: DateTime? = null)!;
+M.Ev.insert({ d: date\"2024-01-31\", dt: datetime\"2024-01-31T10:00:00.5\" })!;
+M.Ev.all_rows().select(.d.year() as y, (.d + months(1)) as m, (.dt ?? now()).hour() as h, .t.minute() as mi, (.later ?? now()).date() as l)!;";
+    let src = format!("#M = sqlite(\"{db}\");\n{body}\n");
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    assert!(c.diags.iter().all(|d| d.severity == yqlc::diag::Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(&c.outputs[0].sql).unwrap();
+    // the table now exists in the database: introspection sees the checks, so no lint
+    assert_eq!(codes_on(&db, "M.Ev.all_rows().select(.d.year() as y, .t.hour() as h, (.later ?? now()).day() as l)!;"), Vec::<String>::new());
+    // SQLite refuses text in another format, and accepts canonical fractions
+    for bad in ["INSERT INTO Ev (d) VALUES ('2024/01/31')", "INSERT INTO Ev (d) VALUES ('2024-02-30')", "INSERT INTO Ev (d, dt) VALUES ('2024-01-31', '2024-01-31T10:00')", "INSERT INTO Ev (d, t) VALUES ('2024-01-31', '9:00')"] {
+        assert!(conn.execute_batch(bad).is_err(), "{bad}");
+    }
+    conn.execute_batch("INSERT INTO Ev (d, dt, t) VALUES ('2024-01-31', '2024-01-31 10:00:00.250', '23:59:59.999')").unwrap();
+}
+
+#[test]
+fn interval_counts_have_a_range_or_a_nullable_result() {
+    let (c, src) = comp("fn later(n: i64, m: i64) = M.Invoice.where(.InvoiceId == 1).select((.InvoiceDate + days(n)) as a, (.InvoiceDate - years(m)) as b, (.InvoiceDate + months(m)) as c).first()!;", 1);
+    assert!(c.diags.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
+    let v: serde_json::Value = serde_json::from_str(&c.outputs[0].manifest).unwrap();
+    let q = &v["queries"][0];
+    assert_eq!((q["params"][0]["min"].as_i64(), q["params"][0]["max"].as_i64()), (Some(-3_652_425), Some(3_652_425)));
+    // used for years and months: the tighter range
+    assert_eq!((q["params"][1]["min"].as_i64(), q["params"][1]["max"].as_i64()), (Some(-9999), Some(9999)));
+    assert!(q["columns"].as_array().unwrap().iter().all(|c| c["nullable"] == false));
+    // a count computed from a column is not checked anywhere: the result may be NULL
+    let (c, _) = comp("fn f() = M.Invoice.all_rows().select((.InvoiceDate + days(.CustomerId * 1000000)) as d)!;", 1);
+    let v: serde_json::Value = serde_json::from_str(&c.outputs[0].manifest).unwrap();
+    assert_eq!(v["queries"][0]["columns"][0]["nullable"], true);
+    assert!(codes("M.Invoice.all_rows().select((.InvoiceDate + days(.CustomerId)).year() as y)!;").contains(&"E0302".to_string()));
+}
+
+#[test]
+fn shadowed_builtins_need_an_allow() {
+    let lint = "shadowed_builtin".to_string();
+    for body in [
+        "fn days(n: i64) = M.Genre.where(.GenreId == n).select(.Name)!;",
+        "fn round(q: Query<Genre>) = q.select(.Name);\nround(M.Genre.all_rows())!;",
+        "fn count(n: i64) = n + 1;\nM.Genre.where(.GenreId == count(1)).select(.Name)!;",
+    ] {
+        assert!(codes(body).contains(&lint), "{body}");
+    }
+    assert_eq!(codes("#allow(shadowed_builtin, \"our own helper\")\nfn days(n: i64) = M.Genre.where(.GenreId == n).select(.Name)!;"), Vec::<String>::new());
+    // with the allow, a call goes to the fn, and the error says so
+    let (c, src) = comp("#allow(shadowed_builtin, \"test\")\nfn days(n: i64) = n * 2;\nM.Invoice.where(.InvoiceId == 1).select((.InvoiceDate + days(1)) as d)!;", 1);
+    let out = yqlc::render_human(&c, "t.yql", &src, false, false);
+    assert!(out.contains("calls the fn `days` of this file"), "{out}");
+}
+
+// ----- findings of the date-safety review --------------------------------------------------------
+
+#[test]
+fn unchecked_dates_through_set_operations_lets_and_databases() {
+    let lint = "unchecked_date_format".to_string();
+    let db = temp_db(
+        "review",
+        "CREATE TABLE E (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d IS date(d)));
+         CREATE TABLE U (id INTEGER PRIMARY KEY, d DATE NOT NULL, eid INTEGER NOT NULL REFERENCES E(id));",
+    );
+    for body in [
+        // every part of a set operation counts, in any order
+        "let l = M.E.all_rows().select(.d).union(M.U.all_rows().select(.d));\nl.all_rows().select(.d.year() as y)!;",
+        "let l = M.E.all_rows().select(.d).union_all(M.U.all_rows().select(.d));\nlet l2 = l.all_rows().select(.d);\nl2.all_rows().select(.d.year() as y)!;",
+        // the step of a recursive `let` too
+        "let rec r = M.E.where(.id == 1).select(.id, .d).union_all(M.U.all_rows().join(r, (u, x) => u.eid == x.id).select((u, x) => (u.id + 100 as id, u.d)));\nr.all_rows().select(.d.year() as y)!;",
+    ] {
+        assert!(codes_on(&db, body).contains(&lint), "{body}");
+    }
+    // a `let` over a self-join of a checked table is checked
+    assert_eq!(codes_on(&db, "let l = M.E.all_rows().join(M.E, (a, b) => a.id == b.id).select((a, b) => (a.id, b.d));\nl.all_rows().select(.d.year() as y)!;"), Vec::<String>::new());
+    // a table of the same name in another database does not count
+    let other = temp_db("review_other", "CREATE TABLE U (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d IS date(d)));");
+    let body = format!("#G = sqlite(\"{other}\");\nlet l = M.U.all_rows().select(.d);\nl.all_rows().select(.d.year() as y)!;\nG.U.all_rows().select(.d)!;");
+    assert!(codes_on(&db, &body).contains(&lint));
+}
+
+#[test]
+fn only_exact_format_checks_count() {
+    let lint = "unchecked_date_format".to_string();
+    for (name, ddl) in [
+        ("or", "CREATE TABLE T (id INTEGER PRIMARY KEY, d DATE NOT NULL CHECK (d IS date(d) OR length(d) > 0));"),
+        ("comment", "CREATE TABLE T (id INTEGER PRIMARY KEY, d DATE NOT NULL -- TODO CHECK (d IS date(d))\n);"),
+        ("string", "CREATE TABLE T (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'check(d is date(d))', d DATE NOT NULL);"),
+        ("other_col", "CREATE TABLE T (id INTEGER PRIMARY KEY, d DATE NOT NULL, dd DATE NOT NULL CHECK (dd IS date(dd)));"),
+    ] {
+        let db = temp_db(&format!("exact_{name}"), ddl);
+        assert!(codes_on(&db, "M.T.all_rows().select(.d.year() as y)!;").contains(&lint), "{name}");
+    }
+    // a DateTime column suggests the right function
+    let c = compile(&format!("#M = sqlite(\"{}\");\nM.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.hour() as h)!;\n", chinook()), "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    assert!(c.diags.iter().any(|d| format!("{d:?}").contains("IS datetime(")));
+}
+
+#[test]
+fn literal_date_shifts_out_of_range_and_negated_params() {
+    for body in [
+        "M.Genre.where(.GenreId == 1).select((date\"9999-12-31\" + days(1)) as d)!;",
+        "M.Genre.where(.GenreId == 1).select((date\"0000-01-01\" - days(1)) as d)!;",
+        "M.Genre.where(.GenreId == 1).select((datetime\"9999-12-31T23:59:59\" + seconds(1)) as d)!;",
+        "M.Genre.where(.GenreId == 1).select((date\"9999-01-31\" + months(12)) as d)!;",
+    ] {
+        assert!(codes(body).contains(&"E0313".to_string()), "{body}");
+    }
+    assert_eq!(codes("M.Genre.where(.GenreId == 1).select((date\"9999-01-31\" + months(11)) as d, (date\"2024-01-31\" - years(2024)) as e)!;"), Vec::<String>::new());
+    // `-n` is a parameter count as well: a range, and a non-null result
+    let (c, _) = comp("fn f(n: i64) = M.Invoice.where(.InvoiceId == 1).select((.InvoiceDate + days(-n)) as d).first()!;", 1);
+    let v: serde_json::Value = serde_json::from_str(&c.outputs[0].manifest).unwrap();
+    assert_eq!(v["queries"][0]["params"][0]["max"].as_i64(), Some(3_652_425));
+    assert_eq!(v["queries"][0]["columns"][0]["nullable"], false);
+    // built-ins that are planned can't be taken over either
+    assert!(codes("fn raw(n: i64) = n + 1;\nM.Genre.where(.GenreId == raw(1)).select(.Name)!;").contains(&"shadowed_builtin".to_string()));
 }

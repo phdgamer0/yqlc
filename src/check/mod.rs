@@ -23,6 +23,12 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Whether output column `i` of a query (every part of a set operation) holds only date text in
+/// the canonical format.
+fn cte_dates_checked(sel: &Select, i: usize) -> bool {
+    std::iter::once(sel).chain(sel.compound.iter().map(|(_, s)| s)).all(|s| s.cols.get(i).is_none_or(|c| Checker::unchecked_date_column(&c.expr).is_none()))
+}
+
 /// Loads the schema for `#Name = dialect("conn")`.
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
@@ -196,6 +202,8 @@ pub struct Checker<'p, 'l> {
     used_ctes: Vec<String>,
     /// Rows of the enclosing queries while a subquery is checked (innermost last).
     outer: Vec<Row>,
+    /// Exported-fn parameters used as interval counts: index -> largest allowed magnitude.
+    param_ranges: HashMap<usize, i64>,
     /// Only `outer[outer_visible..]` may be referred to (alias and fn bodies cannot see their caller's rows).
     outer_visible: usize,
     /// Number of references to enclosing rows so far, to tell correlated subqueries apart.
@@ -276,7 +284,7 @@ fn is_lit(e: &TExpr) -> bool {
 }
 
 fn texpr(kind: TKind, ty: Ty, span: Span) -> TExpr {
-    TExpr { kind, ty, span }
+    TExpr { kind, ty, span, unchecked_date: false }
 }
 
 /// Whether a value of type `actual` may be passed where `expected` is required: same type,
@@ -307,6 +315,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             ctes: HashMap::new(),
             used_ctes: Vec::new(),
             outer: Vec::new(),
+            param_ranges: HashMap::new(),
             outer_visible: 0,
             outer_hits: 0,
             unresolved: std::collections::HashSet::new(),
@@ -454,6 +463,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 ItemKind::Fn(def) if def.bang.is_some() => {
                     if !self.duplicate_name(&def.name) {
                         self.fns.insert(def.name.name.clone(), FnEntry { def, index: i, used: Cell::new(false) });
+                        self.lint_shadowed_builtin(def);
                         exports.push((i, def));
                     }
                 }
@@ -802,12 +812,28 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// `registered`: the name was entered when the item was reached (exported fns are checked later).
+    /// `shadowed_builtin`: an fn named like a built-in function.
+    fn lint_shadowed_builtin(&mut self, def: &FnDef) {
+        if FUNCTIONS.contains(&def.name.name.as_str()) || FUTURE_FUNCTIONS.contains(&def.name.name.as_str()) {
+            let n = &def.name.name;
+            let what = if funcs::INTERVALS.contains(&n.as_str()) { "interval" } else if funcs::WINDOW_FUNCTIONS.contains(&n.as_str()) { "window function" } else { "function" };
+            self.emit(
+                Diagnostic::lint(Lint::ShadowedBuiltin, format!("fn `{n}` hides the built-in {what} `{n}`"))
+                    .primary(def.name.span.clone(), "same name as a built-in")
+                    .note(format!("every `{n}(...)` in this file would call this fn instead of the built-in"))
+                    .help("rename the fn")
+                    .help("if hiding the built-in is intended, say so with `#allow(shadowed_builtin, \"<why>\")`"),
+            );
+        }
+    }
+
     fn fn_item(&mut self, index: usize, def: &'p FnDef, registered: bool) -> Option<Stmt> {
         if !registered {
             if self.duplicate_name(&def.name) {
                 return None;
             }
             self.fns.insert(def.name.name.clone(), FnEntry { def, index, used: Cell::new(false) });
+            self.lint_shadowed_builtin(def);
         }
         // parameters
         let mut ok = true;
@@ -857,10 +883,11 @@ impl<'p, 'l> Checker<'p, 'l> {
             };
             let value = texpr(TKind::Param { index: i, name: p.name.name.clone() }, ty.clone(), p.name.span.clone());
             frame.insert(p.name.name.clone(), Local { kind: LocalKind::Value(value), span: p.name.span.clone(), used: Cell::new(false) });
-            export_params.push(ExportParam { name: p.name.name.clone(), ty: ty.clone() });
+            export_params.push(ExportParam { name: p.name.name.clone(), ty: ty.clone(), range: None });
         }
         self.add_local_aliases(&mut frame, def);
         let saved = std::mem::replace(&mut self.locals, frame);
+        self.param_ranges.clear();
         let bang = def.bang.clone().expect("checked above");
         let before = self.diags.len();
         self.exporting = true;
@@ -908,6 +935,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             // inserting one record returns exactly one row, unless a conflict skips it
             let exact = exact_agg || one && matches!(&kind, StmtKind::Insert(i) if !matches!(&i.conflict, Some(c) if c.action == crate::ir::ConflictAction::Nothing));
             self.check_export_ret(r, kind.result_cols(), one, exact, def);
+        }
+        for (i, p) in export_params.iter_mut().enumerate() {
+            p.range = self.param_ranges.get(&i).map(|&m| (-m, m));
         }
         let span = def.body.span.clone();
         let ctes = self.take_ctes();
@@ -957,12 +987,23 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return;
         }
-        let table = |cols: &[OutCol]| {
+        let table = |sel: &Select| {
             Rc::new(Table {
                 name: name.name.clone(),
-                columns: cols
+                columns: sel
+                    .cols
                     .iter()
-                    .map(|c| crate::schema::Column { name: c.name.clone(), ty: c.expr.ty.clone(), decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false })
+                    .enumerate()
+                    .map(|(i, c)| crate::schema::Column {
+                        name: c.name.clone(),
+                        ty: c.expr.ty.clone(),
+                        decl: String::new(),
+                        pk: false,
+                        has_default: false,
+                        generated: false,
+                        rowid_alias: false,
+                        format_checked: cte_dates_checked(sel, i),
+                    })
                     .collect(),
                 fks: Vec::new(),
                 indexes: Vec::new(),
@@ -972,7 +1013,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 ..Default::default()
             })
         };
-        let entry = CteEntry { db: db.clone(), table: table(&base.cols), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
+        let entry = CteEntry { db: db.clone(), table: table(&base), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
         let Some((op_name, step_expr)) = step else {
             self.ctes.insert(name.name.clone(), CteEntry { deps, ..entry });
             return;
@@ -1029,6 +1070,15 @@ impl<'p, 'l> Checker<'p, 'l> {
         let e = self.ctes.get_mut(&name.name).expect("inserted above");
         e.select.compound.push((op, step_sel));
         e.deps = deps;
+        // the step's rows may hold unchecked date text the base does not
+        let checked: Vec<bool> = (0..e.select.cols.len()).map(|i| cte_dates_checked(&e.select, i)).collect();
+        if checked.iter().zip(&e.table.columns).any(|(c, col)| *c != col.format_checked) {
+            let mut t = (*e.table).clone();
+            for (col, c) in t.columns.iter_mut().zip(checked) {
+                col.format_checked = c;
+            }
+            e.table = Rc::new(t);
+        }
     }
 
     /// The query of a `let`: rows must be chosen explicitly (`.where` / `.all_rows()`); all
@@ -1743,7 +1793,9 @@ impl<'p, 'l> Checker<'p, 'l> {
                     return None;
                 }
                 let ty = c.ty.with_nullable(c.ty.nullable || src.nullable);
-                Some(texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty, sp.clone()))
+                let mut t = texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty, sp.clone());
+                t.unchecked_date = matches!(c.ty.base, Base::Date | Base::Time | Base::DateTime) && !c.format_checked;
+                Some(t)
             }
             None => {
                 let mut d = if t.name.is_empty() {

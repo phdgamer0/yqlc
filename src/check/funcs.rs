@@ -22,6 +22,48 @@ fn unit_of(n: &str) -> Unit {
     }
 }
 
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The year of a day number from `days_from_civil`.
+fn year_from_days(z: i64) -> i64 {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    yoe + era * 400 + i64::from(mp >= 10)
+}
+
+/// The year of canonical date text (`YYYY-MM-DD[ HH:MM:SS…]`) shifted by `n` units, or None when
+/// the shift itself overflows (then it is certainly out of range: `Some(i64::MAX)`).
+fn shifted_year(s: &str, unit: Unit, n: Option<i64>) -> Option<i64> {
+    let Some(n) = n else { return Some(i64::MAX) };
+    let num = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let secs = if s.len() >= 19 { num(11, 13)? * 3600 + num(14, 16)? * 60 + num(17, 19)? } else { 0 };
+    let days = days_from_civil(y, m, d);
+    let per = match unit {
+        Unit::Years => return Some(y.saturating_add(n)),
+        // the day may overflow into the next month, but never past December 31
+        Unit::Months => return Some((y * 12 + m - 1).saturating_add(n).div_euclid(12)),
+        Unit::Days => 86_400,
+        Unit::Hours => 3_600,
+        Unit::Minutes => 60,
+        Unit::Seconds => 1,
+    };
+    let total = (days * 86_400 + secs).checked_add(n.checked_mul(per)?)?;
+    Some(year_from_days(total.div_euclid(86_400)))
+}
+
 fn unparen(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Paren(inner) => unparen(inner),
@@ -29,7 +71,42 @@ fn unparen(e: &Expr) -> &Expr {
     }
 }
 
+/// Functions whose result is canonical date text (or not a date).
+fn is_date_func(f: &Func) -> bool {
+    matches!(f, Func::Now | Func::Today | Func::Extract(_) | Func::DateOf | Func::DateTimeOf | Func::TimeOf | Func::DiffDays | Func::DateAdd { .. })
+}
+
 impl<'p> Checker<'p, '_> {
+    /// The first date column in `e` whose text format nothing enforces. Date functions produce
+    /// canonical text, so their arguments are checked where they are written instead.
+    pub(super) fn unchecked_date_column(e: &TExpr) -> Option<(Span, String, Base)> {
+        match &e.kind {
+            TKind::Func { func, .. } if is_date_func(func) => None,
+            TKind::Column { name, .. } => e.unchecked_date.then(|| (e.span.clone(), name.clone(), e.ty.base.clone())),
+            _ => e.children().into_iter().find_map(Self::unchecked_date_column),
+        }
+    }
+
+    /// `unchecked_date_format` for a date function applied to `t`.
+    fn lint_date_format(&mut self, t: &TExpr, row: Option<&Row>, what: &str) {
+        if row.is_some_and(|r| !r.sqlite) {
+            return;
+        }
+        let Some((sp, col, base)) = Self::unchecked_date_column(t) else { return };
+        let f = match base {
+            Base::Date => "date",
+            Base::Time => "time",
+            _ => "datetime",
+        };
+        self.emit(
+            Diagnostic::lint(Lint::UncheckedDateFormat, format!("{what} on `{col}`, whose date format nothing checks"))
+                .primary(sp, "date text as stored in the database")
+                .note("SQLite's date functions return NULL for text in another format (e.g. `2021/01/31`), although the type says the value is never NULL")
+                .help(format!("enforce the format with a CHECK constraint on the column, `CHECK (\"{col}\" IS {f}(\"{col}\"))`; tables made with `create table` have one"))
+                .help("if every stored value is canonical, say so once for the file: `#allow(unchecked_date_format, \"<why>\");`"),
+        );
+    }
+
     /// `name(...)` when `name` is a built-in function rather than an fn of the file.
     fn builtin_call<'e>(&self, e: &'e Expr, names: &[&str]) -> Option<(&'e Ident, &'e [Arg])> {
         match &unparen(e).kind {
@@ -107,6 +184,37 @@ impl<'p> Checker<'p, '_> {
             Unit::Minutes => 3_652_425 * 24 * 60,
             Unit::Seconds => 3_652_425 * 24 * 3600,
         };
+        // a parameter gets the range in the manifest; any other count may leave it, so the
+        // result may be NULL
+        let mut nullable = false;
+        let param = match &n.kind {
+            TKind::Param { index, .. } => Some(*index),
+            TKind::Unary { op: UnOp::Neg, expr } => match expr.kind {
+                TKind::Param { index, .. } => Some(index),
+                _ => None,
+            },
+            _ => None,
+        };
+        match (&n.kind, param) {
+            (TKind::Int(_), _) => {}
+            (_, Some(index)) => {
+                let m = self.param_ranges.entry(index).or_insert(max as i64);
+                *m = (*m).min(max as i64);
+            }
+            _ => nullable = true,
+        }
+        // a literal date shifted by a constant: the result is known
+        if let (TKind::Date(s) | TKind::DateTime(s), TKind::Int(v)) = (&l.kind, &n.kind)
+            && let Some(year) = shifted_year(s, unit, if op == BinOp::Sub { v.checked_neg() } else { Some(*v) })
+            && !(0..=9999).contains(&year)
+        {
+            self.emit(
+                Diagnostic::error("E0313", format!("the result is in the year {year}, outside 0000-9999"))
+                    .primary(sp.clone(), "out of range")
+                    .note("SQLite's date functions return NULL outside that range"),
+            );
+            return None;
+        }
         if let TKind::Int(v) = n.kind
             && v.unsigned_abs() > max
         {
@@ -121,7 +229,8 @@ impl<'p> Checker<'p, '_> {
         if !self.not_null(&l, &what) || !self.not_null(&n, &format!("in `{}(...)`", name.name)) {
             return None;
         }
-        let ty = Ty::new(l.ty.base.clone());
+        self.lint_date_format(&l, row, &format!("`{} {}(...)`", op.symbol(), name.name));
+        let ty = Ty { base: l.ty.base.clone(), nullable };
         Some(texpr(TKind::Func { func: Func::DateAdd { unit, sub: op == BinOp::Sub }, args: vec![l, n] }, ty, sp))
     }
 
@@ -300,6 +409,9 @@ impl<'p> Checker<'p, '_> {
                     self.emit(Diagnostic::error("E0316", format!("cannot convert `{}` to `{n}`", t.ty)).primary(sp, "unsupported conversion"));
                     return None;
                 }
+                if !parse {
+                    self.lint_date_format(&t, row, &format!("`{n}(...)`"));
+                }
                 // text SQLite cannot read as a date becomes NULL
                 let ty = Ty { base: to, nullable: t.ty.nullable || parse };
                 Some(texpr(TKind::Func { func, args: vec![t] }, ty, sp))
@@ -333,6 +445,7 @@ impl<'p> Checker<'p, '_> {
         if !self.not_null(&t, &format!("with `.{m}()`")) {
             return None;
         }
+        self.lint_date_format(&t, row, &format!("`.{m}()`"));
         if m == "diff_days" {
             if !self.arg_count(name, args, 1, &call) {
                 return None;
@@ -353,6 +466,7 @@ impl<'p> Checker<'p, '_> {
             if !self.not_null(&o, "in `.diff_days()`") {
                 return None;
             }
+            self.lint_date_format(&o, row, "`.diff_days()`");
             return Some(texpr(TKind::Func { func: Func::DiffDays, args: vec![t, o] }, Ty::new(Base::I64), sp));
         }
         if !self.arg_count(name, args, 0, &call) {
