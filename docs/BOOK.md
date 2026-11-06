@@ -74,7 +74,7 @@ Every example uses the *Chinook* sample database (a music store) in
 > (long column lists are shortened with `…`). Examples that YQL rejects are marked with the error
 > code they produce, and the reason is explained next to them. Chinook's date columns have no
 > CHECK on their format, so the examples also assume the file says
-> `#allow(unchecked_date_format, "Chinook dates are canonical");` (§8.10).
+> `#allow(unenforced_types, "Chinook dates are canonical");` (§8.10).
 >
 > The Chinook tables used most often are `Track(TrackId, Name, AlbumId?, MediaTypeId, GenreId?,
 > Composer?, Milliseconds, Bytes?, UnitPrice)`, `Album(AlbumId, Title, ArtistId)`,
@@ -1077,21 +1077,14 @@ in one statement.
 
 **Checked formats.** SQLite stores dates as text, and its date functions return NULL for text in
 any other format than `YYYY-MM-DD`, `HH:MM:SS` or `YYYY-MM-DD HH:MM:SS[.fff]`. A `DateTime` column
-holding `2021/01/31` would make `.year()` NULL although its type is `i32`. So the date functions
-of this section need to know that the column's format is enforced:
-
-- Tables made with `create table` (chapter 15) get a CHECK constraint on every date column, such as
-  `CHECK ("d" IS date("d"))`, and SQLite refuses any other text.
-- On a column without such a check, a date function is the deny-by-default lint
-  `unchecked_date_format`. Add the constraint to the table, or, if you know the stored dates are
-  canonical, say so once for the file:
-
-```yql error=unchecked_date_format
-Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;   -- no CHECK on InvoiceDate
-```
+holding `2021/01/31` would make `.year()` NULL although its type is `i32`. That can't happen:
+tables made with `create table` (chapter 15) refuse such text with a CHECK constraint, and a column
+whose format nothing enforces is checked when it is read, so the statement fails with
+`yqlc: Invoice.InvoiceDate holds a value that is not DateTime` instead (§18.5). If you know the
+stored values are right, the file can say so and skip those checks:
 
 ```yql
-#allow(unchecked_date_format, "Chinook stores every date as YYYY-MM-DD HH:MM:SS");
+#allow(unenforced_types, "Chinook stores every date as YYYY-MM-DD HH:MM:SS");
 
 Music.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.year() as y)!;
 ```
@@ -3036,7 +3029,7 @@ functions (§8.10) compile to them, and a few of their rules show through:
   bounds the shift, not the result: a stored date close to 9999-12-31 shifted forward still gives
   NULL, like an integer overflow.
 - **Stored text must be canonical.** A date column without a CHECK on its format raises
-  `unchecked_date_format` when a date function reads it (§8.10).
+  `unenforced_types` when a date function reads it (§8.10).
 - **Parts of a date are `i32`.** `.year()` and the other parts return `i32`, so a comparison needs
   an `i32` literal: `.InvoiceDate.year() == 2022i32`.
 - **Text SQLite cannot read becomes NULL.** That is why `Date("…")` and the other conversions from
@@ -3485,7 +3478,7 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `unused_db` | warn | a database that is never used | |
 | `shadowed_binding` | warn | a parameter, local alias or lambda parameter that hides a top-level name | `fn f(Music: i64)` |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function | `fn days(n: i64) = …` (§13.6) |
-| `unchecked_date_format` | **deny** | a date function on a date column without a CHECK on its format | `.InvoiceDate.year()` on Chinook (§8.10) |
+| `unenforced_types` | **deny** | a date function on a date column without a CHECK on its format | `.InvoiceDate.year()` on Chinook (§8.10) |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment | |
 | `impact` | — | not a lint, but `#allow(impact, "reason")` exempts an item from thresholds | §14.8 |
 

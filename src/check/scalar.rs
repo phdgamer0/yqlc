@@ -550,7 +550,7 @@ impl<'p> Checker<'p, '_> {
                     self.emit(Diagnostic::error("E0316", "`Json` values cannot be compared").primary(sp.clone(), "comparison of Json"));
                     return None;
                 }
-                let join_key = op == BinOp::Eq && row.is_some_and(|r| r.on_cond) && matches!(l.kind, TKind::Column { .. }) && matches!(r.kind, TKind::Column { .. });
+                let join_key = op == BinOp::Eq && row.is_some_and(|r| r.on_cond) && matches!(l.unguarded().kind, TKind::Column { .. }) && matches!(r.unguarded().kind, TKind::Column { .. });
                 if !join_key && (!self.not_null(&l, "in a comparison") | !self.not_null(&r, "in a comparison")) {
                     return None;
                 }

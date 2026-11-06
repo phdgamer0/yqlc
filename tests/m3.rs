@@ -17,7 +17,7 @@ fn fresh_db() -> PathBuf {
 }
 
 fn comp_on(db: &std::path::Path, body: &str) -> (Compiled, String) {
-    let src = format!("#M = sqlite(\"{}\");\n{body}\n", db.display());
+    let src = format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n", db.display());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     (c, src)
 }
@@ -278,7 +278,7 @@ fn exported_writes_have_exec_kinds() {
     let db = fresh_db();
     let (c, _) = comp_on(
         &db,
-        "--- a\nfn add(name: String<120>) = M.Genre.insert({ Name: name })!;\n--- b\nfn rename(id: i64, name: String<120>) = M.Genre.where(.GenreId == id).update({ Name: name })!;\n--- c\nfn add_one(name: String<120>) -> i64 = M.Genre.insert({ Name: name }).returning(.GenreId)!;\n#allow(unguarded_length, \"test\");",
+        "--- a\nfn add(name: String<120>) = M.Genre.insert({ Name: name })!;\n--- b\nfn rename(id: i64, name: String<120>) = M.Genre.where(.GenreId == id).update({ Name: name })!;\n--- c\nfn add_one(name: String<120>) -> i64 = M.Genre.insert({ Name: name }).returning(.GenreId)!;",
     );
     let sql = &c.outputs[0].sql;
     assert!(sql.contains("-- name: add :exec"), "{sql}");

@@ -211,7 +211,8 @@ fn natural_name(e: &Expr) -> Option<(String, Span)> {
 
 /// The first column reference in `e` that is neither a grouping key nor inside an aggregate.
 fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
-    if keys.iter().any(|k| k.same(e)) || matches!(e.kind, TKind::Agg { .. }) {
+    // a guard checks the value, it does not change which value it is
+    if keys.iter().any(|k| k.unguarded().same(e.unguarded())) || matches!(e.kind, TKind::Agg { .. }) {
         return None;
     }
     if let TKind::Column { .. } = e.kind {
@@ -535,8 +536,7 @@ impl<'p> Checker<'p, '_> {
                 (Base::Str(_), Base::Str(_)) => Base::Str(None),
                 (b, _) => b.clone(),
             };
-            let checked = Self::unchecked_date_column(&l.expr).is_none() && Self::unchecked_date_column(&r.expr).is_none();
-            cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }, checked));
+            cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }, true));
         }
         // types of the combined output: widen the first part's columns
         for (c, (_, ty, _)) in left.cols.iter_mut().zip(&cols) {
@@ -549,7 +549,7 @@ impl<'p> Checker<'p, '_> {
             name: String::new(),
             columns: cols
                 .into_iter()
-                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: false })
+                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: format_checked, type_checked: true })
                 .collect(),
             fks: Vec::new(),
             indexes: Vec::new(),
@@ -905,7 +905,7 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0301", format!("expected `i64`, found `{}`", t.ty)).primary(t.span, format!("{what}s are `i64`")));
             return None;
         }
-        match t.kind {
+        match t.unguarded().kind {
             TKind::Int(n) if n < 0 => {
                 self.emit(Diagnostic::error("E0313", format!("{what}s cannot be negative")).primary(t.span, "negative"));
                 None
@@ -1061,7 +1061,7 @@ impl<'p> Checker<'p, '_> {
         fn plain(e: &TExpr) -> bool {
             match &e.kind {
                 TKind::Str(_) | TKind::Param { .. } => true,
-                TKind::Truncate { .. } | TKind::Func { .. } | TKind::Cast { .. } | TKind::Binary { op: BinOp::Concat | BinOp::Coalesce, .. } => e.children().into_iter().any(plain),
+                TKind::Truncate { .. } | TKind::Func { .. } | TKind::Cast { .. } | TKind::Guard { .. } | TKind::Binary { op: BinOp::Concat | BinOp::Coalesce, .. } => e.children().into_iter().any(plain),
                 _ => false,
             }
         }
@@ -1358,7 +1358,7 @@ impl<'p> Checker<'p, '_> {
         let row = self.row_of(q, AggCtx::Forbidden("in `.on_conflict(...)`"));
         let mut target: Vec<String> = Vec::new();
         for a in args {
-            match self.scalar(&a.expr, Some(&row)) {
+            match self.scalar(&a.expr, Some(&row)).map(|t| t.unguarded().clone()) {
                 Some(TExpr { kind: TKind::Column { name, .. }, .. }) => target.push(name),
                 Some(t) if !t.ty.is_error() => {
                     self.emit(Diagnostic::error("E0312", "expected a column").primary(a.expr.span.clone(), "the conflict target is a list of columns"));
@@ -1821,7 +1821,8 @@ impl<'p> Checker<'p, '_> {
                     continue;
                 }
                 let ty = c.ty.with_nullable(c.ty.nullable || s.nullable);
-                cols.push(OutCol { expr: texpr(TKind::Column { table: s.alias.clone(), name: c.name.clone() }, ty, span.clone()), name: c.name.clone() });
+                let e = self.column_value(s, c, ty, span.clone());
+                cols.push(OutCol { expr: e, name: c.name.clone() });
             }
         }
         if !dups.is_empty() {

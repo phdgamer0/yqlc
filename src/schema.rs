@@ -19,6 +19,10 @@ pub struct Column {
     pub format_checked: bool,
     /// A `String<N>` column whose length a CHECK constraint enforces (`length(c) <= N`).
     pub length_checked: bool,
+    /// Every value is what the YQL type says (type, and for text, dates, UUIDs and JSON also the
+    /// format, length and no NUL), enforced by STRICT or by CHECK constraints. Otherwise reads
+    /// are checked at run time.
+    pub type_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +320,7 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
             if let Some(sql) = sql {
                 mark_format_checks(&mut columns, &sql);
+                mark_type_checks(&mut columns, &sql, strict);
                 let (flat, in_str) = flatten_sql(&sql);
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
@@ -364,7 +369,7 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
             let generated = hidden == 2 || hidden == 3;
             // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
             let has_default = has_default && !(notnull && dflt_is_null);
-            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false });
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false });
         }
     }
     Ok((columns, pk_count))
@@ -403,6 +408,42 @@ fn mark_format_checks(columns: &mut [Column], sql: &str) {
         // length() stops at a NUL character, so the length is only bounded when NUL is refused
         let no_nul = flat.match_indices(&format!("check(instr(cast({name}asblob),x'00')=0)")).any(|(i, _)| !in_str[i]);
         c.length_checked = length && no_nul;
+    }
+}
+
+/// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
+/// YQL type says. The checks are the ones `create table` writes, e.g.
+/// `CHECK (typeof(c) IN ('integer', 'null'))`.
+fn mark_type_checks(columns: &mut [Column], sql: &str, strict: bool) {
+    let (flat, in_str) = flatten_sql(sql);
+    let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
+    for c in columns.iter_mut() {
+        let n: String = c.name.chars().flat_map(char::to_lowercase).collect();
+        let typeof_is = |kinds: &[&str]| {
+            let list = kinds.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",");
+            let mut pats = vec![format!("check(typeof({n})in({list},'null'))"), format!("check(typeof({n})in({list}))")];
+            if kinds.len() == 1 {
+                pats.push(format!("check(typeof({n})='{}')", kinds[0]));
+            }
+            pats.iter().any(|p| at_code(p))
+        };
+        let decl = c.decl.to_ascii_uppercase();
+        let strict_is = |t: &str| strict && decl.split('(').next().is_some_and(|d| d.trim() == t);
+        let no_nul = at_code(&format!("check(instr(cast({n}asblob),x'00')=0)"));
+        c.type_checked = c.rowid_alias
+            || match &c.ty.base {
+                Base::I64 => strict_is("INTEGER") || strict_is("INT") || typeof_is(&["integer"]),
+                Base::F64 => strict_is("REAL") || typeof_is(&["real"]),
+                Base::Decimal => typeof_is(&["integer", "real"]),
+                Base::Bool => at_code(&format!("check({n}in(0,1))")),
+                Base::Str(Some(_)) => c.length_checked && (strict_is("TEXT") || typeof_is(&["text"])),
+                Base::Str(None) => no_nul && (strict_is("TEXT") || typeof_is(&["text"])),
+                Base::Date | Base::Time | Base::DateTime => c.format_checked,
+                Base::Uuid => at_code(&format!("check({n}glob'")) && typeof_is(&["text"]),
+                Base::Json => at_code(&format!("check(json_valid({n}))")) && typeof_is(&["text"]),
+                Base::Bytes => strict_is("BLOB") || typeof_is(&["blob"]),
+                _ => false,
+            };
     }
 }
 

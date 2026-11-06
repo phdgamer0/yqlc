@@ -286,7 +286,7 @@ fn in_to_exists(e: &mut TExpr, log: &mut Log) {
     }
     let mut sel = (**select).clone();
     let col = sel.cols[0].expr.clone();
-    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone(), unchecked_date: false };
+    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone() };
     sel.wheres.push(eq);
     sel.distinct = false;
     log.push((e.span.clone(), "rewrote `.in(subquery)` as EXISTS: the column is never NULL, and EXISTS stops at the first match".to_string()));
@@ -572,6 +572,7 @@ fn simplify(e: &mut TExpr, log: &mut Log) {
         }
         TKind::Agg { arg: Some(a), .. } => rec(a),
         TKind::Window(w) => w.exprs_mut().for_each(rec),
+        TKind::Guard { expr: inner, .. } => rec(inner),
         TKind::Case { scrutinee, whens, otherwise } => {
             if let Some(x) = scrutinee {
                 rec(x);
@@ -637,17 +638,17 @@ mod tests {
     use crate::types::{Base, Ty};
 
     fn int(v: i64) -> TExpr {
-        TExpr { kind: TKind::Int(v), ty: Ty::new(Base::I64), span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Int(v), ty: Ty::new(Base::I64), span: 0..0 }
     }
     fn b(v: bool) -> TExpr {
-        TExpr { kind: TKind::Bool(v), ty: Ty::bool(), span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Bool(v), ty: Ty::bool(), span: 0..0 }
     }
     fn col() -> TExpr {
-        TExpr { kind: TKind::Column { table: "T".into(), name: "c".into() }, ty: Ty::bool(), span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Column { table: "T".into(), name: "c".into() }, ty: Ty::bool(), span: 0..0 }
     }
     fn bin(op: BinOp, l: TExpr, r: TExpr) -> TExpr {
         let ty = l.ty.clone();
-        TExpr { kind: TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, span: 0..0, unchecked_date: false }
+        TExpr { kind: TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, span: 0..0 }
     }
 
     #[test]
@@ -675,7 +676,7 @@ mod tests {
         let mut e = bin(BinOp::Or, col(), b(true));
         expr(&mut e);
         assert_eq!(e.kind, TKind::Bool(true));
-        let mut e = TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(col()) }, ty: Ty::bool(), span: 0..0, unchecked_date: false }) }, ty: Ty::bool(), span: 0..0, unchecked_date: false };
+        let mut e = TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(col()) }, ty: Ty::bool(), span: 0..0 }) }, ty: Ty::bool(), span: 0..0 };
         expr(&mut e);
         assert_eq!(e.kind, col().kind);
     }

@@ -628,7 +628,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             .map(|c| {
                 let is_pk = pk_cols.contains(&c.name);
                 let decl = crate::types::sqlite_decl(&c.ty.base, c.auto, is_pk && single).unwrap_or_default();
-                Column { name: c.name.clone(), ty: c.ty.clone(), decl, pk: is_pk, has_default: c.default.is_some(), generated: false, rowid_alias: c.auto, format_checked: is_date(&c.ty.base), length_checked: matches!(c.ty.base, Base::Str(Some(_))) }
+                Column { name: c.name.clone(), ty: c.ty.clone(), decl, pk: is_pk, has_default: c.default.is_some(), generated: false, rowid_alias: c.auto, format_checked: is_date(&c.ty.base), length_checked: matches!(c.ty.base, Base::Str(Some(_))), type_checked: true }
             })
             .collect();
         let fks = cols.iter().filter_map(|c| c.refs.as_ref().map(foreign_key(&c.name))).collect();
@@ -669,7 +669,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             }
             Ddl::AddColumn { table, col } => edit(tables, table, &mut |t| {
                 let decl = crate::types::sqlite_decl(&col.ty.base, false, false).unwrap_or_default();
-                t.columns.push(Column { name: col.name.clone(), ty: col.ty.clone(), decl, pk: false, has_default: col.default.is_some(), generated: false, rowid_alias: false, format_checked: is_date(&col.ty.base), length_checked: matches!(col.ty.base, Base::Str(Some(_))) });
+                t.columns.push(Column { name: col.name.clone(), ty: col.ty.clone(), decl, pk: false, has_default: col.default.is_some(), generated: false, rowid_alias: false, format_checked: is_date(&col.ty.base), length_checked: matches!(col.ty.base, Base::Str(Some(_))), type_checked: true });
                 if let Some(r) = &col.refs {
                     t.fks.push(foreign_key(&col.name)(r));
                 }
