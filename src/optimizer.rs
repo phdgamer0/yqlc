@@ -117,6 +117,21 @@ fn conjuncts(e: &TExpr) -> Vec<&TExpr> {
     }
 }
 
+/// Values SQLite stores and compares as text, so a collation applies to them.
+pub fn stored_as_text(b: &crate::types::Base) -> bool {
+    use crate::types::Base;
+    !matches!(b, Base::I32 | Base::I64 | Base::F64 | Base::Decimal | Base::Bool | Base::Bytes)
+}
+
+/// Whether SQLite may take a collation from `e`: a column, also through `CAST` and unary operators.
+fn carries_collation(e: &TExpr) -> bool {
+    match &e.kind {
+        TKind::Column { .. } => true,
+        TKind::Cast { expr, .. } | TKind::Unary { expr, .. } => carries_collation(expr),
+        _ => false,
+    }
+}
+
 /// The columns of `alias` that a join condition fixes to one value each: conjuncts `alias.c = x`
 /// where `x` does not depend on `alias`. SQLite compares text with the collation of the left
 /// operand when it is a column, so for text `alias.c` must be on the left, or `x` must not be a
@@ -132,7 +147,7 @@ fn pinned_columns<'a>(on: &'a TExpr, alias: &str) -> Vec<&'a str> {
             };
             match (col(lhs), col(rhs)) {
                 (Some(n), None) if !mentions(rhs, alias) => Some(n),
-                (None, Some(n)) if !mentions(lhs, alias) && !(lhs.ty.base.is_str() && matches!(lhs.kind, TKind::Column { .. })) => Some(n),
+                (None, Some(n)) if !mentions(lhs, alias) && !(stored_as_text(&rhs.ty.base) && carries_collation(lhs)) => Some(n),
                 _ => None,
             }
         })
@@ -141,7 +156,16 @@ fn pinned_columns<'a>(on: &'a TExpr, alias: &str) -> Vec<&'a str> {
 
 /// A `left_join` none of whose columns are used, joined on a unique key of its table: every row
 /// has at most one match, so the join neither adds nor removes rows and can be dropped.
+/// A row limit without an order: which rows it keeps depends on the plan, so rewrites that may
+/// change the plan are skipped to keep the rows the same at every level.
+fn unordered_limit(sel: &Select) -> bool {
+    (sel.limit.is_some() || sel.offset.is_some()) && sel.order.is_empty()
+}
+
 fn eliminate_left_joins(sel: &mut Select, log: &mut Log) {
+    if unordered_limit(sel) {
+        return;
+    }
     let mut i = sel.joins.len();
     while i > 0 {
         i -= 1;
@@ -169,7 +193,7 @@ fn eliminate_left_joins(sel: &mut Select, log: &mut Log) {
 /// `.distinct()` when every row already differs: the selected columns include a NOT NULL unique
 /// key of every source.
 fn drop_distinct(sel: &mut Select, log: &mut Log) {
-    if !sel.distinct || !sel.compound.is_empty() || !sel.group_by.is_empty() || sel.cols.iter().any(|c| c.expr.has_agg()) {
+    if !sel.distinct || unordered_limit(sel) || !sel.compound.is_empty() || !sel.group_by.is_empty() || sel.cols.iter().any(|c| c.expr.has_agg()) {
         return;
     }
     let selected: Vec<(&str, &str)> = sel
@@ -215,7 +239,7 @@ fn prune_ctes(s: &mut Stmt, log: &mut Log) {
     };
     for i in 0..s.ctes.len() {
         let c = &s.ctes[i];
-        if c.recursive || c.select.distinct || !c.select.compound.is_empty() {
+        if c.recursive || c.select.distinct || unordered_limit(&c.select) || !c.select.compound.is_empty() {
             continue;
         }
         let mut names: Vec<&str> = Vec::new();
