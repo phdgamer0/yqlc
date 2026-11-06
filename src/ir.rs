@@ -9,6 +9,9 @@ pub struct TExpr {
     pub kind: TKind,
     pub ty: Ty,
     pub span: Span,
+    /// A column holding date text whose format nothing enforces (no CHECK constraint): date
+    /// functions on it could return NULL (lint `unchecked_date_format`).
+    pub unchecked_date: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

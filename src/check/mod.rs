@@ -23,6 +23,12 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Whether output column `i` of a query (every part of a set operation) holds only date text in
+/// the canonical format.
+fn cte_dates_checked(sel: &Select, i: usize) -> bool {
+    std::iter::once(sel).chain(sel.compound.iter().map(|(_, s)| s)).all(|s| s.cols.get(i).is_none_or(|c| Checker::unchecked_date_column(&c.expr).is_none()))
+}
+
 /// Loads the schema for `#Name = dialect("conn")`.
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
@@ -278,7 +284,7 @@ fn is_lit(e: &TExpr) -> bool {
 }
 
 fn texpr(kind: TKind, ty: Ty, span: Span) -> TExpr {
-    TExpr { kind, ty, span }
+    TExpr { kind, ty, span, unchecked_date: false }
 }
 
 /// Whether a value of type `actual` may be passed where `expected` is required: same type,
@@ -808,7 +814,7 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// `registered`: the name was entered when the item was reached (exported fns are checked later).
     /// `shadowed_builtin`: an fn named like a built-in function.
     fn lint_shadowed_builtin(&mut self, def: &FnDef) {
-        if FUNCTIONS.contains(&def.name.name.as_str()) {
+        if FUNCTIONS.contains(&def.name.name.as_str()) || FUTURE_FUNCTIONS.contains(&def.name.name.as_str()) {
             let n = &def.name.name;
             let what = if funcs::INTERVALS.contains(&n.as_str()) { "interval" } else if funcs::WINDOW_FUNCTIONS.contains(&n.as_str()) { "window function" } else { "function" };
             self.emit(
@@ -981,12 +987,14 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return;
         }
-        let table = |this: &Self, cols: &[OutCol]| {
+        let table = |sel: &Select| {
             Rc::new(Table {
                 name: name.name.clone(),
-                columns: cols
+                columns: sel
+                    .cols
                     .iter()
-                    .map(|c| crate::schema::Column {
+                    .enumerate()
+                    .map(|(i, c)| crate::schema::Column {
                         name: c.name.clone(),
                         ty: c.expr.ty.clone(),
                         decl: String::new(),
@@ -994,7 +1002,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         has_default: false,
                         generated: false,
                         rowid_alias: false,
-                        format_checked: this.unchecked_date_column(&c.expr, None).is_none(),
+                        format_checked: cte_dates_checked(sel, i),
                     })
                     .collect(),
                 fks: Vec::new(),
@@ -1005,7 +1013,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 ..Default::default()
             })
         };
-        let entry = CteEntry { db: db.clone(), table: table(self, &base.cols), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
+        let entry = CteEntry { db: db.clone(), table: table(&base), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
         let Some((op_name, step_expr)) = step else {
             self.ctes.insert(name.name.clone(), CteEntry { deps, ..entry });
             return;
@@ -1062,6 +1070,15 @@ impl<'p, 'l> Checker<'p, 'l> {
         let e = self.ctes.get_mut(&name.name).expect("inserted above");
         e.select.compound.push((op, step_sel));
         e.deps = deps;
+        // the step's rows may hold unchecked date text the base does not
+        let checked: Vec<bool> = (0..e.select.cols.len()).map(|i| cte_dates_checked(&e.select, i)).collect();
+        if checked.iter().zip(&e.table.columns).any(|(c, col)| *c != col.format_checked) {
+            let mut t = (*e.table).clone();
+            for (col, c) in t.columns.iter_mut().zip(checked) {
+                col.format_checked = c;
+            }
+            e.table = Rc::new(t);
+        }
     }
 
     /// The query of a `let`: rows must be chosen explicitly (`.where` / `.all_rows()`); all
@@ -1776,7 +1793,9 @@ impl<'p, 'l> Checker<'p, 'l> {
                     return None;
                 }
                 let ty = c.ty.with_nullable(c.ty.nullable || src.nullable);
-                Some(texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty, sp.clone()))
+                let mut t = texpr(TKind::Column { table: src.alias.clone(), name: c.name.clone() }, ty, sp.clone());
+                t.unchecked_date = matches!(c.ty.base, Base::Date | Base::Time | Base::DateTime) && !c.format_checked;
+                Some(t)
             }
             None => {
                 let mut d = if t.name.is_empty() {

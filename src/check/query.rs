@@ -535,7 +535,7 @@ impl<'p> Checker<'p, '_> {
                 (Base::Str(_), Base::Str(_)) => Base::Str(None),
                 (b, _) => b.clone(),
             };
-            let checked = self.unchecked_date_column(&l.expr, None).is_none() && self.unchecked_date_column(&r.expr, None).is_none();
+            let checked = Self::unchecked_date_column(&l.expr).is_none() && Self::unchecked_date_column(&r.expr).is_none();
             cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }, checked));
         }
         // types of the combined output: widen the first part's columns

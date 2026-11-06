@@ -362,20 +362,81 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
     Ok((columns, pk_count))
 }
 
-/// Marks the date columns whose format a CHECK constraint enforces: `c IS date(c)` (or `=`), and
-/// `datetime(c)` / `time(c)` for the other types, as `create table` writes them.
+/// Marks the date columns whose format a CHECK constraint enforces. The whole constraint must be
+/// `c IS date(c)` (or `=`; `datetime` / `time` for the other types), or exactly what
+/// `create table` writes; a check that adds `OR …` does not enforce the format.
 fn mark_format_checks(columns: &mut [Column], sql: &str) {
-    let flat: String = sql.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '`' | '[' | ']')).flat_map(char::to_lowercase).collect();
+    let (flat, in_str) = flatten_sql(sql);
+    let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
     for c in columns.iter_mut() {
-        let f = match c.ty.base {
-            Base::Date => "date",
-            Base::DateTime => "datetime",
-            Base::Time => "time",
+        let (f, ours) = match c.ty.base {
+            Base::Date => ("date", None),
+            Base::DateTime => ("datetime", Some("%y-%m-%d %h:%m:%f")),
+            Base::Time => ("time", Some("%h:%m:%f")),
             _ => continue,
         };
-        let n: String = c.name.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
-        c.format_checked = flat.contains(&format!("check({n}is{f}({n})")) || flat.contains(&format!("check({n}={f}({n})"));
+        let n: String = c.name.chars().flat_map(char::to_lowercase).collect();
+        let mut pats = vec![format!("check({n}is{f}({n}))"), format!("check({n}={f}({n}))"), format!("check({n}=={f}({n}))")];
+        if let Some(fmt) = ours {
+            pats.push(format!("check({n}is{f}({n})or{n}isstrftime('{fmt}',{n}))"));
+        }
+        c.format_checked = pats.iter().any(|p| at_code(p));
     }
+}
+
+/// Lowercased SQL without comments, identifier quotes and whitespace outside string literals,
+/// and for each byte whether it is inside a string literal.
+fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
+    let mut out = String::new();
+    let mut in_str = Vec::new();
+    let push = |out: &mut String, in_str: &mut Vec<bool>, c: char, s: bool| {
+        for l in c.to_lowercase() {
+            out.push(l);
+            in_str.extend(std::iter::repeat_n(s, l.len_utf8()));
+        }
+    };
+    let cs: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '-' && cs.get(i + 1) == Some(&'-') {
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+        }
+        else if c == '/' && cs.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < cs.len() && !(cs[i] == '*' && cs.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        }
+        else if c == '\'' {
+            push(&mut out, &mut in_str, c, true);
+            i += 1;
+            while i < cs.len() {
+                push(&mut out, &mut in_str, cs[i], true);
+                if cs[i] == '\'' {
+                    if cs.get(i + 1) == Some(&'\'') {
+                        i += 1;
+                        push(&mut out, &mut in_str, '\'', true);
+                    }
+                    else {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+        }
+        else {
+            if !(c.is_whitespace() || matches!(c, '"' | '`' | '[' | ']')) {
+                push(&mut out, &mut in_str, c, false);
+            }
+            i += 1;
+        }
+    }
+    (out, in_str)
 }
 
 /// The identifier-like words of some SQL, with quotes removed.
