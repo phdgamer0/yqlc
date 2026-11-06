@@ -13,7 +13,10 @@ compiler binary. It speaks LSP over stdio and needs no initialization options. I
 - full-document sync, with diagnostics published on open, change and save (the same rustc-style
   errors and lints as `yqlc`, with their codes);
 - quick-fix code actions for machine-applicable suggestions (the fixes `yqlc fix` applies);
-- hover text for diagnostics, error codes (`E0304`) and lint names (`leading_wildcard`), as from `yqlc explain`.
+- completion of table names (after `Music.`), the columns of the statement's tables (after `.`),
+  methods, functions, keywords and the file's own aliases and fns, following in-file schema changes;
+- hover text for columns (their type), tables (their columns), fns (signature and doc comment),
+  diagnostics, error codes (`E0304`) and lint names (`leading_wildcard`), as from `yqlc explain`.
 
 The server needs the real path of each document, because database paths in
 `#Music = sqlite("./chinook.sqlite");` are relative to the `.yql` file, so both clients only attach

@@ -14,7 +14,8 @@ language that `yqlc` compiles to SQL. The language guide is `docs/BOOK.md` in th
 - Comment toggling (`--`, `/* */`), bracket matching, auto-closing of quotes including the prefixed
   literals (`date"` → `date""`), and `---` doc-comment continuation on Enter.
 - A language client that starts `yqlc lsp` (LSP over stdio): diagnostics on open/change/save,
-  quick fixes for machine-applicable suggestions, and hover text for error codes and lint names.
+  quick fixes for machine-applicable suggestions, completion of tables, columns, methods and
+  functions, and hover text for columns, tables, fns, error codes and lint names.
   Only `file:` documents are sent to the server, because database paths such as
   `#Music = sqlite("./chinook.sqlite");` are resolved relative to the `.yql` file.
 
@@ -22,7 +23,7 @@ language that `yqlc` compiles to SQL. The language guide is `docs/BOOK.md` in th
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `yql.serverPath` | `yqlc` | Path to the `yqlc` binary. The extension runs `<serverPath> lsp`. Changing it restarts the server. |
+| `yql.serverPath` | `yqlc` | Path to the `yqlc` binary (`~` is expanded). The extension runs `<serverPath> lsp`; when `yqlc` is not on `PATH` it also tries `~/.cargo/bin/yqlc`. Changing it restarts the server. |
 | `yql.trace.server` | `off` | `messages` or `verbose` logs the LSP traffic to the "YQL Language Server" output channel. |
 
 The command **YQL: Restart Language Server** restarts the server, for example after rebuilding `yqlc`.

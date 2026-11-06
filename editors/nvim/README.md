@@ -11,8 +11,8 @@ Filetype detection, syntax highlighting, filetype settings and language-server s
 | `lua/yql/init.lua` | `require("yql").setup()` registers the `yqlc lsp` language server |
 
 The language server is the `lsp` subcommand of the `yqlc` compiler. It publishes diagnostics,
-offers quick fixes (`vim.lsp.buf.code_action()`) and hover text for error codes and lint names
-(`K`). Build it with `cargo build --release` and put `target/release/yqlc` on `PATH`, or pass its
+offers quick fixes (`vim.lsp.buf.code_action()`), completion of tables, columns and methods, and
+hover text (`K`) for columns, tables, fns, error codes and lint names. Build it with `cargo build --release` and put `target/release/yqlc` on `PATH`, or pass its
 path as `cmd`.
 
 ## Install with lazy.nvim
