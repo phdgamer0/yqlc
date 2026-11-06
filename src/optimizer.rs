@@ -165,29 +165,32 @@ fn inline_ctes(s: &mut Stmt, log: &mut Log) {
             if source_count(s, &name) != 1 {
                 continue;
             }
-            let inner = s.ctes[i].select.clone();
+            let mut inner = s.ctes[i].select.clone();
+            // every alias in the statement, so a renamed one is fresh
+            let mut taken: Vec<String> = Vec::new();
+            for_each_select(s, &mut |sel| {
+                taken.push(sel.from.alias.clone());
+                taken.extend(sel.joins.iter().map(|j| j.source.alias.clone()));
+            });
             let Some(outer) = main_select(s) else { break };
             if outer.from.table != name || !outer.compound.is_empty() || !joins_keep_main_rows(outer) {
                 continue;
             }
             let alias = outer.from.alias.clone();
-            let inner_aliases: Vec<&str> = std::iter::once(inner.from.alias.as_str()).chain(inner.joins.iter().map(|j| j.source.alias.as_str())).collect();
-            if outer.joins.iter().any(|j| inner_aliases.contains(&j.source.alias.as_str())) || outer.own_exprs_mut().iter().any(|e| mentioned_in_subquery(e, &alias)) {
+            if outer.own_exprs_mut().iter().any(|e| mentioned_in_subquery(e, &alias)) {
                 continue;
             }
-            // nor may a subquery of the outer query declare one of the `let`'s aliases: references
-            // inside it would bind to the wrong table
-            let mut sub_aliases = Vec::new();
+            // an alias of the `let` that the outer query (or one of its subqueries) also declares
+            // would make references bind to the wrong table: the `let`'s gets a fresh name
+            let mut outer_aliases: Vec<String> = outer.joins.iter().map(|j| j.source.alias.clone()).collect();
             for e in outer.own_exprs_mut() {
-                subquery_aliases(e, &mut sub_aliases);
+                subquery_aliases(e, &mut outer_aliases);
             }
-            if sub_aliases.iter().any(|a| inner_aliases.contains(&a.as_str())) {
-                continue;
-            }
-            // a constant in ORDER BY / GROUP BY would be read as a column position
-            let constant_key = |k: &TExpr| matches!(&k.kind, TKind::Column { table, name } if *table == alias && inner.cols.iter().any(|c| c.name == *name && !c.expr.has_column()));
-            if outer.order.iter().any(|k| constant_key(&k.expr)) || outer.group_by.iter().any(constant_key) {
-                continue;
+            let inner_aliases: Vec<String> = std::iter::once(inner.from.alias.clone()).chain(inner.joins.iter().map(|j| j.source.alias.clone())).collect();
+            for a in inner_aliases.iter().filter(|a| outer_aliases.contains(a)) {
+                let fresh = (2..).map(|k| format!("{a}_{k}")).find(|f| !taken.iter().any(|t| t.eq_ignore_ascii_case(f))).expect("a free name");
+                inner.rename_alias(a, &fresh);
+                taken.push(fresh);
             }
             for e in outer.own_exprs_mut() {
                 substitute(e, &alias, &inner.cols);

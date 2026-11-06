@@ -772,10 +772,11 @@ Invariants:
   statement's query (or of an insert's rows), is merged into that query when the `let` only filters
   and projects (no grouping, `.distinct()`, ordering, limits, aggregates, window functions or set
   operations). Its sources, joins and filters move into the query, and its columns are replaced by
-  their expressions. Not done when the query has right/full joins, a set operation, a correlated
-  subquery reading the `let`, a join alias or subquery alias that the `let` also uses (references
-  would bind to the wrong table), or a constant `let` column used as a bare `order_by` / `group_by`
-  key (SQLite reads an integer there as a column position). `let rec` is never inlined.
+  their expressions. A table alias of the `let` that the query (or one of its subqueries) also
+  declares is renamed first (`"Album" AS "Album_2"`). Not done when the query has right/full joins,
+  a set operation or a correlated subquery reading the `let`. `let rec` is never inlined. Integer
+  literals are never written as bare sort or group keys (SQLite would read them as column
+  positions): `CAST(2 AS INTEGER)`.
   Unused `let`s are never emitted in the first place.
 - Pushdown: in a grouped `let` read once as the main source, the conjuncts of the outer filter that
   only test group keys (no aggregates, windows or subqueries) move into the `let`'s `WHERE`. Not
