@@ -168,7 +168,7 @@ impl<'p> Checker<'p, '_> {
         let h: u32 = hms[0..2].parse().unwrap_or(99);
         let m: u32 = hms[3..5].parse().unwrap_or(99);
         let sec: u32 = hms[6..8].parse().unwrap_or(99);
-        let frac_ok = frac.is_none_or(|f| !f.is_empty() && f.len() <= 9 && f.bytes().all(|c| c.is_ascii_digit()));
+        let frac_ok = frac.is_none_or(|f| !f.is_empty() && f.len() <= 9 && f.bytes().all(|c| c.is_ascii_digit()) && f.trim_end_matches('0').len() <= 3);
         h < 24 && m < 60 && sec < 60 && frac_ok
     }
 
@@ -189,15 +189,16 @@ impl<'p> Checker<'p, '_> {
     pub(super) fn canonical_time(s: &str) -> String {
         match s.split_once('.') {
             Some((hms, frac)) => {
+                // milliseconds, as SQLite's `strftime('%f')` writes them; none when they are zero
                 let f = frac.trim_end_matches('0');
-                if f.is_empty() { hms.to_string() } else { format!("{hms}.{f}") }
+                if f.is_empty() { hms.to_string() } else { format!("{hms}.{f:0<3}") }
             }
             None => s.to_string(),
         }
     }
 
     pub(super) fn time_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
-        if Self::time_ok(s) { Some(texpr(TKind::Time(Self::canonical_time(s)), Ty::new(Base::Time), sp)) } else { self.bad_literal("time", sp, "`HH:MM:SS` or `HH:MM:SS.fff` (24-hour)") }
+        if Self::time_ok(s) { Some(texpr(TKind::Time(Self::canonical_time(s)), Ty::new(Base::Time), sp)) } else { self.bad_literal("time", sp, "`HH:MM:SS` or `HH:MM:SS.fff` (24-hour, at most milliseconds)") }
     }
 
     pub(super) fn datetime_lit(&mut self, s: &str, sp: Span) -> Option<TExpr> {
@@ -207,7 +208,7 @@ impl<'p> Checker<'p, '_> {
             Some(texpr(TKind::DateTime(norm), Ty::new(Base::DateTime), sp))
         }
         else {
-            self.bad_literal("datetime", sp, "`YYYY-MM-DDTHH:MM:SS` (a space instead of `T` also works)")
+            self.bad_literal("datetime", sp, "`YYYY-MM-DDTHH:MM:SS[.fff]` (a space instead of `T` also works)")
         }
     }
 
@@ -452,6 +453,9 @@ impl<'p> Checker<'p, '_> {
                         if op == BinOp::Add && l.ty.base.is_str() && r.ty.base.is_str() {
                             let os = self.op_span(&l, &r, "+");
                             d = d.suggest("strings are concatenated with `++`", os, "++", Applicability::MachineApplicable);
+                        }
+                        if matches!(l.ty.base, Base::Date | Base::DateTime) && matches!(op, BinOp::Add | BinOp::Sub) {
+                            d = d.help(if op == BinOp::Sub && r.ty.base == l.ty.base { "for the days between two dates use `a.diff_days(b)`" } else { "shift a date with an interval: `x + days(n)`, `x - hours(n)`" });
                         }
                         self.emit(d);
                         return None;
@@ -903,6 +907,12 @@ impl<'p> Checker<'p, '_> {
     }
 
     pub(super) fn aggregate(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        self.aggregate_in(name, args, sp, row, false)
+    }
+
+    /// `over_groups`: the aggregate is a window over the groups of a grouped query, so its
+    /// argument may use the groups' aggregates (`sum(count()).over(...)`).
+    pub(super) fn aggregate_in(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: Option<&Row>, over_groups: bool) -> Option<TExpr> {
         let n = name.name.as_str();
         let Some(row) = row else {
             self.emit(
@@ -933,7 +943,10 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         let mut inner = row.clone();
-        inner.agg = AggCtx::Forbidden("inside another aggregate");
+        if !over_groups {
+            inner.agg = AggCtx::Forbidden("inside another aggregate");
+        }
+        inner.no_window = Some("window functions cannot be used inside an aggregate");
         let a = self.scalar(&args[0].expr, Some(&inner))?;
         if a.ty.is_error() || !self.row_dependent(&a, &format!("the argument of `{n}`")) {
             return None;
@@ -943,7 +956,7 @@ impl<'p> Checker<'p, '_> {
             matches!(&e.kind, TKind::Column { table, .. } if aliases.contains(&table.as_str())) || e.children().into_iter().any(|c| own_column(c, aliases))
         }
         let aliases: Vec<&str> = row.sources.iter().map(|s| s.alias.as_str()).collect();
-        if !own_column(&a, &aliases) {
+        if !own_column(&a, &aliases) && !(over_groups && a.has_agg()) {
             self.emit(
                 Diagnostic::error("E0345", format!("`{n}(...)` must aggregate a column of its own query"))
                     .primary(a.span.clone(), "only columns of an enclosing query")

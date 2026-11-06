@@ -47,6 +47,14 @@ impl<'p> Checker<'p, '_> {
             && let Some((name, _)) = self.builtin_call(le, INTERVALS)
         {
             let n = name.name.clone();
+            if self.builtin_call(re, INTERVALS).is_some() {
+                self.emit(
+                    Diagnostic::error("E0354", "intervals cannot be added to each other")
+                        .primary(sp.clone(), "two intervals")
+                        .help("apply them to the date one at a time: `x - days(1) - hours(2)`"),
+                );
+                return Some(None);
+            }
             self.emit(
                 Diagnostic::error("E0354", format!("`{n}(...)` must come after the date it is added to"))
                     .primary(le.span.clone(), "interval on the left")
@@ -88,6 +96,25 @@ impl<'p> Checker<'p, '_> {
         }
         if n.ty.base != Base::I64 {
             self.emit(Diagnostic::error("E0301", format!("`{}(...)` takes an `i64`, found `{}`", name.name, n.ty)).primary(n.span.clone(), format!("this is `{}`", n.ty)));
+            return None;
+        }
+        // SQLite's dates span the years 0000-9999; a larger constant shift always gives NULL
+        let max = match unit {
+            Unit::Years => 9999,
+            Unit::Months => 9999 * 12,
+            Unit::Days => 3_652_425,
+            Unit::Hours => 3_652_425 * 24,
+            Unit::Minutes => 3_652_425 * 24 * 60,
+            Unit::Seconds => 3_652_425 * 24 * 3600,
+        };
+        if let TKind::Int(v) = n.kind
+            && v.unsigned_abs() > max
+        {
+            self.emit(
+                Diagnostic::error("E0313", format!("`{}({v})` is outside the years 0000-9999", name.name))
+                    .primary(n.span.clone(), "too large")
+                    .note("SQLite's date functions return NULL outside that range"),
+            );
             return None;
         }
         let what = format!("with `{}`", op.symbol());
@@ -161,7 +188,7 @@ impl<'p> Checker<'p, '_> {
             "ceil" | "floor" | "round" => {
                 let ok = if n == "round" {
                     if args.is_empty() || args.len() > 2 {
-                        self.emit(Diagnostic::error("E0308", format!("`round` takes 1 or 2 arguments but {} were given", args.len())).primary(sp.clone(), "expected `round(x)` or `round(x, digits)`"));
+                        self.emit(Diagnostic::error("E0308", format!("`round` takes 1 or 2 arguments but {} {} given", args.len(), if args.len() == 1 { "was" } else { "were" })).primary(sp.clone(), "expected `round(x)` or `round(x, digits)`"));
                         false
                     }
                     else {
@@ -193,6 +220,15 @@ impl<'p> Checker<'p, '_> {
                 if !self.not_null(&t, &format!("in `{n}`")) {
                     return None;
                 }
+                if n == "round" && t.ty.base == Base::Decimal && row.is_none_or(|r| r.sqlite) {
+                    self.emit(
+                        Diagnostic::lint(Lint::InexactDecimal, "`round` of a `Decimal` is not exact on SQLite")
+                            .primary(sp.clone(), "the result might not be the one you are expecting")
+                            .note("SQLite rounds in floating point, so `round(2.675d, 2)` is 2.67")
+                            .help("for money, store whole cents in an `i64` column and divide only for display")
+                            .help("if small rounding errors are fine here, silence this with `#allow(inexact_decimal, \"<why>\")`"),
+                    );
+                }
                 let func = match n {
                     "ceil" => Func::Ceil,
                     "floor" => Func::Floor,
@@ -203,7 +239,7 @@ impl<'p> Checker<'p, '_> {
             }
             "greatest" | "least" => {
                 if args.len() < 2 {
-                    self.emit(Diagnostic::error("E0308", format!("`{n}` takes at least 2 arguments but {} were given", args.len())).primary(sp, "expected two or more values"));
+                    self.emit(Diagnostic::error("E0308", format!("`{n}` takes at least 2 arguments but {} {} given", args.len(), if args.len() == 1 { "was" } else { "were" })).primary(sp, "expected two or more values"));
                     return None;
                 }
                 let mut vals = Vec::new();
@@ -442,9 +478,10 @@ impl<'p> Checker<'p, '_> {
         let fspan = recv.span.clone();
         let result = if AGGREGATES.contains(&fname_s) {
             // the frame always contains the current row, so only a nullable argument gives NULL
+            let over_groups = inner.agg == AggCtx::Grouped;
             let mut agg_row = inner.clone();
             agg_row.agg = AggCtx::Grouped;
-            self.aggregate(fname, fargs, fspan, Some(&agg_row)).and_then(|t| match t.kind {
+            self.aggregate_in(fname, fargs, fspan, Some(&agg_row), over_groups).and_then(|t| match t.kind {
                 TKind::Agg { func, arg } => Some((WinFunc::Agg(func), arg.map(|a| vec![*a]).unwrap_or_default(), t.ty)),
                 _ => None,
             })
@@ -506,7 +543,7 @@ impl<'p> Checker<'p, '_> {
             // lag / lead
             _ => {
                 if args.is_empty() || args.len() > 3 {
-                    self.emit(Diagnostic::error("E0308", format!("`{n}` takes 1 to 3 arguments but {} were given", args.len())).primary(sp, format!("expected `{n}(x)`, `{n}(x, offset)` or `{n}(x, offset, default)`")));
+                    self.emit(Diagnostic::error("E0308", format!("`{n}` takes 1 to 3 arguments but {} {} given", args.len(), if args.len() == 1 { "was" } else { "were" })).primary(sp, format!("expected `{n}(x)`, `{n}(x, offset)` or `{n}(x, offset, default)`")));
                     return None;
                 }
                 let x = self.scalar(&args[0].expr, Some(row))?;
@@ -519,7 +556,7 @@ impl<'p> Checker<'p, '_> {
                 };
                 let mut out = vec![x];
                 let mut ty = out[0].ty.clone();
-                if let Some(a) = args.get(2) {
+                if let Some(a) = args.get(2).filter(|a| !matches!(a.expr.kind, ExprKind::Null)) {
                     let d = self.scalar(&a.expr, Some(row))?;
                     if d.ty.is_error() {
                         return None;
@@ -541,7 +578,7 @@ impl<'p> Checker<'p, '_> {
                     ty.nullable |= d.ty.nullable;
                     out.push(d);
                 }
-                else if k > 0 {
+                else if k > 0 || args.len() == 3 {
                     // the first (or last) rows of a partition have no row at that offset
                     ty.nullable = true;
                 }

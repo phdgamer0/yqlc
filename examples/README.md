@@ -49,3 +49,5 @@ of them and runs the SQL they produce on Chinook (programs that write run on a p
 | [35_app_hr_org_chart.yql](35_app_hr_org_chart.yql) | App: an org chart with recursive CTEs over `Employee.ReportsTo` |
 | [36_app_invoice_api.yql](36_app_invoice_api.yql) | App: the queries behind an invoice REST API |
 | [37_schema_changes.yql](37_schema_changes.yql) | `create table` with keys, references, defaults and an index; `add_column`, `rename_column`, `drop_column` and `add_index` |
+| [38_dates.yql](38_dates.yql) | `now()`, `today()`, `.year()` and the other parts, intervals (`days(n)`, `months(n)`, …), `.diff_days`, `Date`/`Time`/`DateTime` conversions |
+| [39_window_functions.yql](39_window_functions.yql) | Window functions with `.over(partition_by:, order_by:)`: ranks, `ntile`, `lag`/`lead`, running totals, the top N per group via `let` |

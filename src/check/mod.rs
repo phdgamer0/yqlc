@@ -1005,8 +1005,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             fail(self, msg, "the step");
             return;
         }
-        if !step_sel.group_by.is_empty() || step_sel.cols.iter().any(|c| c.expr.has_agg()) || step_sel.distinct {
-            fail(self, "the step of a `let rec` cannot group, aggregate or use `.distinct()`".to_string(), "not allowed in a recursive step");
+        if !step_sel.group_by.is_empty() || step_sel.cols.iter().any(|c| c.expr.has_agg() || c.expr.has_window()) || step_sel.order.iter().any(|k| k.expr.has_window()) || step_sel.distinct {
+            fail(self, "the step of a `let rec` cannot group, aggregate, use window functions or `.distinct()`".to_string(), "not allowed in a recursive step");
             return;
         }
         let base_cols = self.ctes[&name.name].select.cols.clone();

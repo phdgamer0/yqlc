@@ -812,7 +812,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   supported yet (no overflow detection on SQLite).
 - **`.in([])`** is an error (E0318).
 - **Unmappable column types** are only an error when such a column is used (directly or through `.all_cols()`).
-- **Datetime literals** are normalized to `YYYY-MM-DD HH:MM:SS[.fff]` (the SQLite text format).
+- **Datetime literals** are normalized to `YYYY-MM-DD HH:MM:SS[.fff]` (the SQLite text format): a fraction is written with exactly three digits, omitted when it is zero, and more precision than milliseconds is E0006 (milestone 6).
 - **Statements without `!`** are errors (E0105) with a fix that adds the `!`.
 - **Row-independent filters and keys**: `.where(...)` and `.order_by(...)` arguments must reference a
   column (E0320); in SQL, `ORDER BY 1` would mean "the first column". A `.where` that is provably always
@@ -1120,11 +1120,14 @@ These rules were not spelled out above and were fixed while implementing the SQL
   - On SQLite, results of `DateTime` arithmetic have whole seconds (fractions are dropped).
   - Month and year arithmetic follows SQLite: the day overflows into the next month
     (`date"2024-01-31" + months(1)` is `2024-03-02`).
+  - SQLite's dates span the years 0000–9999. A constant count that leaves that range is E0313; a
+    parameter or column count that does is not detected and gives NULL, like integer overflow (§16).
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
-  truncated toward zero, as `i64` (computed on Unix seconds, so it is exact).
+  truncated toward zero, as `i64` (computed on Unix seconds, or milliseconds for `DateTime`, so it is exact).
 - Conversions: `Date(x)` from `DateTime` (`date(x)`), `DateTime(x)` from `Date` (midnight), `Time(x)`
   from `DateTime`. From a `String` they parse with SQLite's date functions and the result is
-  **nullable** (`Date?`), because text SQLite cannot read becomes NULL.
+  **nullable** (`Date?`), because text SQLite cannot read becomes NULL. SQLite's parser is lenient: an
+  impossible day rolls over (`"2024-02-30"` is `2024-03-01`) and a bare number is a Julian day.
 - Receivers and operands must be non-null, like every other method (§16).
 
 **Math**
@@ -1132,7 +1135,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
   a fix that removes the call. They compile to plain arithmetic (SQLite's `ceil`/`floor` exist only in
   builds with the math functions).
 - `round(x)` / `round(x, n)` take `f64` or `Decimal`, keep the type, and `n` must be an integer literal
-  from 0 to 15. Halves round away from zero (SQLite's `round`).
+  from 0 to 15. Halves round away from zero (SQLite's `round`). On SQLite, `round` of a `Decimal` raises
+  `inexact_decimal`, because it rounds in floating point (`round(2.675d, 2)` is 2.67).
 - `greatest(a, b, …)` / `least(a, b, …)` take two or more non-null values of the same orderable type
   (string lengths combine like `if` branches) and compile to SQLite's multi-argument `max` / `min`.
 
@@ -1147,8 +1151,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - Every function except the aggregates needs `order_by` (E0353): without an order their result is arbitrary.
   With `order_by`, an aggregate is a running value (SQL's default frame: the partition up to the current
   row and its peers).
-- Window functions are allowed only in `.select(...)` and `.order_by(...)` (E0351), and cannot nest or
-  contain aggregates of a query without `.group_by(...)`. To filter on one, select it and name the query
+- Window functions are allowed only in `.select(...)` and `.order_by(...)` (E0351). They cannot nest,
+  appear inside an aggregate, or appear in the step of a `let rec` (E0342), and they contain aggregates
+  only in a query with `.group_by(...)` (`sum(count()).over(order_by: .CustomerId)`). To filter on one, select it and name the query
   with `let`: `let ranked = …select(…, row_number().over(…) as rn); ranked.where(.rn <= 3)…`.
 - A window function written without `.over(...)` and `.over(...)` on anything else are E0352. A windowed
   aggregate does not make a query aggregating (`count().over()` keeps every row).
