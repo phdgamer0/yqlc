@@ -287,3 +287,47 @@ fn correlated_in_becomes_exists() {
     // NOT IN keeps its meaning: nothing in it is NULL
     o2(&db, "M.Track.where(t => !t.TrackId.in(M.Track.where(u => (u.AlbumId ?? 0) == (t.AlbumId ?? 0) && u.Milliseconds > 400000).select(.TrackId))).select(.Name)!;");
 }
+
+// ----- findings of the -O1 review ----------------------------------------------------------------
+
+#[test]
+fn merged_lets_do_not_let_subqueries_capture_the_outer_row() {
+    let db = chinook();
+    let (sql, notes) = o2(
+        &db,
+        "let l = M.Track.where(.Milliseconds > 0).select(.TrackId, (.AlbumId ?? 0) as aid, .Name);
+l.join(M.Album, (x, a) => x.aid == a.AlbumId)
+ .where((x, a) => x.TrackId.in(M.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId && t.Milliseconds > 400000).select(.TrackId)))
+ .select((x, a) => (x.Name, a.Title))!;",
+    );
+    // the subquery declares `Track`, so the `let` (also `Track`) is not merged
+    assert!(!has(&notes, "inlined"), "{notes:?}\n{sql}");
+}
+
+#[test]
+fn constant_let_columns_never_become_column_positions() {
+    let db = chinook();
+    for body in [
+        "let l = M.Track.where(.Milliseconds > 300000).select(.TrackId, .Name, 1 as k);\nl.all_rows().order_by(.k, .Name).limit(3).select(.TrackId, .Name)!;",
+        "let m = M.Track.where(.Milliseconds > 300000).select(.TrackId, 2 as k);\nm.all_rows().group_by(.k).select(.k, count() as n)!;",
+        "let l = M.Track.where(.Milliseconds > 300000).select(.TrackId, 9 as k);\nl.all_rows().order_by(.k, .TrackId).select(.TrackId)!;",
+    ] {
+        o2(&db, body);
+    }
+}
+
+#[test]
+fn group_key_filters_stay_out_of_lets_with_collations() {
+    let db = temp_db(
+        "nocase_group",
+        "CREATE TABLE A (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE);
+         INSERT INTO A (name) VALUES ('abc'), ('ABC'), ('Def'), ('def'), ('ghi');",
+    );
+    for body in [
+        "let g = M.A.all_rows().group_by(.name).select(.name, count() as cnt);\ng.where(.name.starts_with(\"a\")).all_cols()!;",
+        "let g = M.A.all_rows().group_by(.name).select(.name, count() as cnt);\ng.where(.name ++ \"!\" == \"abc!\").all_cols()!;",
+    ] {
+        let (_, notes) = o2(&db, body);
+        assert!(!has(&notes, "moved a filter"), "{body}: {notes:?}");
+    }
+}

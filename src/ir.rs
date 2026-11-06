@@ -204,6 +204,8 @@ pub struct From {
     /// The table's unique keys (the primary key and BINARY unique indexes), each with whether all
     /// its columns are NOT NULL. Used by the optimizer; empty for `let`s and views.
     pub keys: Vec<(Vec<String>, bool)>,
+    /// The table's SQL declares a collation: text values may compare differently than BINARY.
+    pub collate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

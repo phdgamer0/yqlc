@@ -93,6 +93,26 @@ fn mentioned_in_subquery(e: &TExpr, alias: &str) -> bool {
     e.children().iter().any(|c| mentioned_in_subquery(c, alias))
 }
 
+/// The source aliases declared by the subqueries in `e`, at any depth.
+fn subquery_aliases(e: &TExpr, out: &mut Vec<String>) {
+    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind {
+        fn of(sel: &Select, out: &mut Vec<String>) {
+            out.push(sel.from.alias.clone());
+            out.extend(sel.joins.iter().map(|j| j.source.alias.clone()));
+            for (_, part) in &sel.compound {
+                of(part, out);
+            }
+            for x in sel.exprs() {
+                subquery_aliases(x, out);
+            }
+        }
+        of(select, out);
+    }
+    for c in e.children() {
+        subquery_aliases(c, out);
+    }
+}
+
 /// Replaces the columns of `alias` with the expressions of the `let`'s output columns.
 fn substitute(e: &mut TExpr, alias: &str, cols: &[OutCol]) {
     if let TKind::Column { table, name } = &e.kind
@@ -155,6 +175,20 @@ fn inline_ctes(s: &mut Stmt, log: &mut Log) {
             if outer.joins.iter().any(|j| inner_aliases.contains(&j.source.alias.as_str())) || outer.own_exprs_mut().iter().any(|e| mentioned_in_subquery(e, &alias)) {
                 continue;
             }
+            // nor may a subquery of the outer query declare one of the `let`'s aliases: references
+            // inside it would bind to the wrong table
+            let mut sub_aliases = Vec::new();
+            for e in outer.own_exprs_mut() {
+                subquery_aliases(e, &mut sub_aliases);
+            }
+            if sub_aliases.iter().any(|a| inner_aliases.contains(&a.as_str())) {
+                continue;
+            }
+            // a constant in ORDER BY / GROUP BY would be read as a column position
+            let constant_key = |k: &TExpr| matches!(&k.kind, TKind::Column { table, name } if *table == alias && inner.cols.iter().any(|c| c.name == *name && !c.expr.has_column()));
+            if outer.order.iter().any(|k| constant_key(&k.expr)) || outer.group_by.iter().any(constant_key) {
+                continue;
+            }
             for e in outer.own_exprs_mut() {
                 substitute(e, &alias, &inner.cols);
             }
@@ -187,13 +221,16 @@ fn push_into_grouped_ctes(s: &mut Stmt, log: &mut Log) {
         }
         let cols = s.ctes[i].select.cols.clone();
         let keys = s.ctes[i].select.group_by.clone();
+        let collate = s.ctes[i].select.from.collate || s.ctes[i].select.joins.iter().any(|j| j.source.collate);
         let Some(outer) = main_select(s) else { return };
         if outer.from.table != name || !outer.compound.is_empty() || !joins_keep_main_rows(outer) {
             continue;
         }
         let alias = outer.from.alias.clone();
-        // columns of the `let` that are group keys
-        let key_cols: Vec<&str> = cols.iter().filter(|c| keys.iter().any(|k| k.same(&c.expr))).map(|c| c.name.as_str()).collect();
+        // columns of the `let` that are group keys. With a collation declared, a text key's group may
+        // hold values that a BINARY comparison (`starts_with`, `++` …) tells apart, so a filter on it
+        // is not a filter on groups.
+        let key_cols: Vec<&str> = cols.iter().filter(|c| keys.iter().any(|k| k.same(&c.expr)) && !(collate && stored_as_text(&c.expr.ty.base))).map(|c| c.name.as_str()).collect();
         let movable = |w: &TExpr| -> bool {
             fn only_keys(e: &TExpr, alias: &str, keys: &[&str]) -> bool {
                 match &e.kind {
@@ -241,7 +278,10 @@ fn in_to_exists(e: &mut TExpr, log: &mut Log) {
     }
     let TKind::InSubquery { expr, select, skip_nulls: false, correlated: true } = &e.kind else { return };
     let simple = select.cols.len() == 1 && !select.cols[0].expr.ty.nullable && select.compound.is_empty() && select.group_by.is_empty() && select.limit.is_none() && select.offset.is_none() && !select.cols[0].expr.has_agg() && !select.cols[0].expr.has_window();
-    if !simple || expr.has_agg() || expr.has_window() {
+    // the receiver moves into the subquery: an alias the subquery declares would capture it
+    let declared = std::iter::once(&select.from).chain(select.joins.iter().map(|j| &j.source));
+    let captured = declared.clone().any(|s| mentions(expr, &s.alias));
+    if !simple || captured || expr.has_agg() || expr.has_window() {
         return;
     }
     let mut sel = (**select).clone();
