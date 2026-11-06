@@ -427,6 +427,9 @@ impl<'p> Checker<'p, '_> {
         if op == BinOp::Coalesce {
             return self.coalesce(le, re, sp, row);
         }
+        if let Some(r) = self.interval_arith(op, le, re, &sp, row) {
+            return r;
+        }
         if op.is_comparison() && matches!(op, BinOp::Eq | BinOp::Neq)
             && let Some(d) = self.null_comparison(op, le, re, &sp) {
                 self.emit(d);
@@ -624,6 +627,9 @@ impl<'p> Checker<'p, '_> {
         let n = name.name.as_str();
         if AGGREGATES.contains(&n) {
             return self.aggregate(name, args, sp, row);
+        }
+        if funcs::MILESTONE6_FUNCTIONS.contains(&n) {
+            return self.milestone6_call(name, args, sp, row);
         }
         if !FUNCTIONS.contains(&n) {
             if FUTURE_FUNCTIONS.contains(&n) {
@@ -1048,6 +1054,7 @@ impl<'p> Checker<'p, '_> {
             }
         };
         match m {
+            "year" | "month" | "day" | "hour" | "minute" | "second" | "date" | "diff_days" => self.date_method(t, name, args, sp, row),
             "is_null" | "is_some" => {
                 if !self.arg_count(name, args, 0, &call) {
                     return None;

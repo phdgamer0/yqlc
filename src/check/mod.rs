@@ -4,7 +4,9 @@
 //! - `query.rs`: query methods, joins, grouping, firing
 //! - `scalar.rs`: literals, operators, functions and methods on values
 //! - `ddl.rs`: schema changes and the schema model
+//! - `funcs.rs`: date/time, math and window functions
 mod ddl;
+mod funcs;
 mod query;
 mod scalar;
 
@@ -45,14 +47,17 @@ pub(crate) const QUERY_METHODS: &[&str] = &[
     "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore", "union", "union_all", "intersect", "except", "exists", "drop", "truncate",
     "rename_column", "drop_column", "add_index", "add_column",
 ];
-pub(crate) const SCALAR_METHODS: &[&str] = &["is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between"];
-const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat", "year", "month", "day", "hour", "minute", "second", "date", "diff_days", "over"];
-const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
-pub(crate) const FUNCTIONS: &[&str] = &["i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max"];
-const FUTURE_FUNCTIONS: &[&str] = &[
-    "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil", "floor", "round", "greatest", "least", "row_number", "raw", "Date", "Time",
-    "DateTime", "bool", "Bytes", "Uuid", "Json",
+pub(crate) const SCALAR_METHODS: &[&str] = &[
+    "is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between", "year", "month", "day", "hour", "minute",
+    "second", "date", "diff_days",
 ];
+const FUTURE_SCALAR_METHODS: &[&str] = &["substr", "repeat"];
+const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
+pub(crate) const FUNCTIONS: &[&str] = &[
+    "i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max", "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil",
+    "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+];
+const FUTURE_FUNCTIONS: &[&str] = &["raw", "bool", "Bytes", "Uuid", "Json"];
 const SCALAR_TYPES: &[&str] = &["i32", "i64", "f64", "Decimal", "bool", "String", "Date", "Time", "DateTime", "Bytes", "Uuid", "Json"];
 
 struct DbEntry {
@@ -121,6 +126,8 @@ struct Row {
     /// Checking a join condition: `T? == T` between bare columns is allowed.
     on_cond: bool,
     agg: AggCtx,
+    /// Why window functions are not allowed here; None in `.select(...)` and `.order_by(...)`.
+    no_window: Option<&'static str>,
     /// Output columns visible to a `.where` after `.group_by` (HAVING).
     outputs: Vec<OutCol>,
     /// The query's database.
@@ -1473,6 +1480,10 @@ impl<'p, 'l> Checker<'p, 'l> {
             ExprKind::Name(id) => self.name(id, row),
             ExprKind::Member { recv, name } => self.member(e, recv, name, row),
             ExprKind::Call { name, args } if self.fns.contains_key(&name.name) && !self.locals.contains_key(&name.name) => self.call_fn(e, name, args, row),
+            ExprKind::Method { recv, name, args, .. } if name.name == "over" => match self.window(recv, args, e.span.clone(), row) {
+                Some(t) => Val::Scalar(t),
+                None => Val::Error,
+            },
             ExprKind::Method { recv, name, args, call_span } => {
                 let rv = self.expr(recv, row);
                 // a query inside a row context is a subquery: it may refer to the enclosing rows
@@ -1773,6 +1784,14 @@ impl<'p, 'l> Checker<'p, 'l> {
                     Diagnostic::error("E0324", format!("`.{}` is both a table column and an output column", id.name))
                         .primary(sp.clone(), "ambiguous")
                         .help("rename the output column with `as`"),
+                );
+                return None;
+            }
+            if out.expr.has_window() && row.no_window.is_some() {
+                self.emit(
+                    Diagnostic::error("E0351", format!("`.{}` is a window function and cannot be used here", id.name))
+                        .primary(sp.clone(), "window function output column")
+                        .help("name the query with `let` and filter that"),
                 );
                 return None;
             }

@@ -163,6 +163,8 @@ impl BinOp {
 pub struct Arg {
     pub expr: Expr,
     pub alias: Option<Ident>,
+    /// `name: value` (only parsed inside `.over(...)`)
+    pub name: Option<Ident>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
