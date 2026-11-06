@@ -895,7 +895,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             // the application binds the value: its type is checked when the statement runs
             if let Some(check) = Check::for_type(&ty.base) {
                 let msg = format!("parameter {} is not a valid {}", p.name.name, ty.base);
-                value = texpr(TKind::Guard { expr: Box::new(value), check, msg }, ty.clone(), p.name.span.clone());
+                value = texpr(TKind::guard(value, check, msg, None), ty.clone(), p.name.span.clone());
             }
             frame.insert(p.name.name.clone(), Local { kind: LocalKind::Value(value), span: p.name.span.clone(), used: Cell::new(false) });
             export_params.push(ExportParam { name: p.name.name.clone(), ty: ty.clone(), range: None });
@@ -1007,6 +1007,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         format_checked: true,
                         length_checked: true,
                         type_checked: true,
+                        collation: "BINARY".into(),
                     })
                     .collect(),
                 fks: Vec::new(),
@@ -1788,7 +1789,9 @@ impl<'p, 'l> Checker<'p, 'l> {
                 .primary(sp.clone(), format!("nothing in the database enforces that it is `{}`", c.ty.base))
                 .note(format!("the {what} `{}` has no CHECK constraint for this column (and is not STRICT)", src.table.name)),
         );
-        texpr(TKind::Guard { expr: Box::new(col), check, msg: format!("{}.{} holds a value that is not {}", src.table.name, c.name, c.ty.base) }, ty, sp)
+        // CASE drops the column's collation; comparisons, ordering and grouping need it
+        let collate = Some(c.collation.clone());
+        texpr(TKind::guard(col, check, format!("{}.{} holds a value that is not {}", src.table.name, c.name, c.ty.base), collate), ty, sp)
     }
 
     /// The file states that its data has the declared types: `#allow(unenforced_types, "…")`.

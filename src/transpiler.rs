@@ -53,6 +53,44 @@ fn needs_parens(e: &TExpr) -> bool {
         || matches!(&e.kind, TKind::Float(f) | TKind::Decimal(f) if f.starts_with('-'))
 }
 
+/// The collation a guarded column must state explicitly where SQLite would use the column's own:
+/// a CASE has none. (A CAST keeps the collation of what it converts.)
+fn coll_of(e: &TExpr) -> Option<&str> {
+    match &e.kind {
+        TKind::Guard { how, .. } => how.collate.as_deref(),
+        TKind::Cast { expr, .. } => coll_of(expr),
+        _ => None,
+    }
+}
+
+/// Whether SQLite takes a collation from `e` when it is the left operand of a comparison.
+fn colish(e: &TExpr) -> bool {
+    matches!(e.kind, TKind::Column { .. }) || coll_of(e).is_some()
+}
+
+/// `e` where SQLite uses the collation of a column: as a comparison operand, a sort, group or
+/// partition key, an output column, or the argument of `min` / `max`. A guarded column states its
+/// collation there, so it compares exactly like the bare column.
+fn direct(e: &TExpr) -> String {
+    match coll_of(e) {
+        Some(c) => format!("{} COLLATE {c}", expr(e)),
+        None => expr(e),
+    }
+}
+
+fn direct_operand(e: &TExpr) -> String {
+    match coll_of(e) {
+        Some(c) => format!("{} COLLATE {c}", operand(e)),
+        None => operand(e),
+    }
+}
+
+/// The right operand of a comparison whose left operand is `l`. An explicit COLLATE would win over
+/// the left column's own collation, which a bare column on the right never does.
+fn compared(l: &TExpr, r: &TExpr) -> String {
+    if colish(l) { operand(r) } else { direct_operand(r) }
+}
+
 /// Emits an operand, parenthesized whenever it is itself an operation. This is deliberately
 /// conservative: SQLite's precedence differs from YQL's (e.g. `||` binds tighter than `*`).
 fn operand(e: &TExpr) -> String {
@@ -78,10 +116,14 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Case { scrutinee, whens, otherwise } => {
             let mut out = String::from("CASE");
             if let Some(x) = scrutinee {
-                let _ = write!(out, " {}", operand(x));
+                let _ = write!(out, " {}", direct_operand(x));
             }
             for (w, t) in whens {
-                let _ = write!(out, " WHEN {} THEN {}", expr(w), expr(t));
+                let w = match scrutinee {
+                    Some(x) => compared(x, w),
+                    None => expr(w),
+                };
+                let _ = write!(out, " WHEN {w} THEN {}", expr(t));
             }
             if let Some(o) = otherwise {
                 let _ = write!(out, " ELSE {}", expr(o));
@@ -96,18 +138,31 @@ pub fn expr(e: &TExpr) -> String {
         }
         TKind::Exists { select, .. } => format!("EXISTS ({})", select_body(select, false)),
         TKind::InSubquery { expr: x, select, skip_nulls, .. } => {
-            let inner = select_body(select, false);
+            // with a column on the left, its collation decides, as for a bare subquery column
+            let mut select = select.clone();
+            if colish(x)
+                && let Some(c) = select.cols.first_mut()
+                && let TKind::Guard { how, .. } = &mut c.expr.kind
+            {
+                how.collate = None;
+            }
+            let inner = select_body(&select, false);
             if *skip_nulls {
                 // membership among the non-NULL values, so the result is a plain true/false
                 let col = quote_ident(&select.cols[0].name);
-                format!("{} IN (SELECT {col} FROM ({inner}) WHERE {col} IS NOT NULL)", operand(x))
+                format!("{} IN (SELECT {col} FROM ({inner}) WHERE {col} IS NOT NULL)", direct_operand(x))
             }
             else {
-                format!("{} IN ({inner})", operand(x))
+                format!("{} IN ({inner})", direct_operand(x))
             }
         }
         TKind::Column { table, name } if table.is_empty() => quote_ident(name),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
+        TKind::Unary { op: UnOp::Neg, .. } | TKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, .. } if chain(e) => arith_root(e),
+        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && (e.has_column() || e.has_param()) => {
+            // i64::MIN / -1 overflows
+            checked_int(e, &binary(if matches!(e.kind, TKind::Binary { op: BinOp::Div, .. }) { BinOp::Div } else { BinOp::FloorDiv }, lhs, rhs))
+        }
         TKind::Unary { op: UnOp::Neg, expr: x } => format!("-({})", expr(x)),
         TKind::Unary { op: UnOp::Not, expr: x } => format!("NOT {}", operand(x)),
         TKind::Binary { op, lhs, rhs } => binary(*op, lhs, rhs),
@@ -118,6 +173,15 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Func { func: Func::Trim, args } => format!("trim({}, char(32, 9, 10, 11, 12, 13))", expr(&args[0])),
         TKind::Func { func, args } => func_call(*func, args),
         TKind::Cast { expr: x, to: Base::Bool } => format!("({} <> 0)", operand(x)),
+        // a number outside the i64 range would be clamped
+        TKind::Cast { expr: x, to: Base::I64 | Base::I32 } if matches!(x.ty.base, Base::F64 | Base::Decimal) => {
+            let range = "v >= -9223372036854775808.0 AND v < 9223372036854775808.0";
+            let null = if x.ty.nullable { "v IS NULL OR " } else { "" };
+            bind_check(x, |v| {
+                let cond = format!("{null}({})", range.replace('v', v));
+                format!("CASE WHEN {cond} THEN CAST({v} AS INTEGER) ELSE {} END", guard_error("a number outside the range of i64"))
+            })
+        }
         TKind::Cast { expr: x, to } => {
             let t = match to {
                 Base::I32 | Base::I64 => "INTEGER",
@@ -128,19 +192,21 @@ pub fn expr(e: &TExpr) -> String {
             };
             format!("CAST({} AS {t})", expr(x))
         }
-        TKind::InList { expr: x, items } => format!("{} IN ({})", operand(x), items.iter().map(operand).collect::<Vec<_>>().join(", ")),
-        TKind::Between { expr: x, lo, hi } => format!("{} BETWEEN {} AND {}", operand(x), operand(lo), operand(hi)),
+        TKind::InList { expr: x, items } => format!("{} IN ({})", direct_operand(x), items.iter().map(operand).collect::<Vec<_>>().join(", ")),
+        TKind::Between { expr: x, lo, hi } => format!("{} BETWEEN {} AND {}", direct_operand(x), compared(x, lo), compared(x, hi)),
         TKind::Truncate { expr: x, len } => format!("substr({}, 1, {len})", expr(x)),
         TKind::Agg { func, arg } => {
             let name = agg_name(*func);
-            match arg {
-                Some(a) => format!("{name}({})", expr(a)),
+            let s = match arg {
+                Some(a) => format!("{name}({})", direct(a)),
                 None => format!("{name}(*)"),
-            }
+            };
+            // a sum of +inf and -inf is NaN, which SQLite turns into NULL
+            if *func == AggFunc::Sum && e.ty.base == Base::F64 && !e.ty.nullable { format!("coalesce({s}, {})", guard_error("arithmetic gave no number (NaN)")) } else { s }
         }
         // numbered placeholders, so a parameter used twice is bound once
         TKind::Param { index, .. } => format!("?{}", index + 1),
-        TKind::Guard { expr: x, check, msg } => guard(x, *check, msg),
+        TKind::Guard { expr: x, how } => guard(x, how.check, &how.msg),
         TKind::Window(w) => {
             let Window { func, args, partition, order } = &**w;
             let list = |xs: &[TExpr]| xs.iter().map(expr).collect::<Vec<_>>().join(", ");
@@ -160,11 +226,11 @@ pub fn expr(e: &TExpr) -> String {
                 }
                 WinFunc::FirstValue => format!("first_value({})", list(args)),
                 WinFunc::Agg(f) if args.is_empty() => format!("{}(*)", agg_name(*f)),
-                WinFunc::Agg(f) => format!("{}({})", agg_name(*f), list(args)),
+                WinFunc::Agg(f) => format!("{}({})", agg_name(*f), args.iter().map(direct).collect::<Vec<_>>().join(", ")),
             };
             let mut spec = Vec::new();
             if !partition.is_empty() {
-                spec.push(format!("PARTITION BY {}", list(partition)));
+                spec.push(format!("PARTITION BY {}", partition.iter().map(direct).collect::<Vec<_>>().join(", ")));
             }
             if !order.is_empty() {
                 spec.push(format!("ORDER BY {}", order.iter().map(order_key).collect::<Vec<_>>().join(", ")));
@@ -174,13 +240,75 @@ pub fn expr(e: &TExpr) -> String {
     }
 }
 
+/// The top of a chain of `+ - *` and negation on integers or `f64` (with a column or parameter in
+/// it): SQLite turns an integer overflow into a real number and NaN into NULL, and both carry
+/// through the chain, so checking its result checks every step.
+fn chain(e: &TExpr) -> bool {
+    (e.ty.base.is_integer() || (e.ty.base == Base::F64 && !e.ty.nullable)) && (e.has_column() || e.has_param())
+}
+
+fn in_chain(e: &TExpr) -> bool {
+    matches!(e.kind, TKind::Unary { op: UnOp::Neg, .. } | TKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, .. })
+}
+
+/// A chain without its checks: inner links are emitted plainly.
+fn arith_raw(e: &TExpr) -> String {
+    let link = |x: &TExpr| if in_chain(x) && x.ty.base == e.ty.base { format!("({})", arith_raw(x)) } else { operand(x) };
+    match &e.kind {
+        TKind::Unary { op: UnOp::Neg, expr: x } => format!("-({})", if in_chain(x) && x.ty.base == e.ty.base { arith_raw(x) } else { expr(x) }),
+        TKind::Binary { op, lhs, rhs } => {
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                _ => "*",
+            };
+            format!("{} {sym} {}", link(lhs), link(rhs))
+        }
+        _ => expr(e),
+    }
+}
+
+fn arith_root(e: &TExpr) -> String {
+    let raw = arith_raw(e);
+    if e.ty.base == Base::F64 {
+        return format!("coalesce({raw}, {})", guard_error("arithmetic gave no number (NaN)"));
+    }
+    checked_int(e, &raw)
+}
+
+/// `sql`, the value of the integer expression `e`, checked to be an integer (in the i32 range).
+fn checked_int(e: &TExpr, sql: &str) -> String {
+    let (check, msg) = if e.ty.base == Base::I32 { (Check::I32, "integer overflow (i32)") } else { (Check::Integer, "integer overflow") };
+    let null = if e.ty.nullable { "v IS NULL OR " } else { "" };
+    let case = |v: &str| format!("CASE WHEN {}({}) THEN {v} ELSE {} END", null.replace('v', v), check_sql(check, v), guard_error(msg));
+    if sql.len() <= 120 && !e.has_agg() && !e.has_window() && !sql.contains("SELECT") {
+        // short: repeated, which keeps it readable
+        case(&format!("({sql})"))
+    }
+    else if e.has_agg() || e.has_window() {
+        // an aggregate or window function must stay in its query
+        case(&format!("({sql})"))
+    }
+    else {
+        format!("(SELECT {} FROM (SELECT {sql} AS v))", case("v"))
+    }
+}
+
+/// Checks a value with `body(v)`, binding it once unless it is a column or parameter.
+fn bind_check(x: &TExpr, body: impl Fn(&str) -> String) -> String {
+    if is_atom(x) || x.has_agg() || x.has_window() { body(&operand(x)) } else { format!("(SELECT {} FROM (SELECT {} AS v))", body("v"), expr(x)) }
+}
+
 /// Fails the statement with `yqlc: <msg>`: SQLite has no RAISE outside triggers, but an invalid
 /// JSON path is an error that carries the text, and CASE / COALESCE evaluate it only when reached.
 fn guard_error(msg: &str) -> String {
     format!("json_extract('{{}}', {})", quote_str(&format!("yqlc: {msg}")))
 }
 
-const UUID_GLOB: &str = "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]";
+/// Four digits and a dash: years 0000-9999.
+pub const YEAR_GLOB: &str = "[0-9][0-9][0-9][0-9]-*";
+
+pub const UUID_GLOB: &str = "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]";
 
 /// The SQL condition that `v` (a column or parameter, used several times) is valid.
 pub fn check_sql(check: Check, v: &str) -> String {
@@ -195,11 +323,17 @@ pub fn check_sql(check: Check, v: &str) -> String {
             format!("typeof({v}) = 'text' AND instr(CAST({v} AS BLOB), x'00') = 0{len}")
         }
         Check::Blob => format!("typeof({v}) = 'blob'"),
-        Check::Date => format!("{v} IS date({v})"),
-        Check::Time => format!("({v} IS time({v}) OR {v} IS strftime('%H:%M:%f', {v}))"),
-        Check::DateTime => format!("({v} IS datetime({v}) OR {v} IS strftime('%Y-%m-%d %H:%M:%f', {v}))"),
-        Check::Uuid => format!("typeof({v}) = 'text' AND {v} GLOB '{UUID_GLOB}'"),
-        Check::Json => format!("typeof({v}) = 'text' AND json_valid({v})"),
+        // text (date(NULL) IS NULL), a year 0000-9999 (SQLite also writes negative years), the
+        // canonical form (a zero fraction is not written)
+        Check::Date => format!("typeof({v}) = 'text' AND {v} GLOB '{YEAR_GLOB}' AND {v} IS date({v})"),
+        Check::Time => format!("typeof({v}) = 'text' AND ({v} IS time({v}) OR ({v} IS strftime('%H:%M:%f', {v}) AND {v} NOT GLOB '*.000'))"),
+        Check::DateTime => format!(
+            "typeof({v}) = 'text' AND {v} GLOB '{YEAR_GLOB}' AND ({v} IS datetime({v}) OR ({v} IS strftime('%Y-%m-%d %H:%M:%f', {v}) AND {v} NOT GLOB '*.000'))"
+        ),
+        // GLOB and json_valid stop at a NUL character
+        Check::Uuid => format!("typeof({v}) = 'text' AND instr(CAST({v} AS BLOB), x'00') = 0 AND {v} GLOB '{UUID_GLOB}'"),
+        // a JSON number in a column with numeric affinity is stored as a number
+        Check::Json => format!("typeof({v}) IN ('text', 'integer', 'real') AND instr(CAST({v} AS BLOB), x'00') = 0 AND json_valid({v})"),
         Check::NotNull => format!("{v} IS NOT NULL"),
     }
 }
@@ -210,12 +344,26 @@ fn guard(x: &TExpr, check: Check, msg: &str) -> String {
         // COALESCE evaluates its second argument only for NULL, and needs the value once
         return format!("coalesce({}, {err})", expr(x));
     }
-    let v = operand(x);
-    let cond = check_sql(check, &v);
-    let cond = if x.ty.nullable { format!("{v} IS NULL OR ({cond})") } else { cond };
-    // an integer bound for an `f64` is converted, so arithmetic on it is not integer arithmetic
-    let value = if check == Check::Real { format!("CAST({v} AS REAL)") } else { v };
-    format!("CASE WHEN {cond} THEN {value} ELSE {err} END")
+    let case = |v: &str| {
+        let cond = check_sql(check, v);
+        let cond = if x.ty.nullable { format!("{v} IS NULL OR ({cond})") } else { cond };
+        // an integer bound for an `f64` is converted, so arithmetic on it is not integer
+        // arithmetic; a JSON number stored as a number is read as its text
+        let value = match check {
+            Check::Real => format!("CAST({v} AS REAL)"),
+            Check::Json => format!("CAST({v} AS TEXT)"),
+            _ => v.to_string(),
+        };
+        format!("CASE WHEN {cond} THEN {value} ELSE {err} END")
+    };
+    if is_atom(x) || x.has_agg() || x.has_window() {
+        // (an aggregate or window function must stay in its query: repeated)
+        case(&operand(x))
+    }
+    else {
+        // the check mentions the value several times: bound once
+        format!("(SELECT {} FROM (SELECT {} AS v))", case("v"), expr(x))
+    }
 }
 
 fn agg_name(f: AggFunc) -> &'static str {
@@ -229,7 +377,7 @@ fn agg_name(f: AggFunc) -> &'static str {
 }
 
 fn order_key(k: &OrderKey) -> String {
-    let mut key = expr(&k.expr);
+    let mut key = direct(&k.expr);
     if k.desc {
         key.push_str(" DESC");
     }
@@ -328,7 +476,22 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
 }
 
 fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
-    let (a, b) = (operand(l), operand(r));
+    let (a, b) = if op.is_comparison() { (direct_operand(l), compared(l, r)) } else { (operand(l), operand(r)) };
+    // `guarded column = value`: SQLite can't use an index through the guard, so the bare column
+    // is compared too. A value of the wrong type never equals a valid one, so this filters
+    // nothing the guarded comparison would keep, and every row it keeps is still checked.
+    if op == BinOp::Eq {
+        let bare = |g: &TExpr| match &g.kind {
+            TKind::Guard { expr, how } if how.collate.is_some() && matches!(expr.kind, TKind::Column { .. }) => Some(operand(expr)),
+            _ => None,
+        };
+        if let Some(c) = bare(l).filter(|_| !r.has_column()) {
+            return format!("{c} = {} AND {a} = {b}", operand(r));
+        }
+        if let Some(c) = bare(r).filter(|_| !l.has_column()) {
+            return format!("{} = {c} AND {a} = {b}", operand(l));
+        }
+    }
     match op {
         BinOp::Coalesce => format!("COALESCE({}, {})", expr(l), expr(r)),
         // floor division: truncate, then step down when the remainder's sign differs from the
@@ -427,7 +590,7 @@ fn columns(cols: &[OutCol]) -> String {
     cols.iter()
         .map(|c| match &c.expr.kind {
             TKind::Column { name, .. } if *name == c.name => expr(&c.expr),
-            _ => format!("{} AS {}", expr(&c.expr), quote_ident(&c.name)),
+            _ => format!("{} AS {}", direct(&c.expr), quote_ident(&c.name)),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -622,10 +785,10 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
             let _ = write!(out, " CHECK (instr(CAST({q} AS BLOB), x'00') = 0)");
         }
         Base::Uuid => {
-            let _ = write!(out, " CHECK ({q} GLOB '{UUID_GLOB}')");
+            let _ = write!(out, " CHECK (instr(CAST({q} AS BLOB), x'00') = 0) CHECK ({q} GLOB '{UUID_GLOB}')");
         }
         Base::Json => {
-            let _ = write!(out, " CHECK (json_valid({q}))");
+            let _ = write!(out, " CHECK (instr(CAST({q} AS BLOB), x'00') = 0) CHECK (json_valid({q}))");
         }
         Base::Bool => {
             let _ = write!(out, " CHECK ({q} IN (0, 1))");
@@ -633,13 +796,13 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         // the canonical text format, so date functions on the column never give NULL; the check
         // starts with `{q} IS date({q})`, which introspection recognizes
         Base::Date => {
-            let _ = write!(out, " CHECK ({q} IS date({q}))");
+            let _ = write!(out, " CHECK ({q} IS date({q})) CHECK ({q} GLOB '{YEAR_GLOB}')");
         }
         Base::DateTime => {
-            let _ = write!(out, " CHECK ({q} IS datetime({q}) OR {q} IS strftime('%Y-%m-%d %H:%M:%f', {q}))");
+            let _ = write!(out, " CHECK ({q} IS datetime({q}) OR ({q} IS strftime('%Y-%m-%d %H:%M:%f', {q}) AND {q} NOT GLOB '*.000')) CHECK ({q} GLOB '{YEAR_GLOB}')");
         }
         Base::Time => {
-            let _ = write!(out, " CHECK ({q} IS time({q}) OR {q} IS strftime('%H:%M:%f', {q}))");
+            let _ = write!(out, " CHECK ({q} IS time({q}) OR ({q} IS strftime('%H:%M:%f', {q}) AND {q} NOT GLOB '*.000'))");
         }
         _ => {}
     }
@@ -754,7 +917,7 @@ fn select_core(s: &Select, force_where: bool, cols_override: Option<&str>) -> St
         out.push_str(" WHERE 1");
     }
     if !s.group_by.is_empty() {
-        let _ = write!(out, " GROUP BY {}", s.group_by.iter().map(expr).collect::<Vec<_>>().join(", "));
+        let _ = write!(out, " GROUP BY {}", s.group_by.iter().map(direct).collect::<Vec<_>>().join(", "));
     }
     if !s.having.is_empty() {
         let _ = write!(out, " HAVING {}", conjunction(&s.having));

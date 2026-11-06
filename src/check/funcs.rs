@@ -197,8 +197,9 @@ impl<'p> Checker<'p, '_> {
         let _ = nullable;
         // SQLite gives NULL outside the years 0000-9999: the statement fails instead
         let ty = Ty::new(l.ty.base.clone());
+        let check = if l.ty.base == Base::Date { Check::Date } else { Check::DateTime };
         let shifted = texpr(TKind::Func { func: Func::DateAdd { unit, sub: op == BinOp::Sub }, args: vec![l, n] }, ty.clone(), sp.clone());
-        Some(texpr(TKind::Guard { expr: Box::new(shifted), check: Check::NotNull, msg: "a date shifted outside the years 0000-9999".into() }, ty, sp))
+        Some(texpr(TKind::guard(shifted, check, "a date shifted outside the years 0000-9999", None), ty, sp))
     }
 
     /// An integer literal argument within `lo..=hi`.

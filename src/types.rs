@@ -124,7 +124,8 @@ pub fn map_sqlite_type(decl: &str) -> Base {
         "BLOB" => Base::Bytes,
         "BOOLEAN" | "BOOL" => Base::Bool,
         "UUID" => Base::Uuid,
-        "JSON" => Base::Json,
+        // `JSON TEXT` is what `create table` declares: text affinity, so `'123'` stays text
+        "JSON" | "JSON TEXT" => Base::Json,
         _ => Base::Unmappable(decl.trim().to_string()),
     }
 }
@@ -147,7 +148,7 @@ pub fn sqlite_decl(base: &Base, rowid: bool, pk: bool) -> Option<String> {
         Base::DateTime => "DATETIME".to_string(),
         Base::Bytes => "BLOB".to_string(),
         Base::Uuid => "UUID".to_string(),
-        Base::Json => "JSON".to_string(),
+        Base::Json => "JSON TEXT".to_string(),
         Base::I32 | Base::Unmappable(_) | Base::Error => return None,
     })
 }
