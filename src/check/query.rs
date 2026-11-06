@@ -549,7 +549,7 @@ impl<'p> Checker<'p, '_> {
             name: String::new(),
             columns: cols
                 .into_iter()
-                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: format_checked, type_checked: true })
+                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: format_checked, type_checked: true, collation: "BINARY".into() })
                 .collect(),
             fks: Vec::new(),
             indexes: Vec::new(),
@@ -1611,8 +1611,10 @@ impl<'p> Checker<'p, '_> {
                 self.emit(Diagnostic::error("E0503", "the foreign key refers to a column that does not exist").primary(tspan.clone(), "cannot build the join condition"));
                 return None;
             };
-            let l = texpr(TKind::Column { table: src.alias.clone(), name: a.clone() }, ca.ty.clone(), tspan.clone());
-            let r = texpr(TKind::Column { table: new.alias.clone(), name: b.clone() }, cb.ty.clone(), tspan.clone());
+            // read like any other column: checked when the database does not enforce its type
+            let (src, new, ca, cb) = (src.clone(), new.clone(), ca.clone(), cb.clone());
+            let l = self.column_value(&src, &ca, ca.ty.clone(), tspan.clone());
+            let r = self.column_value(&new, &cb, cb.ty.clone(), tspan.clone());
             let eq = texpr(TKind::Binary { op: BinOp::Eq, lhs: Box::new(l), rhs: Box::new(r) }, Ty::bool(), tspan.clone());
             cond = Some(match cond {
                 None => eq,
@@ -1841,14 +1843,15 @@ impl<'p> Checker<'p, '_> {
 /// A query source in the IR, with the table's unique keys for the optimizer.
 fn ir_from(s: &Source) -> From {
     let t = &s.table;
-    // a text key is only used when no collation is declared: a NOCASE column with a BINARY key
-    // compares (and de-duplicates) differently from what the key guarantees
-    let text = |c: &str| t.column(c).is_none_or(|c| crate::optimizer::stored_as_text(&c.ty.base));
+    // a key is only used when its columns compare with BINARY, like the key's index: a NOCASE
+    // column compares (and de-duplicates) differently from what the key guarantees
+    let binary = |c: &str| t.column(c).is_some_and(|c| c.collation == "BINARY");
     let keys = t
         .unique_keys
         .iter()
-        .filter(|k| !t.has_collate || !k.iter().any(|c| text(c)))
+        .filter(|k| k.iter().all(|c| binary(c)))
         .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
         .collect();
-    From { table: t.name.clone(), alias: s.alias.clone(), keys, collate: t.has_collate }
+    let collations = t.columns.iter().filter(|c| c.collation != "BINARY").map(|c| (c.name.clone(), c.collation.clone())).collect();
+    From { table: t.name.clone(), alias: s.alias.clone(), keys, collations }
 }

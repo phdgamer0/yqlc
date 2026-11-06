@@ -159,7 +159,22 @@ pub enum TKind {
     /// A window function (boxed: it is large and rare).
     Window(Box<Window>),
     /// A value checked at run time: the statement fails with `yqlc: <msg>` unless it is valid.
-    Guard { expr: Box<TExpr>, check: Check, msg: String },
+    Guard { expr: Box<TExpr>, how: Box<GuardHow> },
+}
+
+/// What a guard checks and says when the value is invalid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardHow {
+    pub check: Check,
+    pub msg: String,
+    /// The column's collation, which a CASE would otherwise drop.
+    pub collate: Option<String>,
+}
+
+impl TKind {
+    pub fn guard(expr: TExpr, check: Check, msg: impl Into<String>, collate: Option<String>) -> TKind {
+        TKind::Guard { expr: Box::new(expr), how: Box::new(GuardHow { check, msg: msg.into(), collate }) }
+    }
 }
 
 /// What a runtime guard checks (docs/SPEC.md §22).
@@ -252,8 +267,15 @@ pub struct From {
     /// The table's unique keys (the primary key and BINARY unique indexes), each with whether all
     /// its columns are NOT NULL. Used by the optimizer; empty for `let`s and views.
     pub keys: Vec<(Vec<String>, bool)>,
-    /// The table's SQL declares a collation: text values may compare differently than BINARY.
-    pub collate: bool,
+    /// The table's columns with a collation other than BINARY.
+    pub collations: Vec<(String, String)>,
+}
+
+impl From {
+    /// The collation of a column of this source.
+    pub fn collation(&self, col: &str) -> &str {
+        self.collations.iter().find(|(c, _)| c == col).map_or("BINARY", |(_, k)| k.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -789,7 +811,7 @@ impl TExpr {
             (TKind::InList { items: a, .. }, TKind::InList { items: b, .. }) => a.len() == b.len(),
             (TKind::Between { .. }, TKind::Between { .. }) => true,
             (TKind::Agg { func: a, arg: x }, TKind::Agg { func: b, arg: y }) => a == b && x.is_some() == y.is_some(),
-            (TKind::Guard { check: a, .. }, TKind::Guard { check: b, .. }) => a == b,
+            (TKind::Guard { how: a, .. }, TKind::Guard { how: b, .. }) => a.check == b.check,
             (TKind::Window(a), TKind::Window(b)) => {
                 a.func == b.func
                     && a.args.len() == b.args.len()

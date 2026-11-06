@@ -1216,8 +1216,12 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
 - **What "valid" means**: `i64` is an integer; `i32` also within its range; `f64` a real (an integer
   bound for an `f64` parameter is converted to real); `Decimal` an integer or real; `bool` 0 or 1;
   `String<N>` text of at most N characters, `String` text, both without NUL (SQLite's `length()`
-  stops at one); `Bytes` a blob; `Date` / `Time` / `DateTime` text in the canonical format;
-  `Uuid` lowercase `8-4-4-4-12` hex; `Json` text that `json_valid` accepts. NULL is valid for `T?`.
+  stops at one); `Bytes` a blob; `Date` / `Time` / `DateTime` text in the canonical format, with a
+  year 0000–9999 (SQLite also writes negative years) and no `.000` fraction (a zero fraction is not
+  written, so two spellings of one value would compare unequal); `Uuid` lowercase `8-4-4-4-12` hex
+  without NUL; `Json` a document `json_valid` accepts, without NUL (`GLOB` and `json_valid` stop at
+  one). A JSON number stored as a number (a `JSON` column has numeric affinity) is read as its text;
+  `create table` declares `JSON TEXT`, which keeps it text. NULL is valid for `T?` only.
 - **Parameters** of exported fns are always guarded at every use: the application binds them, and
   the manifest's type is only a promise. A guarded parameter is a constant expression, so indexes
   are still used.
@@ -1226,14 +1230,34 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   type and format, exactly in the forms `create table` writes them (§20):
   `CHECK (typeof(c) = 'integer')` / `IN ('integer', 'null')`, the `String<N>` length and NUL checks,
   the date format checks, `CHECK (c IN (0, 1))` for `bool`, `CHECK (c GLOB '<uuid>')` and
-  `CHECK (json_valid(c))` with a `typeof` text check. The rowid alias is always an integer. Columns
+  `CHECK (json_valid(c))` with a `typeof` text check, and the NUL check for both. A date check counts
+  only together with `CHECK (c GLOB '[0-9][0-9][0-9][0-9]-*')`. Names are compared exactly, folding
+  ASCII case only, as SQLite does. The rowid alias is always an integer. Columns
   of views are guarded; columns of `let`s and set operations are not, because their values were
   checked where they were read. A guarded column in a filter stops SQLite from using an index on it.
 - **Opting out**: `#allow(unenforced_types, "<why>")` (for an item, or file-wide with `;`) states
   that the data has its declared types and reads columns unguarded. `unenforced_types` is a pedantic
   lint that otherwise notes each guarded read.
-- **Date arithmetic** that leaves the years 0000–9999 is guarded too (`coalesce(result, <error>)`),
-  so it is never NULL.
+- **Date arithmetic** is guarded like a `Date` / `DateTime` value: a result outside the years
+  0000–9999 (NULL or a negative year) fails the statement, so it is never NULL.
+- **Arithmetic**: SQLite turns an integer overflow into a real and NaN into NULL. Each chain of
+  `+ - *` and negation on integers is checked once at its top (an overflow anywhere in it makes the
+  result a real), `/` and `//` check their result (`i64::MIN / -1`), and `i32` results are checked
+  against the `i32` range: `yqlc: integer overflow`. Non-null `f64` arithmetic and `sum` are checked
+  not to be NULL (`yqlc: arithmetic gave no number (NaN)`). `i64(x)` of an `f64` / `Decimal` outside
+  the i64 range fails instead of clamping. Integer `sum` already fails on overflow in SQLite.
+- **Collations**: a CASE has no collation, so a guarded column states its own explicitly
+  (`… END COLLATE NOCASE`) exactly where SQLite would use the column's: as a comparison operand, a
+  sort, group or partition key, an output column, `min` / `max`, the left side of `IN` / `BETWEEN`.
+  An explicit collation beats a column's implicit one, so on the right side of a comparison it is
+  only stated when the left side is not a column. Guarded and unguarded reads compare alike.
+- **Indexes**: `guarded column = value` with a row-independent value also emits
+  `bare column = value`, so SQLite can use an index on the column; a value of the wrong type never
+  equals a valid one, and every row it keeps is still checked. Other comparisons on a guarded
+  column cannot use an index.
+- Joins inferred from foreign keys read their columns like any other read (guarded when unenforced).
+- Like every lint attribute, `#allow(unenforced_types, …)` written on an `alias`, `let` or template
+  fn applies to the code of that item wherever it is used.
 - Guards are checked by the optimizer like any other expression; a guard compares equal to another
   guard of the same check, and grouping keys match through guards.
 - The guarantee assumes writes go through SQLite with its default settings: a program that turns

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "column_metadata"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-width = "0.2"
 
