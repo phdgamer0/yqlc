@@ -31,6 +31,8 @@ impl Dml {
             Ddl::AddIndex { .. } => "add_index",
             Ddl::Drop { .. } => "drop",
             Ddl::Truncate { .. } => "truncate",
+            Ddl::CreateView { temp: false, .. } => "let view",
+            Ddl::CreateView { .. } => "let temp",
         }
     }
 }
@@ -653,8 +655,34 @@ impl<'p, 'l> Checker<'p, 'l> {
 
     /// Applies a fired schema change to the model.
     pub(super) fn apply_ddl(&mut self, db: &str, ddl: &Ddl) {
+        // a view's values are checked by its own SQL, unless the file trusts its data
+        let checked = !self.trusts_types();
         let new_table = match ddl {
             Ddl::CreateTable(t) => Some(self.table_from_specs(&t.name, &t.columns, &t.pk, &t.uniques, &t.indexes)),
+            Ddl::CreateView { name, select, .. } => Some(Table {
+                name: name.clone(),
+                columns: select
+                    .cols
+                    .iter()
+                    .map(|c| Column {
+                        name: c.name.clone(),
+                        ty: c.expr.ty.clone(),
+                        decl: String::new(),
+                        pk: false,
+                        has_default: false,
+                        generated: false,
+                        rowid_alias: false,
+                        format_checked: checked,
+                        length_checked: checked,
+                        type_checked: checked,
+                        collation: "BINARY".into(),
+                    })
+                    .collect(),
+                is_view: true,
+                view_reads: select.tables(),
+                temp_view: matches!(ddl, Ddl::CreateView { temp: true, .. }),
+                ..Default::default()
+            }),
             _ => None,
         };
         let Some(tables) = self.dbs.get_mut(db).and_then(|e| e.tables.as_mut()) else { return };
@@ -666,6 +694,9 @@ impl<'p, 'l> Checker<'p, 'l> {
         match ddl {
             Ddl::CreateTable(t) => {
                 tables.insert(t.name.clone(), Rc::new(new_table.expect("built above")));
+            }
+            Ddl::CreateView { name, .. } => {
+                tables.insert(name.clone(), Rc::new(new_table.expect("built above")));
             }
             Ddl::AddColumn { table, col } => edit(tables, table, &mut |t| {
                 let decl = crate::types::sqlite_decl(&col.ty.base, false, false).unwrap_or_default();

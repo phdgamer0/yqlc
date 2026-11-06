@@ -38,7 +38,7 @@ impl Ctx {
                     ctx.dbs.push(DbInfo { name: name.name.clone(), dialect: dialect.name.clone(), conn: conn.clone(), schema });
                 }
                 ItemKind::Alias { name, value } => ctx.aliases.push((name.name.clone(), text(&value.span))),
-                ItemKind::Let { name, value, rec } => ctx.lets.push((name.name.clone(), format!("let {}{} = {}", if *rec { "rec " } else { "" }, name.name, text(&value.span)))),
+                ItemKind::Let { name, value, rec, .. } => ctx.lets.push((name.name.clone(), format!("let {}{} = {}", if *rec { "rec " } else { "" }, name.name, text(&value.span)))),
                 // schema changes of the file, in order
                 ItemKind::Fire { expr, .. } | ItemKind::Bare { expr } => ctx.follow(expr),
                 ItemKind::Tx { stmts, .. } => stmts.iter().for_each(|(e, _)| ctx.follow(e)),

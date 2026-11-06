@@ -1901,6 +1901,43 @@ The step must read `chain` exactly once and directly (in a join, not in a subque
 columns that fit the base's, and must not group, aggregate or use `.distinct()` (E0342). Making
 sure the recursion ends is up to the query.
 
+### 12.3 How long a `let` lives: `let view` and `let temp`
+
+A plain `let` lives for one statement: it is a CTE in each statement that uses it. Two keywords
+after `let` make it last longer:
+
+| Written | Lives | SQL |
+|---|---|---|
+| `let x = q;` | the statement that uses it | `WITH "x" AS (…)` |
+| `let view x = q!;` | in the database, until dropped | `CREATE VIEW "x" AS …` |
+| `let temp x = q!;` | until the connection that runs the script closes | `CREATE TEMP VIEW "x" AS …` |
+
+Creating a view is a schema change (chapter 15), so it is fired with `!`, and later statements
+read it by name like a read-only table:
+
+```yql
+let long = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .Name);
+let view long_tracks = long.where(.TrackId < 1000).select(.TrackId, .Name)!;
+
+long_tracks.all_rows().order_by(.Name).select(.Name)!;
+```
+
+```sql
+CREATE VIEW "long_tracks" AS /* yqlc: {"TrackId":"i64","Name":"String<200>"} */
+  WITH "long" AS (SELECT "Track"."TrackId", "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000)
+  SELECT "long"."TrackId", "long"."Name" FROM "long" WHERE "long"."TrackId" < 1000;
+SELECT "long_tracks"."Name" FROM "long_tracks" ORDER BY "long_tracks"."Name";
+```
+
+- The `let`s a view reads go inside it, because a view cannot see the `WITH` of a statement.
+- The comment records the YQL types of the view's columns. SQLite does not know the types of
+  computed columns, so a later program that reads the view from the database gets them from there.
+  Such reads are checked at run time (§18.5), so a wrong comment can only make a statement fail.
+- An exported function cannot read a `let temp` (E0349): the application runs it on its own
+  connection, where the temporary view does not exist. Make it a `let view` instead.
+- `view` and `temp` are lifetimes only before a name: `let view = q;` is a plain `let` called `view`.
+- Dropping a view with `.drop()` is not supported yet (E0336).
+
 ## 13. Functions
 
 Functions come in two kinds, and the `!` decides which:

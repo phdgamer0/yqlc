@@ -57,9 +57,10 @@ pub struct Table {
     /// For a view: the tables (and views) it may read. A superset: every name of the database
     /// that occurs as a word in its SQL.
     pub view_reads: Vec<String>,
-    /// The table's SQL declares a collation somewhere, so a text column may compare with
-    /// another collation than its unique keys (the optimizer then ignores those keys).
+    /// The table's SQL declares a collation somewhere.
     pub has_collate: bool,
+    /// A `let temp` view: it exists only on the connection that runs the script.
+    pub temp_view: bool,
 }
 
 impl Table {
@@ -332,12 +333,19 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
     for t in tables.iter_mut().filter(|t| t.is_view) {
         let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = ?1", [&t.name], |r| r.get(0)).map_err(err)?;
+        if let Some(types) = sql.as_deref().and_then(view_types) {
+            for c in t.columns.iter_mut() {
+                if let Some(ty) = types.get(&c.name) {
+                    c.ty = ty.clone();
+                }
+            }
+        }
         let words = sql.map(|s| words(&s)).unwrap_or_default();
         t.view_reads = names.iter().filter(|n| **n != t.name && words.iter().any(|w| w.eq_ignore_ascii_case(n))).cloned().collect();
     }
@@ -418,6 +426,15 @@ fn mark_format_checks(columns: &mut [Column], sql: &str) {
         let no_nul = flat.match_indices(&format!("check(instr(cast({name}asblob),x'00')=0)")).any(|(i, _)| !in_str[i]);
         c.length_checked = length && no_nul;
     }
+}
+
+/// The column types a `let view` recorded in its SQL: `/* yqlc: {"col": "String<200>?"} */`. The
+/// columns of a view are never trusted, so a wrong comment only means failing checks.
+fn view_types(sql: &str) -> Option<std::collections::HashMap<String, Ty>> {
+    let start = sql.find("/* yqlc: ")? + "/* yqlc: ".len();
+    let end = start + sql[start..].find(" */")?;
+    let v: serde_json::Value = serde_json::from_str(&sql[start..end]).ok()?;
+    Some(v.as_object()?.iter().filter_map(|(k, t)| Some((k.clone(), Ty::parse(t.as_str()?)?))).collect())
 }
 
 /// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
