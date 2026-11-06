@@ -549,7 +549,7 @@ impl<'p> Checker<'p, '_> {
             name: String::new(),
             columns: cols
                 .into_iter()
-                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked })
+                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: false })
                 .collect(),
             fks: Vec::new(),
             indexes: Vec::new(),

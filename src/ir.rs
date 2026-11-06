@@ -47,6 +47,13 @@ pub enum Func {
     Round(u8),
     Greatest,
     Least,
+    /// `.substr(start, len)` with a 0-based start: args `[x, start, len]`
+    Substr,
+    /// `.repeat(k)`: args `[x, k]`
+    Repeat,
+    /// `Uuid(text)` / `Json(text)`: NULL unless the text is valid
+    ParseUuid,
+    ParseJson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +698,13 @@ impl TExpr {
         matches!(self.kind, TKind::Param { .. }) || self.children().iter().any(|c| c.has_param()) || self.subquery_exprs().iter().any(|c| c.has_param())
     }
 
+    /// Whether parameter `index` occurs in this tree (including subqueries).
+    pub fn has_param_index(&self, index: usize) -> bool {
+        matches!(self.kind, TKind::Param { index: i, .. } if i == index)
+            || self.children().iter().any(|c| c.has_param_index(index))
+            || self.subquery_exprs().iter().any(|c| c.has_param_index(index))
+    }
+
     pub fn has_agg(&self) -> bool {
         matches!(self.kind, TKind::Agg { .. }) || self.children().iter().any(|c| c.has_agg())
     }
@@ -763,6 +777,7 @@ impl TExpr {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
                     _ if is_negation_of(lhs, rhs) => Some(false),
+                    _ if empty_integer_range(self) => Some(false),
                     _ => None,
                 },
                 BinOp::Or => match (lhs.always(), rhs.always()) {
@@ -771,12 +786,21 @@ impl TExpr {
                     _ if is_negation_of(lhs, rhs) => Some(true),
                     _ => None,
                 },
+                // two integer literals
+                _ if op.is_comparison() && matches!((&lhs.kind, &rhs.kind), (TKind::Int(_), TKind::Int(_))) => {
+                    let (TKind::Int(a), TKind::Int(b)) = (&lhs.kind, &rhs.kind) else { unreachable!() };
+                    Some(compare(*op, i128::from(*a), i128::from(*b)))
+                }
                 // operands are non-null here, so x == x is always true
                 BinOp::Eq | BinOp::Lte | BinOp::Gte if lhs.same(rhs) && lhs.ty.base != crate::types::Base::F64 => Some(true),
                 BinOp::Neq | BinOp::Lt | BinOp::Gt if lhs.same(rhs) && lhs.ty.base != crate::types::Base::F64 => Some(false),
                 _ => None,
             },
             TKind::Unary { op: UnOp::Not, expr } => expr.always().map(|b| !b),
+            TKind::Between { lo, hi, .. } => match (&lo.kind, &hi.kind) {
+                (TKind::Int(l), TKind::Int(h)) if l > h => Some(false),
+                _ => None,
+            },
             TKind::IsNull { expr, negated } if !expr.ty.nullable => Some(*negated),
             TKind::StrMatch { pat, .. } if matches!(&pat.kind, TKind::Str(p) if p.is_empty()) => Some(true),
             TKind::Like { pattern, .. } if pattern.chars().all(|c| c == '%') && !pattern.is_empty() => Some(true),
@@ -792,6 +816,83 @@ impl TExpr {
     pub fn depth(&self) -> usize {
         1 + self.children().iter().map(|c| c.depth()).max().unwrap_or(0)
     }
+}
+
+fn compare(op: BinOp, a: i128, b: i128) -> bool {
+    match op {
+        BinOp::Eq => a == b,
+        BinOp::Neq => a != b,
+        BinOp::Lt => a < b,
+        BinOp::Lte => a <= b,
+        BinOp::Gt => a > b,
+        _ => a >= b,
+    }
+}
+
+/// Whether the conjuncts of `e` bound some integer expression to an empty range:
+/// `x > 5 && x < 3`, `x == 1 && x == 2`, `x.between(1, 3) && x > 3`. Only integers, whose
+/// comparisons are exact and do not depend on a collation.
+fn empty_integer_range(e: &TExpr) -> bool {
+    fn conjuncts<'a>(e: &'a TExpr, out: &mut Vec<&'a TExpr>) {
+        match &e.kind {
+            TKind::Binary { op: BinOp::And, lhs, rhs } => {
+                conjuncts(lhs, out);
+                conjuncts(rhs, out);
+            }
+            _ => out.push(e),
+        }
+    }
+    let int = |e: &TExpr| match e.kind {
+        TKind::Int(v) => Some(i128::from(v)),
+        _ => None,
+    };
+    let mut parts = Vec::new();
+    conjuncts(e, &mut parts);
+    // (expression, lowest allowed, highest allowed)
+    let mut ranges: Vec<(&TExpr, i128, i128)> = Vec::new();
+    for p in parts {
+        let bound = match &p.kind {
+            TKind::Binary { op, lhs, rhs } if lhs.ty.base.is_integer() && op.is_comparison() && *op != BinOp::Neq => match (int(lhs), int(rhs)) {
+                (None, Some(v)) => Some((&**lhs, *op, v)),
+                // `5 < x` is `x > 5`
+                (Some(v), None) => Some((
+                    &**rhs,
+                    match op {
+                        BinOp::Lt => BinOp::Gt,
+                        BinOp::Lte => BinOp::Gte,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::Gte => BinOp::Lte,
+                        o => *o,
+                    },
+                    v,
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (x, lo, hi) = match (bound, &p.kind) {
+            (Some((x, op, v)), _) => match op {
+                BinOp::Eq => (x, v, v),
+                BinOp::Lt => (x, i128::MIN, v - 1),
+                BinOp::Lte => (x, i128::MIN, v),
+                BinOp::Gt => (x, v + 1, i128::MAX),
+                _ => (x, v, i128::MAX),
+            },
+            (None, TKind::Between { expr, lo, hi }) if expr.ty.base.is_integer() => match (int(lo), int(hi)) {
+                (Some(l), Some(h)) => (&**expr, l, h),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        match ranges.iter_mut().find(|r| r.0.same(x)) {
+            Some(r) => {
+                r.1 = r.1.max(lo);
+                r.2 = r.2.min(hi);
+            }
+            None => ranges.push((x, lo, hi)),
+        }
+    }
+    ranges.iter().any(|r| r.1 > r.2)
 }
 
 fn is_negation_of(a: &TExpr, b: &TExpr) -> bool {
