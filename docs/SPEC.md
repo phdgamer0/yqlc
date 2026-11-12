@@ -25,8 +25,10 @@ Examples use the Chinook sample DB in `test_db/Chinook_Sqlite.sqlite`
      comment */
   --- doc comment, attached to the next fn and copied into the JSON manifest
   ```
-- Modules: `use "./common.yql";` imports **all** top-level items of that file (aliases, fns,
-  DB directives). There is no `pub`.
+- Modules: `use "./common.yql";` imports **all** definitions of that file (DB directives,
+  aliases, `let`s, types and fns). There is no `pub`. The path is relative to the importing file,
+  and SQLite paths inside the imported file are relative to that file. An imported file may contain only definitions
+  (E0210), a file is read once however often it is imported, and cycles are E0209. Details in §26.
 
 ## 2. Database directives
 
@@ -108,7 +110,11 @@ Music.Track.all_rows().where(.TrackId > 1).select(.Name)!; -- ERROR: redundant .
 - Lifetimes: `let view name = query!;` creates a VIEW (it stays in the database) and
   `let temp name = query!;` a TEMP VIEW (it lives until the connection that runs the script closes).
   Both are schema changes, so they are fired, and later statements read them by name (`name` or
-  `DB.name`) like a read-only table. Details in §23.
+  `DB.name`) like a read-only table. `let rec view` / `let rec temp` make a recursive query a view.
+  Details in §23.
+- Inside a fn body, `let name = query;` is a CTE of the statement the fn produces (SQL name
+  `fn.name`). It is computed once per statement, so it cannot depend on the caller's row (E0356;
+  use `alias` for that). `let rec` (E0110) and `let view` / `let temp` (E0349) are top-level only.
 - All bindings are immutable.
 
 ```
@@ -129,7 +135,8 @@ chain.all_rows().all_cols()!;
 
 ## 6. Functions
 
-- `let` and `alias` may appear at the top level or inside fn bodies, and are block-scoped.
+- `let` and `alias` may appear at the top level or inside fn bodies, and are block-scoped
+  (a local `let` is a CTE of the statement the fn produces, §5, §26).
 - `tx { }` is allowed only at the top level of a script, not inside fns.
 - fns can call other fns. Recursion is an error (inlining must terminate).
 
@@ -185,15 +192,23 @@ type TrackAlbum = { Name: String<200>, album: String<160> };
 
 fn long_named(q: Query<TrackAlbum>) = q.where(.Name.len() > 20);
 
-long_named(Music.Track.join(Music.Album).select(.Track.Name, .Album.Title as album))!;
+long_named(Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.Title as album))
+  .order_by(.Name).all_cols()!;
 ```
 - Records are **structural**: a query matches a type when it has exactly the same column names
-  and types (order does not matter, and extra or missing columns are errors). Length rules apply
-  per field (`String<100>` fits a `String<200>` field).
+  and its column types fit the fields (order does not matter, and extra or missing columns are
+  E0301). Fitting is the argument rule of fns: `String<100>` fits a `String<200>` field, and
+  `T` fits `T?`.
+- The argument of a `Query<X>` parameter is a finished query: it chooses its rows itself
+  (`.where` / `.all_rows()`, E0304 otherwise) and its columns (`.select` / `.all_cols()`). It
+  becomes a CTE (SQL name `fn(param)`) and cannot depend on the caller's row (E0356).
 - Table row types (`Track`) are predeclared records.
-- Types are used in fn params (`Query<T>`), in fn return annotations (`-> T`, `-> T?`), and in the
-  JSON manifest, where named types appear by name.
-- Type declarations are top-level and imported by `use`, like aliases and fns.
+- Types are used in fn params (`Query<X>`), in fn return annotations (`-> X`, `-> X?` for exported
+  fns, `-> Query<X>` for templates), and in the JSON manifest, where an exported fn annotated with a
+  record gets `"type": "X"`. A record is not a value type: `x: X` is E0208 (write `Query<X>`).
+- Type declarations are top-level and imported by `use`, like aliases and fns. A type named like a
+  table of a declared database is E0346, a duplicate field E0205, a field of a query type and an
+  empty record E0208. An unused type raises `unused_type`.
 
 ### Strictness
 - **No implicit conversions at all**: `i64 + f64`, `i32 + i64`, `Decimal * f64` and `.Name > 18`
@@ -305,7 +320,10 @@ Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
 - Membership and ranges: `.in([1, 2, 3])`, `.in(subquery)`, `.between(a, b)`.
 - Nulls: `.is_null()`, `.is_some()`.
 - Ordering: `.asc()`, `.desc()` (only inside `order_by`).
-- Subqueries: `q.exists()`, `.in(q)`. Correlated subqueries reference outer rows via lambdas.
+- Subqueries: `q.exists()`, `.in(q)`, and a query used as a value (a scalar subquery: one column,
+  at most one row, §19, §26). Correlated subqueries reference outer rows via lambdas.
+- `.like(pattern)` takes a literal pattern or any computed `String` (§26); a parameter in the
+  pattern raises `like_param`.
 
 ```
 Music.Track.where(.AlbumId.in(Music.Album.where(.ArtistId == 1).select(.AlbumId))).select(.Name)!;
@@ -361,16 +379,25 @@ Music.Track.all_rows().select(.Name, match .MediaTypeId { 1 => "MPEG", 2 => "AAC
 ### Raw SQL escape hatch
 
 ```
-Music.Track.all_rows().select(.Name, raw<f64>("random()") as r)!;
-raw<bool>("{} @@ to_tsquery({})", .Body, q)        -- slots: values are always bound
-raw<bool>("Name = '" ++ name ++ "'")              -- ERROR: raw needs a string literal
+Music.Track.all_rows().select(.Name, raw<f64>("sqrt({})", f64(.Milliseconds)) as r)!;
+raw<bool>("{} GLOB '[XY]*'", .Name)               -- slots: values are YQL expressions
+raw<bool>("Name = '" ++ name ++ "'")              -- ERROR (E0357): raw needs a string literal
 ```
-- The first argument **must be a string literal**. Concatenation, params, aliases and `let`
+- The first argument **must be a string literal** (E0357). Concatenation, params, aliases and `let`
   bindings are compile errors.
-- Values enter only through `{}` slots. Each slot takes a typed YQL expression: a column becomes a
-  quoted identifier, and a param or literal becomes a bound placeholder. A slot is never interpolated as text.
-- The number of slots must equal the number of arguments.
-- The result is typed by the annotation, is otherwise unchecked, and always triggers the `raw_sql` lint (warn).
+- The text must be **one deterministic SQL expression**: no `;`, no comments, no parameter markers
+  (`?`, `:`, `@`, `$`, `#`), no NUL, balanced parentheses and quotes, and no aggregate, window
+  function, `select`, `values` or `in <table>`. Function calls must be known deterministic scalar
+  SQLite functions (an allowlist, §26); `random()`, unknown and quoted function names are refused
+  (E0357, with the reason). Text inside quotes (`'…'`, `"…"`, `` `…` ``, `[…]`) is copied as it is.
+- Values enter only through `{}` slots. Each slot takes a typed YQL expression, compiled like any
+  other (a column becomes a quoted identifier, a param a bound placeholder) and emitted in
+  parentheses. A slot is never interpolated as text. Outside quotes, `{{` and `}}` are literal braces
+  and a lone brace is E0357.
+- The number of slots must equal the number of values (E0308).
+- The result is typed by the annotation and **checked at run time** (§22): a value that is not a
+  `T` (NULL, for a non-null `T`) fails the statement. `raw` always triggers the `raw_sql` lint
+  (warn, so an error by default; `#allow(raw_sql, "reason")`).
 - See §13 for the full injection model.
 
 ## 9. Queries
@@ -386,7 +413,7 @@ raw<bool>("Name = '" ++ name ++ "'")              -- ERROR: raw needs a string l
 | `.left_join` / `.right_join` / `.full_join` / `.cross_join` | the corresponding joins |
 | `.group_by(…)` | `GROUP BY` |
 | `.order_by(.Name.desc(), .TrackId)` | `ORDER BY` |
-| `.limit(n)`, `.offset(n)` | `LIMIT/OFFSET`, or `TOP` / `OFFSET … FETCH` in T-SQL |
+| `.limit(n)`, `.offset(n)` | `LIMIT/OFFSET`, or `TOP` / `OFFSET … FETCH` in T-SQL; `n` is any non-null `i64` that does not depend on the row |
 | `.distinct()` | `SELECT DISTINCT` |
 | `.first()` | `LIMIT 1` / `TOP 1`; the result is `T?` |
 | `.union(q)`, `.union_all(q)`, `.intersect(q)`, `.except(q)` | set operations (column types must match) |
@@ -410,6 +437,9 @@ Music.Track.join(Music.Album)
 - `.join(Music.Album)` infers the `ON` clause from the foreign key (`Track.AlbumId → Album.AlbumId`).
   It is an error if there is no FK, or more than one.
 - An explicit condition is always allowed: `.join(Music.Genre, (t, g) => t.GenreId == g.GenreId)`.
+- A query can be joined too: `.join(q, (a, b) => …)`. It becomes a CTE named after its first table
+  (so `.Track.n` names its columns when `q` starts at `M.Track`), and it needs the condition
+  (E0503: foreign keys belong to tables). It cannot depend on enclosing rows (E0356). See §26.
 
 ### Aggregates
 - `count()`, `count(.x)`, `sum(.x)`, `avg(.x)`, `min(.x)`, `max(.x)`.
@@ -491,6 +521,7 @@ Music.Track.drop_column(.Bytes)!;
 Music.Track.add_index(.Name, .AlbumId)!;
 Music.Playlist2.all_rows().truncate()!;
 Music.Playlist2.all_rows().drop()!;
+Music.long_tracks.drop()!;          -- a view: DROP VIEW, no .all_rows() (a view holds no rows)
 ```
 
 ### Transactions
@@ -566,12 +597,12 @@ DELETE FROM "Users";
        .select(.Name)!;
    -- ORDER BY CASE WHEN ? = 'len' THEN "Milliseconds" WHEN ? = 'bytes' THEN COALESCE("Bytes", 0) ELSE "TrackId" END
    ```
-3. **`raw<T>`** accepts only a string literal, with values passed through bound `{}` slots (§8).
+3. **`raw<T>`** accepts only a string literal holding one expression, with values passed through `{}` slots (§8).
 4. **LIKE params are escaped.** The argument of `.contains(q)`, `.starts_with(q)` or `.ends_with(q)`
    can never act as a wildcard. On SQLite these compile to `instr` / `substr` comparisons, so the
    argument is never a pattern at all (§16); dialects that use `LIKE` escape `%`, `_` and `\` in a
    param or column argument and emit an `ESCAPE '\'` clause. `.like(param)` lets the caller control the wildcards and
-   triggers the `like_param` lint (warn).
+   triggers the `like_param` lint (warn); the pattern is still a bound value (§26).
 5. **Literal escaping.** String, bytes and temporal literals are escaped per dialect when emitted:
    quotes are doubled, MySQL backslashes are escaped, NUL is rejected, and T-SQL strings use `N'…'`.
    Literals are never copied into the output unescaped.
@@ -615,7 +646,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
 | `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce, so integer-range reasoning only ever raises this lint, never the always-true error E0321) |
-| `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
+| `like_param` | warn | a parameter in a `.like(...)` pattern, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
 | `inexact_decimal` | warn | `Decimal` arithmetic involving a column on SQLite, which computes it in floating point |
@@ -738,9 +769,9 @@ Rules:
 |---|---|---|
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
-| E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse |
-| E04xx | injection rules | E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier |
+| E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type, E0209 unreadable or cyclic `use`, E0210 a statement in an imported file |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse, E0355 a query used as a value may return several rows, E0356 a `let`, `Query<X>` argument or joined query that depends on an enclosing row, E0357 invalid `raw<T>` SQL (not a literal, or not one expression) |
+| E04xx | injection rules | reserved (E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier); the implementation reports `raw` errors as E0357 and E0308 |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
 | E09xx | internal | E0999 a statement produced neither SQL nor an error (a compiler bug) |
@@ -900,7 +931,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - `left_join` makes the joined table's columns nullable, `right_join` the existing ones, and `full_join` both.
 - `cross_join` raises the `cross_join` lint (deny by default).
 - `.all_cols()` over a join is an error when two tables share a column name (E0315).
-- Tables from two databases cannot be combined (E0204). Joining a subquery is not supported yet.
+- Tables from two databases cannot be combined (E0204). Joining a query (a subquery) needs an explicit
+  condition and becomes a CTE (§26).
 
 **Grouping and aggregates**
 - `count()`, `count(x)`, `sum`, `avg`, `min`, `max`. `count` is `i64`. `avg` of integers or `f64` is `f64`,
@@ -943,7 +975,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
   "the value may be missing": `-> String<220>?` is right for `.first()` and/or a nullable column, and
   `-> String<200>` is right for many rows of a non-null column.
 - `.limit(n)` / `.offset(n)` accept `i64` parameters. They are emitted as `max(?N, 0)` because a negative
-  LIMIT means "no limit" in SQLite.
+  LIMIT means "no limit" in SQLite. Since milestone 7 any non-null `i64` that does not depend on the row
+  is accepted (§26).
 - Inlining is bounded: each statement may copy at most 100,000 expression nodes through aliases and fns
   (E0330), so definitions that double in size per nesting level cannot exhaust memory. After an
   expansion limit is hit, nothing else in that statement is expanded and "unused" lints are skipped.
@@ -1028,7 +1061,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - `x.in(q)`: `q` must return exactly one column (E0344) of `x`'s type. NULLs in that column are
   ignored (`… IN (SELECT c FROM (q) WHERE c IS NOT NULL)`), so the result is a plain `bool`, and `!x.in(q)`
   means "none of the values". This avoids SQL's `NOT IN (… NULL …)` trap, which makes `not_in_nullable` moot.
-- Scalar subqueries (a query used as a single value) are not supported.
+- Scalar subqueries (a query used as a single value) are supported since milestone 7: one column,
+  provably at most one row (§26).
 - Subqueries run on the database of the query around them (E0204). An aggregate inside a subquery
   must aggregate a column of that subquery, not only of an enclosing query (E0345): SQL would compute
   it in the enclosing query. Columns of a grouped query used inside its correlated subqueries must be
@@ -1056,7 +1090,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - Uses of a `let` are queries like any table: `long.all_rows().select(…)`. Joins need an explicit
   condition (a `let` has no foreign keys). Writing to a `let` is E0336.
 - A `let` may not have the name of a table of its database, case-insensitively (E0341: in SQL it would
-  hide the table). `let` is not allowed inside fn bodies yet.
+  hide the table). `let` inside fn bodies came in milestone 7 (§26).
 - `let rec name = base.union_all(step)` (or `.union`) defines a recursive CTE. The step refers to
   `name` exactly once, runs on the same database, returns columns that fit the base's, and does not
   group, aggregate or use `.distinct()` (E0342). Termination is the query's responsibility.
@@ -1275,7 +1309,8 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
 - `let x = q;` is a CTE in each statement that uses it (unchanged). `let view x = q!;` emits
   `CREATE VIEW "x" AS … ;`, `let temp x = q!;` emits `CREATE TEMP VIEW`. Without `!` it is E0105;
   `let x = q!;` stays E0102. `view` / `temp` are lifetimes only when a name follows, so `let view = q;`
-  is still a CTE named `view`. `let rec view` is not supported yet (E0110).
+  is still a CTE named `view`. `let rec view x = base.union_all(step)!;` (and `let rec temp`) emits
+  `CREATE VIEW "x" AS WITH RECURSIVE "x" AS (…) SELECT … FROM "x"`.
 - The `let`s a view reads are emitted inside it (`CREATE VIEW "x" AS WITH "a" AS (…) SELECT …`): a
   view cannot see a statement's `WITH`.
 - The schema model gains the view in order (§20): later statements read it by its bare name or as
@@ -1288,7 +1323,9 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   statement fail.
 - Within the file that creates it, a view's columns need no checks unless the file trusts its data:
   the view's own SQL checks the values.
-- Dropping a view with `.drop()` is not supported yet (E0336).
+- `DB.x.drop()!;` (or `x.drop()!;`) drops a view: `DROP VIEW "x"`. A view holds no rows, so
+  `.all_rows()` is redundant (E0306), and it raises no `drop_in_script`. `.truncate()` on a view stays
+  E0336. Later uses of the view are E0201, and its name is free again.
 
 ## 24. Open questions
 
@@ -1312,7 +1349,141 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   operations, `let` and `let rec` CTEs.
 - Milestone 5 (done): schema changes (§10, §20) with CHECK-enforced types, the schema model updated
   in order, and validation of every change by SQLite on an empty copy of the schema.
-- Milestone 6: date/time functions, intervals and conversions, `round`/`ceil`/`floor`/`greatest`/`least`,
+- Milestone 6 (done): date/time functions, intervals and conversions, `round`/`ceil`/`floor`/`greatest`/`least`,
   window functions and named arguments in `.over(...)` (§21).
-- Everything else in this spec currently reports E0110 "not supported yet". In particular: `type`,
-  `let` inside fns, scalar subqueries, `raw`, other named arguments, `use`, and the other dialects.
+- Milestone 7 (done): scalar subqueries, `let` inside fn bodies, record types, `raw<T>`, `use`,
+  `.like()` with a computed pattern, `i32()` narrowing, joining a query, dropping views,
+  `let rec view` / `let rec temp`, and computed row counts (§26).
+- Everything else in this spec currently reports E0110 "not supported yet". In particular: named
+  arguments outside `.over(...)`, `let rec` inside fns, and the other dialects.
+
+## 26. Semantics decided during implementation (milestone 7)
+
+**Scalar subqueries**
+- A query used where a value is expected (an operand, a `.select` column, an update value, a fn
+  argument …) is a scalar subquery, `(SELECT …)`. It must select exactly one column (E0344) and
+  provably return **at most one row** (E0355, with a `.first()` suggestion), because SQLite would
+  silently use the first of several rows. Proofs that are accepted:
+  - an aggregate without `.group_by(...)` and without set operations: exactly one row;
+  - `.first()`, or `.limit(n)` with a literal `n` of 0 or 1;
+  - a `.where` whose `&&`-conjuncts fix every column of the table's primary key or of a unique
+    index (BINARY collation, §20) with `==` to a value that does not read the table; only for a
+    single table (no joins, no set operations), because a join could repeat the row.
+- Without a row the value is NULL, so the type is `T?`. The exception is the aggregate case
+  (one row always exists): its type is the aggregate's own (`count()` is `i64`, while `max(x)` over
+  the whole table stays `T?`, §17). With `.offset` or `.limit(0)` an aggregate may have no row and is
+  nullable.
+- The value has no collation: SQLite compares the result of a scalar subquery as BINARY, whatever
+  the column's collation.
+- A computed column inside the subquery still needs `as` (E0315), and so does the subquery itself
+  as an output column of the enclosing `.select`.
+- It runs on the database of the query around it (E0204), may refer to enclosing rows through
+  lambda parameters (correlation, §19), and follows the row rules (`.where` / `.all_rows()`).
+- Methods after a scalar subquery are query methods: `q.is_some()` is E0206. Use `q ?? d`, or
+  `.exists()` for "has a row".
+
+**`let` inside fn bodies**
+- A block body may hold `alias` and `let` items, in any order, before the final expression. A
+  local `let name = query;` is a CTE of the statement the fn produces, emitted with the SQL name
+  `"fn.name"` (`"fn.name#2"`, `#3` … when the fn is expanded again in the same statement) and
+  aliased to `name` in the query, so `.name.Col` and diagnostics use the let's own name.
+- A `let` is computed once per statement, so it cannot depend on the row the fn is called under,
+  not even through a `Query<T>` argument that refers to an enclosing row (E0356, with a help to
+  use `alias`, which is substituted where it is used).
+- `let rec` inside a fn is E0110; `let view` / `let temp` inside a fn is E0349 (a view is a schema
+  change of the script). A local `let` named like a table of its database is E0341; an unused one
+  raises `unused_let`. `let x = q!;` stays E0102.
+
+**Record types**
+- `type X = { field: T, … };` is a top-level item. Field types are value types (`T`, `T?`,
+  `String<N>` …). A `Query<…>` field and an empty record are E0208; a duplicate field is E0205; a
+  type named like a table of a declared database (ignoring ASCII case) is E0346. An unused type
+  raises `unused_type`.
+- `Query<X>` parameters accept any finished query with exactly the field names (any order, extra
+  or missing columns are E0301) whose types fit the fields (the fn-argument rule: `String<100>`
+  fits `String<200>`, `T` fits `T?`). The argument chooses its rows (`.where` / `.all_rows()`,
+  E0304) and columns (`.select` / `.all_cols()`, E0305) itself, like a `let`. It becomes a CTE
+  (`"fn.param"`, aliased to the record's name) and cannot depend on the caller's row (E0356).
+  Inside the body the query has the record's declared types.
+- A record used as a value parameter type (`x: X`) is E0208, with a help to write `Query<X>`.
+- Exported fns may be annotated `-> X` (many rows) or `-> X?` (at most one row). The result
+  columns are checked structurally against the fields (E0327), and the manifest entry gets
+  `"type": "X"`. Templates may be annotated `-> Query<X>`.
+
+**`raw<T>`**
+- `raw<T>("sql", values…)`: the first argument must be a string literal (E0357). The text must be
+  one deterministic SQL expression: no `;`, no `--` or `/*` comments, no parameter markers `?`, `:`,
+  `@`, `$`, `#`, no NUL, balanced parentheses and quotes, no aggregate, window function, `select`,
+  `values` or `in` followed by a table name, and not empty (E0357, the label says why).
+- A function call in the text must name a known deterministic scalar SQLite function: `abs`,
+  `coalesce`, `ifnull`, `iif`, `nullif`, `instr`, `length`, `lower`, `upper`, `trim` / `ltrim` /
+  `rtrim`, `replace`, `substr`, `round`, `hex`, `quote`, `typeof`, `unicode`, `char`, `printf` /
+  `format`, `glob`, `like`, `cast`, the date functions (`date`, `time`, `datetime`, `julianday`,
+  `unixepoch`, `strftime`), the math functions (`sqrt`, `pow`, `ln`, `log`, `exp`, `sin`, `cos`,
+  `floor`, `ceil`, `trunc`, `mod`, `pi`, `sign` …) and the scalar JSON functions (`json_extract`,
+  `json_array`, `json_object`, `json_valid`, `json_type` …). Anything else (`random()`,
+  `randomblob()`, a quoted or unknown function name) is E0357: the optimizer and the run-time
+  guard may evaluate the expression more than once, so it must give the same value each time. Quoted text (`'…'`, `"…"`, `` `…` ``, `[…]`) is copied unchanged,
+  braces included. Outside quotes, `{}` is a slot, `{{` / `}}` are literal braces, and a lone brace
+  is E0357.
+- The number of slots must equal the number of values (E0308). Slot values are any YQL
+  expressions, type-checked as usual and emitted in parentheses.
+- `T` is a value type (a query type is E0208). The result is wrapped in the run-time guard of §22
+  for `T` (a non-null `T` also rejects NULL): `yqlc: raw SQL returned a value that is not T`.
+- Every `raw` raises `raw_sql` (warn, so an error by default); `#allow(raw_sql, "reason")` puts the
+  reason in the manifest.
+
+**`use`**
+- `use "path";` reads another file, relative to the importing file, and inserts its definitions
+  at that point: database directives, `alias`, `let` (a CTE), `type` and `fn` items (item
+  attributes such as `#allow(lint, "reason")` before a definition are kept and apply to it). The
+  paths of `sqlite(...)` databases inside an imported file are relative to that file (server
+  connection strings are used as written). Imported exported fns are exported.
+- Statements, `tx { }`, `let view` / `let temp`, thresholds, `#impact`, `#pedantic` and file-wide
+  attributes in an imported file are E0210: they would apply to every importer.
+- A file is imported once, however often and from wherever it is imported (a later `use` of the
+  same file adds nothing). A cycle, including a file that imports the main file, is E0209, and so
+  is a file that cannot be read. Names are shared: a database or item defined in both the
+  importer and the imported file is E0205.
+- Imported definitions are never reported as unused (a library defines more than each user needs).
+- Diagnostics in an imported file point into it (`--> lib/x.yql:4:25`). In the language server
+  and `yqlc fix`, which work on one file, they are moved to the `use` line of the main file, and
+  their fixes are not applied.
+
+**`.like()` with a computed pattern**
+- A non-literal pattern (any non-null `String` expression) is converted to a GLOB pattern at run
+  time with the same semantics as a literal pattern (§16): case-sensitive, `%` and `_` wildcards,
+  `\` escaping `%`, `_` and `\`, and GLOB's own `*`, `?`, `[` matching only themselves. A `\` not
+  followed by `%`, `_` or `\` fails the statement (`yqlc: invalid like pattern …`). The pattern
+  value is evaluated once, in a subquery.
+- A parameter of an exported fn anywhere in the pattern (`.like(p ++ "%")`) raises `like_param`
+  (warn): the caller controls the wildcards. Patterns computed from constants, columns or a
+  template's arguments do not.
+
+**`i32()` narrowing**
+- `i32(x)` from `i64`, `f64`, `Decimal` or `bool` is a `CAST(x AS INTEGER)` checked at run time to
+  lie in the `i32` range (`yqlc: a number outside the range of i32`).
+
+**Joining a query**
+- `.join(q, (a, b) => …)` (and the other join kinds) accept a query `q` of the same database. It is
+  emitted as a CTE named after its first table (`"Track:join"`, numbered `#2` … when the name is
+  taken) and aliased to that table's name, or `Table_2` when the name is already in the query, so
+  `.Track.n` names its columns. A `let` keeps its own name.
+- The condition is required (E0503): foreign keys belong to tables. The query cannot depend on
+  enclosing rows (E0356), and it follows the row rules like a `let`.
+
+**Views**
+- `DB.v.drop()!;` / `v.drop()!;` on a view (introspected or created with `let view` / `let temp`)
+  emits `DROP VIEW "v"`. `.all_rows()` before it is E0306 (a view holds no rows), it is not counted
+  for impact, and it raises no `drop_in_script`. `.truncate()` and other writes on a view stay
+  E0336. After the drop the name is free, and uses of the view are E0201.
+- `let rec view x = base.union_all(step)!;` and `let rec temp` emit
+  `CREATE [TEMP] VIEW "x" AS WITH RECURSIVE "x" AS (base UNION ALL step) SELECT … FROM "x"`, with
+  the usual `let rec` rules (§19). Without `!` they are E0105.
+
+**Computed row counts**
+- `.limit(e)` / `.offset(e)` take any non-null `i64` expression that does not depend on the row
+  (E0320; a nullable one is E0302), e.g. `.offset(page * size)`. Constants are folded and must not
+  be negative (E0313). A non-constant count is emitted as `max(e, 0)`, with the overflow check of §22.
+- `.truncate(n)` still needs an integer literal (E0313 for anything else, E0320 when it reads the
+  row): the length is part of the type.

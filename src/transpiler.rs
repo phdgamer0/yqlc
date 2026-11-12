@@ -137,6 +137,19 @@ pub fn expr(e: &TExpr) -> String {
             format!("EXISTS (SELECT 1 FROM ({}))", select_body(select, false))
         }
         TKind::Exists { select, .. } => format!("EXISTS ({})", select_body(select, false)),
+        TKind::Raw { parts, args } => {
+            let mut out = String::from("(");
+            for (i, p) in parts.iter().enumerate() {
+                out.push_str(p);
+                if let Some(a) = args.get(i) {
+                    let _ = write!(out, "({})", expr(a));
+                }
+            }
+            out.push(')');
+            out
+        }
+        // the value carries no collation: SQLite compares it as BINARY whatever the column's
+        TKind::Subquery { select, .. } => format!("({})", select_body(select, false)),
         TKind::InSubquery { expr: x, select, skip_nulls, .. } => {
             // with a column on the left, its collation decides, as for a bare subquery column
             let mut select = select.clone();
@@ -159,7 +172,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Column { table, name } if table.is_empty() => quote_ident(name),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
         TKind::Unary { op: UnOp::Neg, .. } | TKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, .. } if chain(e) => arith_root(e),
-        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && (e.has_column() || e.has_param()) => {
+        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && e.is_runtime() => {
             // i64::MIN / -1 overflows
             checked_int(e, &binary(if matches!(e.kind, TKind::Binary { op: BinOp::Div, .. }) { BinOp::Div } else { BinOp::FloorDiv }, lhs, rhs))
         }
@@ -244,7 +257,7 @@ pub fn expr(e: &TExpr) -> String {
 /// it): SQLite turns an integer overflow into a real number and NaN into NULL, and both carry
 /// through the chain, so checking its result checks every step.
 fn chain(e: &TExpr) -> bool {
-    (e.ty.base.is_integer() || (e.ty.base == Base::F64 && !e.ty.nullable)) && (e.has_column() || e.has_param())
+    (e.ty.base.is_integer() || (e.ty.base == Base::F64 && !e.ty.nullable)) && e.is_runtime()
 }
 
 fn in_chain(e: &TExpr) -> bool {
@@ -542,7 +555,31 @@ fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
 }
 
 /// Case-sensitive substring tests that never treat the argument as a pattern.
+/// `x.like(p)` for a pattern known only at run time: `p` is converted to the GLOB pattern that
+/// `like_to_glob` would produce (`\\`, `\%`, `\_` first become markers that cannot occur in
+/// text, which has no NUL; then GLOB's own wildcards are bracketed). A `\` left after the
+/// escapes were taken out is an invalid escape, and fails the statement.
+fn like_dynamic(x: &TExpr, pat: &TExpr) -> String {
+    const MARK: [(&str, &str); 3] = [("'\\\\'", "'!'||char(0)||'1'"), ("'\\%'", "'!'||char(0)||'2'"), ("'\\_'", "'!'||char(0)||'3'")];
+    let mut escaped = expr(pat);
+    for (from, to) in MARK {
+        escaped = format!("replace({escaped}, {from}, {to})");
+    }
+    let mut glob = "p".to_string();
+    for (from, to) in [("'['", "'[[]'"), ("'*'", "'[*]'"), ("'?'", "'[?]'"), ("'%'", "'*'"), ("'_'", "'?'")] {
+        glob = format!("replace({glob}, {from}, {to})");
+    }
+    for ((_, mark), back) in MARK.iter().zip(["'\\'", "'%'", "'_'"]) {
+        glob = format!("replace({glob}, {mark}, {back})");
+    }
+    let err = guard_error("invalid like pattern: `\\` must be followed by `%`, `_` or `\\`");
+    format!("{} GLOB (SELECT CASE WHEN instr(p, '\\') = 0 THEN {glob} ELSE {err} END FROM (SELECT {escaped} AS p))", operand(x))
+}
+
 fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
+    if kind == StrMatch::Like {
+        return like_dynamic(x, pat);
+    }
     let xs = expr(x);
     if let TKind::Str(p) = &pat.kind {
         let n = p.chars().count();
@@ -553,7 +590,7 @@ fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
         return match kind {
             StrMatch::Contains => format!("instr({xs}, {q}) > 0"),
             StrMatch::StartsWith => format!("substr({xs}, 1, {n}) = {q}"),
-            StrMatch::EndsWith => format!("substr({xs}, -{n}) = {q}"),
+            StrMatch::EndsWith | StrMatch::Like => format!("substr({xs}, -{n}) = {q}"),
         };
     }
     if !is_atom(pat) && kind != StrMatch::Contains {
@@ -568,7 +605,7 @@ fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
     match kind {
         StrMatch::Contains => format!("instr({xs}, {ps}) > 0"),
         StrMatch::StartsWith => format!("substr({xs}, 1, length({ps})) = {ps}"),
-        StrMatch::EndsWith => format!("(length({ps}) = 0 OR substr({xs}, -length({ps})) = {ps})"),
+        StrMatch::EndsWith | StrMatch::Like => format!("(length({ps}) = 0 OR substr({xs}, -length({ps})) = {ps})"),
     }
 }
 
@@ -852,6 +889,7 @@ fn ddl(d: &Ddl) -> String {
         Ddl::DropColumn { table, column } => format!("ALTER TABLE {} DROP COLUMN {};", quote_ident(table), quote_ident(column)),
         Ddl::AddIndex { table, name, cols } => create_index(name, table, cols),
         Ddl::Drop { table } => format!("DROP TABLE {};", quote_ident(table)),
+        Ddl::DropView { name } => format!("DROP VIEW {};", quote_ident(name)),
         // the `let`s the view reads go inside it: a view cannot see the statement's WITH
         // SQLite keeps the text of a view, comments included, but knows no types for computed
         // columns: the YQL types are recorded in a comment that introspection reads back

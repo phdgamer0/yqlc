@@ -49,6 +49,7 @@ impl<'p> Checker<'p, '_> {
                 );
                 None
             }
+            ExprKind::Raw { ty, args } => self.raw(ty, args, sp, row),
             ExprKind::If { branches, otherwise } => self.if_expr(branches, otherwise, sp, row),
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, sp, row),
             ExprKind::Record(_) => {
@@ -72,8 +73,13 @@ impl<'p> Checker<'p, '_> {
             | ExprKind::Error => match self.expr(e, row) {
                 Val::Scalar(t) => Some(t),
                 Val::Error => None,
-                Val::Query(_) | Val::Table { .. } => {
-                    self.emit(Diagnostic::error("E0312", "expected a value, found a query").primary(sp, "this is a query").note("subqueries are not supported yet"));
+                Val::Query(q) => self.scalar_subquery(*q, sp, row),
+                Val::Table { .. } => {
+                    self.emit(
+                        Diagnostic::error("E0312", "expected a value, found a table")
+                            .primary(sp, "this is a table")
+                            .help("a query used as a value selects one column and returns at most one row, e.g. `Music.Album.where(.AlbumId == t.AlbumId).select(.Title).first()`"),
+                    );
                     None
                 }
                 Val::Db(name) => {
@@ -700,15 +706,13 @@ impl<'p> Checker<'p, '_> {
         let from = &t.ty.base;
         let allowed = match &to {
             Base::Str(_) => !matches!(from, Base::Bytes | Base::Bool),
-            Base::I32 => false,
-            Base::I64 => from.is_numeric() || *from == Base::Bool,
+            Base::I64 | Base::I32 => from.is_numeric() || *from == Base::Bool,
             Base::Bool => from.is_integer(),
             Base::Bytes | Base::Uuid | Base::Json => from.is_str(),
             _ => from.is_numeric(),
         };
         if !allowed {
             let why = match (&to, from) {
-                (Base::I32, _) => "narrowing to `i32` is not supported yet: SQLite cannot detect the overflow",
                 (Base::Bool, _) => "only integers convert to `bool` (0 is false, anything else true); for text, compare it: `x == \"true\"`",
                 (Base::Bytes | Base::Uuid | Base::Json, _) => "only text converts to this type",
                 (Base::Str(_), Base::Bytes) => "bytes are not necessarily valid text",
@@ -725,7 +729,13 @@ impl<'p> Checker<'p, '_> {
             return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to, nullable: true }, sp));
         }
         let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
-        Some(texpr(TKind::Cast { expr: Box::new(t), to }, ty, sp))
+        let narrow = to == Base::I32 && t.ty.base != Base::Bool;
+        let cast = texpr(TKind::Cast { expr: Box::new(t), to }, ty.clone(), sp.clone());
+        if narrow {
+            // SQLite has only 64-bit integers: a value outside the range of i32 fails the statement
+            return Some(texpr(TKind::guard(cast, Check::I32, "a number outside the range of i32".to_string(), None), ty, sp));
+        }
+        Some(cast)
     }
 
     /// A branch value of `if` / `match`: `null` is allowed, its type comes from the other branches.
@@ -887,6 +897,94 @@ impl<'p> Checker<'p, '_> {
         Some(texpr(TKind::Case { scrutinee: Some(Box::new(x)), whens, otherwise }, ty, sp))
     }
 
+    /// A query used as a value: `(SELECT …)`. It must select one column and provably return at
+    /// most one row; SQLite would silently take the first of several. No row gives NULL, so the
+    /// value is nullable unless the query aggregates without grouping (always exactly one row).
+    fn scalar_subquery(&mut self, q: QState, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        if let Some(db) = row.map(|r| r.db.clone()).or_else(|| self.value_db.clone())
+            && db != q.db
+        {
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(sp, format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            return None;
+        }
+        let correlated = q.correlated;
+        let sel = self.finish_select(q, &sp, sp.end, false)?;
+        if sel.cols.len() != 1 {
+            self.emit(
+                Diagnostic::error("E0344", format!("a query used as a value must return one column, not {}", sel.cols.len()))
+                    .primary(sp, "select exactly one column with `.select(.Col)`"),
+            );
+            return None;
+        }
+        let rows = super::query::value_rows(&sel);
+        if rows == super::query::ValueRows::Many {
+            let at = sp.end;
+            self.emit(
+                Diagnostic::error("E0355", "a query used as a value must return at most one row")
+                    .primary(sp, "this query may return several rows")
+                    .note("SQLite would silently use the first row and drop the others")
+                    .note("yqlc accepts an aggregate without `.group_by(...)`, `.first()`, `.limit(1)`, or a `.where(...)` that fixes every column of a unique key with `==`")
+                    .suggest("keep one row", at..at, ".first()", Applicability::MaybeIncorrect),
+            );
+            return None;
+        }
+        let mut ty = sel.cols[0].expr.ty.clone();
+        ty.nullable |= rows == super::query::ValueRows::AtMostOne;
+        Some(texpr(TKind::Subquery { select: Box::new(sel), correlated }, ty, sp))
+    }
+
+    /// `raw<T>("sql {}", args…)`: SQL that yqlc does not check. The text must be a string literal
+    /// that is one expression on its own; values enter only through `{}` slots. The result is
+    /// checked at run time to be a `T`, like any value the database does not enforce.
+    fn raw(&mut self, ty: &TypeExpr, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let ty = match self.resolve_type(ty)? {
+            PType::Value(t) => t,
+            _ => {
+                self.emit(Diagnostic::error("E0208", "`raw<T>` produces a value").primary(ty.span.clone(), "a query type"));
+                return None;
+            }
+        };
+        let Some(first) = args.first() else {
+            self.emit(Diagnostic::error("E0308", "`raw<T>(...)` needs the SQL text").primary(sp, "e.g. `raw<f64>(\"random()\")`"));
+            return None;
+        };
+        let ExprKind::Str(text) = &first.expr.kind else {
+            self.emit(
+                Diagnostic::error("E0357", "the SQL of `raw<T>(...)` must be a string literal")
+                    .primary(first.expr.span.clone(), "not a literal")
+                    .note("text built at run time could carry SQL injection")
+                    .help("write the SQL as a literal and pass values through `{}` slots: `raw<bool>(\"{} > 0\", x)`"),
+            );
+            return None;
+        };
+        let parts = match raw_parts(text) {
+            Ok(p) => p,
+            Err(why) => {
+                self.emit(Diagnostic::error("E0357", "invalid `raw<T>(...)` SQL").primary(first.expr.span.clone(), why).note("the text must be one SQL expression; values go through `{}` slots"));
+                return None;
+            }
+        };
+        if parts.len() != args.len() {
+            self.emit(
+                Diagnostic::error("E0308", format!("the SQL has {} slot{} but {} value{} given", parts.len() - 1, if parts.len() == 2 { "" } else { "s" }, args.len() - 1, if args.len() == 2 { " was" } else { "s were" }))
+                    .primary(sp, "each `{}` takes one value"),
+            );
+            return None;
+        }
+        let mut vals = Vec::new();
+        for a in &args[1..] {
+            vals.push(self.scalar(&a.expr, row)?);
+        }
+        self.emit(Diagnostic::lint(Lint::RawSql, "`raw<T>(...)` is SQL that yqlc does not check").primary(sp.clone(), "unchecked SQL").note(format!("its result is checked at run time to be `{ty}`")));
+        let raw = texpr(TKind::Raw { parts, args: vals }, ty.clone(), sp.clone());
+        let check = match Check::for_type(&ty.base) {
+            Some(c) => c,
+            None if !ty.nullable => Check::NotNull,
+            None => return Some(raw),
+        };
+        Some(texpr(TKind::guard(raw, check, format!("raw SQL returned a value that is not {ty}"), None), ty, sp))
+    }
+
     /// `x.in(query)`: membership in the single column of a subquery.
     fn in_subquery(&mut self, t: TExpr, arg: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
         let before = self.outer_hits;
@@ -900,10 +998,10 @@ impl<'p> Checker<'p, '_> {
             }
         };
         let correlated = self.outer_hits > before || q.correlated;
-        if let Some(r) = row
-            && r.db != q.db
+        if let Some(db) = row.map(|r| r.db.clone()).or_else(|| self.value_db.clone())
+            && db != q.db
         {
-            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, r.db)).primary(arg.span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(arg.span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return None;
         }
         let sel = self.finish_select(q, &arg.span, arg.span.end, false)?;
@@ -1144,14 +1242,18 @@ impl<'p> Checker<'p, '_> {
                 }
                 let p = self.scalar(&args[0].expr, row)?;
                 let TKind::Str(pattern) = &p.kind else {
-                    if !p.ty.is_error() {
+                    if p.ty.is_error() || !want_str(self, &p) || !self.not_null(&p, "as a `.like()` pattern") {
+                        return None;
+                    }
+                    if p.has_param() {
                         self.emit(
-                            Diagnostic::error("E0110", "`.like()` with a non-literal pattern is not supported yet")
-                                .primary(p.span.clone(), "expected a string literal")
-                                .help("use `.contains(...)`, `.starts_with(...)` or `.ends_with(...)`; they escape their argument"),
+                            Diagnostic::lint(Lint::LikeParam, "the caller controls the wildcards of this pattern")
+                                .primary(p.span.clone(), "a parameter in a `.like()` pattern")
+                                .note("`%` and `_` in the value match any text; `\\` must be followed by `%`, `_` or `\\`, or the statement fails")
+                                .help("to match the text as it is, use `.contains(...)`, `.starts_with(...)` or `.ends_with(...)`"),
                         );
                     }
-                    return None;
+                    return Some(texpr(TKind::StrMatch { kind: StrMatch::Like, expr: Box::new(t), pat: Box::new(p) }, Ty::bool(), sp));
                 };
                 if let Some(bad) = like_pattern_error(pattern) {
                     self.emit(Diagnostic::error("E0006", "invalid like pattern").primary(p.span.clone(), bad).note("in patterns `%` matches any text, `_` one character, and `\\` escapes `%`, `_` or `\\`"));
@@ -1344,3 +1446,116 @@ pub fn like_pattern_error(p: &str) -> Option<String> {
     None
 }
 
+
+/// The SQL text of `raw<T>(...)` split at its `{}` slots (`{{` and `}}` are literal braces). The
+/// text must stay one expression: no `;`, comments or parameter markers, balanced parentheses
+/// and quotes, and no aggregate, window function or `select`, which would change the shape of
+/// the query around it without the checker knowing.
+pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
+    // words that change the shape of the query, wherever they appear
+    const SHAPE: &[&str] = &["select", "values", "over", "filter", "window", "within", "from", "join", "union"];
+    // the only calls allowed: deterministic scalar functions of SQLite (an aggregate, a window
+    // function or a non-deterministic function such as `random()` would change the query or be
+    // computed once for the whole statement), and keywords that may precede `(`
+    const CALLS: &[&str] = &[
+        "abs", "char", "coalesce", "concat", "concat_ws", "format", "printf", "glob", "hex", "unhex", "ifnull", "iif", "if", "instr", "length", "octet_length", "like",
+        "lower", "upper", "ltrim", "rtrim", "trim", "nullif", "quote", "replace", "round", "sign", "substr", "substring", "typeof", "unicode", "zeroblob",
+        "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling",
+        "cos", "cosh", "degrees", "exp", "floor", "ln", "log", "log10", "log2", "mod", "pi", "pow", "power", "radians", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+        "json", "jsonb", "json_array", "jsonb_array", "json_array_length", "json_error_position", "json_extract", "jsonb_extract", "json_insert", "jsonb_insert",
+        "json_object", "jsonb_object", "json_patch", "jsonb_patch", "json_pretty", "json_remove", "jsonb_remove", "json_replace", "jsonb_replace", "json_set",
+        "jsonb_set", "json_type", "json_valid", "json_quote", "cast", "and", "or", "not", "in", "is", "when", "then", "else", "between", "case", "escape",
+    ];
+    // the next character that is not white space
+    let next_solid = |it: &std::iter::Peekable<std::str::Chars>| it.clone().find(|c: &char| !c.is_whitespace());
+    let mut parts = vec![String::new()];
+    let mut depth = 0usize;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let cur = parts.last_mut().expect("one part");
+                cur.push(c);
+                loop {
+                    match it.next() {
+                        Some('\0') => return Err("a NUL character".into()),
+                        Some(x) if x == close => {
+                            cur.push(x);
+                            // a doubled quote is an escaped quote
+                            if close != ']' && it.peek() == Some(&close) {
+                                cur.push(it.next().expect("peeked"));
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(x) => cur.push(x),
+                        None => return Err(format!("unclosed `{c}`")),
+                    }
+                }
+                if c != '\'' && next_solid(&it) == Some('(') {
+                    return Err("a quoted name cannot be called; use a function by its plain name".into());
+                }
+            }
+            '{' if it.peek() == Some(&'{') => {
+                it.next();
+                parts.last_mut().expect("one part").push('{');
+            }
+            '}' if it.peek() == Some(&'}') => {
+                it.next();
+                parts.last_mut().expect("one part").push('}');
+            }
+            '{' if it.peek() == Some(&'}') => {
+                it.next();
+                parts.push(String::new());
+            }
+            '{' | '}' => return Err("a lone brace; write `{}` for a slot, `{{` or `}}` for a brace".into()),
+            ';' => return Err("`;` would end the statement".into()),
+            '-' if it.peek() == Some(&'-') => return Err("comments are not allowed".into()),
+            '/' if it.peek() == Some(&'*') => return Err("comments are not allowed".into()),
+            '?' | ':' | '@' | '$' | '#' => return Err(format!("`{c}` would be a parameter; pass values through `{{}}` slots")),
+            '\0' => return Err("a NUL character".into()),
+            '(' => {
+                depth += 1;
+                parts.last_mut().expect("one part").push(c);
+            }
+            ')' => {
+                depth = depth.checked_sub(1).ok_or("unbalanced `)`")?;
+                parts.last_mut().expect("one part").push(c);
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let mut word = String::from(c);
+                while let Some(&n) = it.peek() {
+                    if n.is_ascii_alphanumeric() || n == '_' || n == '$' {
+                        word.push(n);
+                        it.next();
+                    }
+                    else {
+                        break;
+                    }
+                }
+                let lower = word.to_ascii_lowercase();
+                if SHAPE.contains(&lower.as_str()) {
+                    return Err(format!("`{word}` is not allowed in raw SQL; use the YQL form and pass its value through a `{{}}` slot"));
+                }
+                match next_solid(&it) {
+                    Some('(') if !CALLS.contains(&lower.as_str()) => {
+                        return Err(format!("`{word}(…)` is not a deterministic scalar function of SQLite; aggregates, window functions, `random()` and table-valued functions are not allowed"));
+                    }
+                    // `x IN table` / `x IN f(…)` reads rows from somewhere else
+                    Some(n) if lower == "in" && n != '(' => return Err("`IN` must be followed by a list in parentheses".into()),
+                    _ => {}
+                }
+                parts.last_mut().expect("one part").push_str(&word);
+            }
+            c => parts.last_mut().expect("one part").push(c),
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced `(`".into());
+    }
+    if parts.iter().all(|p| p.trim().is_empty()) && parts.len() == 1 {
+        return Err("empty SQL".into());
+    }
+    Ok(parts)
+}

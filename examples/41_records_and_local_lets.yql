@@ -1,0 +1,49 @@
+-- 41: Record types and `let` inside functions.
+-- `type X = { field: T, … };` names a row shape. A `Query<X>` parameter accepts any finished query
+-- with exactly those columns (in any order) whose types fit, so a template can work on joined or
+-- projected rows. The argument becomes a CTE. `-> X` / `-> X?` check an exported function's
+-- columns, and the manifest names the type. A `let` inside a function body is a CTE of the
+-- statement the function produces, named `fn.name` in SQL.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+type TrackRow = { Name: String<200>, album: String<160>, ms: i64 };
+
+-- a template over any query with the columns of `TrackRow`
+fn long_ones(q: Query<TrackRow>, min_ms: i64) -> Query<TrackRow> = q.where(.ms > min_ms);
+
+-- the argument chooses its rows itself (`.where` or `.all_rows()`), like a `let`
+long_ones(Music.Track.join(Music.Album).where(.Album.ArtistId == 1).select(.Track.Name, .Album.Title as album, .Track.Milliseconds as ms), 360000)
+  .order_by(.ms.desc())
+  .select(.Name, .album)!;
+
+-- the same template on a different query: column order does not matter, and a `String<6>` fits
+-- the `String<160>` field
+long_ones(Music.Track.where(.TrackId < 100).select(.Milliseconds as ms, .Name, "single" as album), 400000)
+  .order_by(.Name)
+  .select(.Name)!;
+
+--- One track with its album, checked against `TrackRow`.
+fn track_row(id: i64) -> TrackRow? = Music.Track.join(Music.Album)
+  .where(.Track.TrackId == id)
+  .select(.Track.Name, .Album.Title as album, .Track.Milliseconds as ms)
+  .first()!;
+
+--- Albums with at least `n` tracks longer than `min_ms`.
+fn albums_with_long_tracks(min_ms: i64, n: i64) {
+  let long = Music.Track.where(.Milliseconds > min_ms).select(.TrackId, .AlbumId);
+  let per_album = long.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks);
+  Music.Album
+    .join(per_album, (a, p) => a.AlbumId == (p.AlbumId ?? 0))
+    .where(.per_album.tracks >= n)
+    .order_by(.per_album.tracks.desc(), .Album.AlbumId)
+    .select(.Album.Title, .per_album.tracks)!
+}
+
+-- a template with a local `let`: each call gets its own CTE (`ids`, then `ids_2`)
+fn tracks_of(albums: Query<Album>) {
+  let ids = albums.select(.AlbumId);
+  Music.Track.all_rows().join(ids, (t, i) => (t.AlbumId ?? 0) == i.AlbumId).select(.Track.Name)
+}
+tracks_of(Music.Album.where(.ArtistId == 1))
+  .union(tracks_of(Music.Album.where(.ArtistId == 2)))
+  .order_by(.Name)!;
