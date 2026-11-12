@@ -62,6 +62,9 @@ pub enum ItemKind {
     Threshold { level: Ident, metric: Ident, value: String, value_span: Span },
     /// `#impact on;` / `#impact off;`
     Impact { on: bool },
+    /// `#guards silent;` / `#guards loud;`: whether filters may test a checked column's bare value
+    /// first (so SQLite can use an index), or always read it through its run-time check.
+    Guards { loud: bool, span: Span },
     /// `#pedantic;`: enables the pedantic lint group for this file.
     Pedantic,
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).

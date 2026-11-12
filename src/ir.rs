@@ -175,11 +175,14 @@ pub struct GuardHow {
     pub msg: String,
     /// The column's collation, which a CASE would otherwise drop.
     pub collate: Option<String>,
+    /// `#guards loud;`: no filter may test the bare value first (`transpiler::prefilter`), so an
+    /// invalid value always fails the statement, even where a filter would have dropped its row.
+    pub loud: bool,
 }
 
 impl TKind {
     pub fn guard(expr: TExpr, check: Check, msg: impl Into<String>, collate: Option<String>) -> TKind {
-        TKind::Guard { expr: Box::new(expr), how: Box::new(GuardHow { check, msg: msg.into(), collate }) }
+        TKind::Guard { expr: Box::new(expr), how: Box::new(GuardHow { check, msg: msg.into(), collate, loud: false }) }
     }
 }
 

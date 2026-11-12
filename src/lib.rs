@@ -288,6 +288,11 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     let full_src = if modules.files.is_empty() { src } else { modules.source.as_str() };
     let syntax_errors: Vec<usize> = diags.iter().filter(|d| d.severity == Severity::Error).filter_map(|d| d.primary_span().map(|s| s.start)).collect();
     let mut checked = check::check(full_src, &prog, loader, &syntax_errors);
+    if checked.loud_guards {
+        for s in &mut checked.stmts {
+            loud_guards(s);
+        }
+    }
     let pending = std::mem::take(&mut checked.size_lints);
     let sized = size_lints(pending, &checked, checked.impact.or(opts.impact), loader);
     checked.diags.extend(sized);
@@ -621,6 +626,30 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
         }
     }
     out
+}
+
+/// `#guards loud;`: marks every run-time guard in the statement, so no filter tests the bare value
+/// first (`transpiler::prefilter`).
+fn loud_guards(s: &mut ir::Stmt) {
+    fn mark(e: &mut ir::TExpr) {
+        if let ir::TKind::Guard { how, .. } = &mut e.kind {
+            how.loud = true;
+        }
+        if let Some(sel) = e.subquery_mut() {
+            sel.exprs_mut().into_iter().for_each(mark);
+        }
+        e.children_mut().into_iter().for_each(mark);
+    }
+    s.kind.exprs_mut().into_iter().for_each(mark);
+    for c in &mut s.ctes {
+        c.select.exprs_mut().into_iter().for_each(mark);
+    }
+    if let ir::StmtKind::Ddl(ir::Ddl::CreateView { select, ctes, .. }) = &mut s.kind {
+        select.exprs_mut().into_iter().for_each(mark);
+        for c in ctes {
+            c.select.exprs_mut().into_iter().for_each(mark);
+        }
+    }
 }
 
 /// Keeps the lints that apply only to large tables (`check::SizeLint`) whose table has more than

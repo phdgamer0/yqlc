@@ -581,8 +581,8 @@ pub fn index_prefilter(op: BinOp, l: &TExpr, r: &TExpr) -> Option<String> {
     }
     let sym = op_sql(op);
     match &l.kind {
-        TKind::Guard { expr: c, how } if how.collate.is_some() && matches!(&c.kind, TKind::Column { table, .. } if other(r, table)) => Some(format!("{} {sym} {}", operand(c), operand(r))),
-        TKind::Binary { op: BinOp::Coalesce, lhs, rhs: d } if matches!(&lhs.unguarded().kind, TKind::Column { table, .. } if other(r, table)) && !d.has_column() && !d.has_agg() && !d.has_window() => {
+        TKind::Guard { expr: c, how } if how.collate.is_some() && !how.loud && matches!(&c.kind, TKind::Column { table, .. } if other(r, table)) => Some(format!("{} {sym} {}", operand(c), operand(r))),
+        TKind::Binary { op: BinOp::Coalesce, lhs, rhs: d } if !is_loud(lhs) && matches!(&lhs.unguarded().kind, TKind::Column { table, .. } if other(r, table)) && !d.has_column() && !d.has_agg() && !d.has_window() => {
             let c = operand(lhs.unguarded());
             let base = &lhs.ty.base;
             let text = matches!(base, Base::Str(_) | Base::Date | Base::Time | Base::DateTime | Base::Uuid);
@@ -619,12 +619,17 @@ fn like_dynamic(x: &TExpr, pat: &TExpr) -> String {
     format!("{} GLOB (SELECT CASE WHEN instr(p, '\\') = 0 THEN {glob} ELSE {err} END FROM (SELECT {escaped} AS p))", operand(x))
 }
 
+/// A guard under `#guards loud;`: its value is only ever read through the check.
+fn is_loud(e: &TExpr) -> bool {
+    matches!(&e.kind, TKind::Guard { how, .. } if how.loud)
+}
+
 /// The bare column inside a guard that states the column's collation: a valid value is the stored
 /// value itself, compared the same way, so a test on the bare column keeps every row the test on
 /// the guarded value keeps, and SQLite can search an index for it (see `index_prefilter`).
 fn guarded_column(x: &TExpr) -> Option<String> {
     match &x.kind {
-        TKind::Guard { expr: c, how } if how.collate.is_some() && matches!(c.kind, TKind::Column { .. }) => Some(operand(c)),
+        TKind::Guard { expr: c, how } if how.collate.is_some() && !how.loud && matches!(c.kind, TKind::Column { .. }) => Some(operand(c)),
         _ => None,
     }
 }
@@ -664,7 +669,7 @@ pub fn prefilter(e: &TExpr) -> Option<String> {
     match &e.kind {
         TKind::Binary { op, lhs, rhs } if op.is_comparison() => index_prefilter(*op, lhs, rhs).or_else(|| index_prefilter(op.flipped(), rhs, lhs)),
         // a guarded column is NULL exactly when the column is
-        TKind::IsNull { expr: x, negated: false } if matches!(&x.kind, TKind::Guard { expr: c, .. } if matches!(c.kind, TKind::Column { .. })) => Some(format!("{} IS NULL", operand(x.unguarded()))),
+        TKind::IsNull { expr: x, negated: false } if matches!(&x.kind, TKind::Guard { expr: c, how } if !how.loud && matches!(c.kind, TKind::Column { .. })) => Some(format!("{} IS NULL", operand(x.unguarded()))),
         TKind::InList { expr: x, items } if !items.iter().any(|i| i.has_column() || i.has_agg() || i.has_window()) => {
             guarded_column(x).map(|c| format!("{c} IN ({})", items.iter().map(operand).collect::<Vec<_>>().join(", ")))
         }

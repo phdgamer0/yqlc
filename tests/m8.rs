@@ -414,3 +414,32 @@ fn imported_lets_are_not_judged_for_columns() {
     let c = compile(src, "main.yql", &FsLoader { base_dir: dir }, &Options::default());
     assert!(!c.diags.iter().any(|d| d.code_str() == "unused_let_column"), "{:?}", c.diags);
 }
+
+#[test]
+fn loud_guards_always_read_through_the_check() {
+    let db = temp_db(
+        "loud",
+        "CREATE TABLE L (id INTEGER PRIMARY KEY);
+         CREATE TABLE R (id INTEGER PRIMARY KEY, lid INTEGER NOT NULL, k INTEGER NOT NULL);
+         CREATE INDEX r_k ON R(k);
+         INSERT INTO L VALUES (1);
+         INSERT INTO R VALUES (1, 1, 'x');",
+    );
+    let body = "M.L.where(l => !M.R.where(.lid == l.id && .k == 3).exists()).select(.id)!;";
+    // silent (the default): the bare test drops the invalid row, so "no match" holds
+    for (rows, _) in run(&db, body, &[]) {
+        assert_eq!(rows.unwrap(), vec![vec![Value::Integer(1)]]);
+    }
+    // loud: the invalid value fails the statement
+    for (opt, (rows, _)) in run(&db, &format!("#guards loud;\n{body}"), &[]).into_iter().enumerate() {
+        assert!(rows.as_ref().is_err_and(|e| e.contains("yqlc: R.k")), "-O{opt}: {rows:?}");
+    }
+    let c = comp_on(&db, "#guards loud;\nM.R.where(.k == 3).select(.id)!;", 1);
+    assert!(!c.outputs[0].sql.contains("\"R\".\"k\" = 3 AND"), "{}", c.outputs[0].sql);
+    let note = c.diags.iter().find(|d| d.code_str() == "guards").expect("a note");
+    assert_eq!(note.severity, yqlc::diag::Severity::Info);
+    assert!(note.notes[0].contains("may be much slower"));
+    // set once; and only `silent` / `loud`
+    assert!(codes_on(&db, "#guards loud;\n#guards silent;\nM.R.where(.k == 3).select(.id)!;").contains(&"E0338".to_string()));
+    assert!(codes_on(&db, "#guards quiet;\nM.R.where(.k == 3).select(.id)!;").contains(&"E0101".to_string()));
+}

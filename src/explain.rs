@@ -60,7 +60,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0335" => "`.on_conflict(cols)` must name exactly the columns of a primary key or unique constraint: only those can conflict.",
         "E0336" => "Views can be read but not written. Write to the underlying table.",
         "E0337" => "Generated columns (`GENERATED ALWAYS AS …`) are computed by the database and cannot be written.",
-        "E0338" => "Invalid threshold directive. Use `#warn rows > 1000;` (a whole number of rows) or `#deny ratio > 0.5;` (a share of the table between 0 and 1).",
+        "E0338" => "Invalid threshold or file directive. Use `#warn rows > 1000;` (a whole number of rows) or `#deny ratio > 0.5;` (a share of the table between 0 and 1). `#impact` and `#guards` may each be set once per file.",
         "E0339" => "A `match` arm can never be reached: its value is already matched by an earlier arm, or it comes after `_`.",
         "E0340" => "A `match` must cover every value. In SQL a value that matches no arm would silently become NULL, so YQL requires a `_ => …` arm (unless the arms cover `true` and `false`).",
         "E0341" => "A `let` has the same name as a table of its database. In SQL the CTE would hide the table, so choose another name.",
