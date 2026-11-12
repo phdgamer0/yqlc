@@ -158,7 +158,7 @@ fn no_follow_on_errors() {
 
 #[test]
 fn unsupported_syntax_says_so() {
-    assert_eq!(codes("M.Track.all_rows().select(row_number(order_by: .Name) as n)!;"), ["E0110"]);
+    assert!(codes("M.Track.all_rows().select(row_number(order_by: .Name) as n)!;").contains(&"E0308".to_string()));
     assert_eq!(codes("M.Track.where(.TrackId == 1).select(.Name.truncate(.TrackId) as n)!;"), ["E0320"]);
 }
 

@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::diag::{Applicability, Diagnostic, Span};
+use crate::diag::{Applicability, Diagnostic};
 use crate::tokenizer::{DocComment, Token, TokenType as T};
 
 /// Maximum depth of an expression tree (nesting plus operator/method chain length). Later passes
@@ -194,14 +194,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn unsupported(&mut self, span: Span, what: &str) {
-        self.err(
-            Diagnostic::error("E0110", format!("not supported yet: {what}"))
-                .primary(span, "not implemented in this version of yqlc")
-                .note("this feature is part of the language spec (docs/SPEC.md) and is planned for a later milestone"),
-        );
-    }
-
     pub fn parse_program(&mut self) -> Program {
         let mut items = Vec::new();
         let mut pending: Vec<LintAttr> = Vec::new();
@@ -320,7 +312,12 @@ impl<'a> Parser<'a> {
             }
             T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
-                self.unsupported(span, &format!("`{}`", t.value));
+                let (msg, help) = match t.token_type {
+                    T::Tx => ("a transaction belongs to a database", "write `Db.tx { stmt!; stmt!; }`"),
+                    T::Create => ("`create table` belongs to a database", "write `Db.create table Name { col: T, … }!;`"),
+                    _ => ("`rec` can only follow `let`", "write `let rec name = base.union_all(step);`"),
+                };
+                self.err(Diagnostic::error("E0101", msg).primary(span, format!("unexpected `{}`", t.value)).help(help));
                 self.bump();
                 self.eat(T::Rec);
                 let name = if self.at(T::Identifier) { Some(Ident { name: self.peek().value.clone(), span: self.peek().span.clone() }) } else { None };
@@ -523,7 +520,14 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let span = hash.start..name.span.end;
-                self.unsupported(span, &format!("the `#{}` directive", name.name));
+                let mut d = Diagnostic::error("E0101", format!("unknown directive `#{}`", name.name))
+                    .primary(span, "not a directive")
+                    .note("directives: `#allow(…)`, `#warn(…)`, `#deny(…)`, `#warn rows > N;`, `#deny ratio > R;`, `#impact on;`, `#guards loud;`, `#pedantic;`; a database is `#Name = sqlite(\"path\");`");
+                if let Some(s) = crate::diag::did_you_mean(&name.name, ["allow", "warn", "deny", "impact", "guards", "pedantic"]) {
+                    let s = s.to_string();
+                    d = d.suggest(format!("did you mean `#{s}`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
+                }
+                self.err(d);
                 Err(Reported)
             }
         }
@@ -609,7 +613,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr { kind: ExprKind::AddColumn { recv: Box::new(recv), col: Box::new(col), call_span }, span });
         }
         if self.at(T::Lpar) {
-            let args = self.args(name.name == "over")?;
+            let args = self.args()?;
             let call_span = dot.start..self.prev_end();
             let span = recv.span.start..self.prev_end();
             Ok(Expr { kind: ExprKind::Method { recv: Box::new(recv), name, args, call_span }, span })
@@ -676,18 +680,14 @@ impl<'a> Parser<'a> {
         Ok(Attr { name, args, span: start..self.prev_end() })
     }
 
-    /// A call's arguments. `named`: `name: value` arguments are allowed (in `.over(...)`).
-    fn args(&mut self, named: bool) -> PResult<Vec<Arg>> {
+    /// A call's arguments, positional or `name: value`. Where names are allowed (calls of fns and
+    /// `.over(...)`) is checked later.
+    fn args(&mut self) -> PResult<Vec<Arg>> {
         self.expect(T::Lpar, "`(`")?;
         let mut args = Vec::new();
         while !self.at(T::Rpar) {
             let mut arg_name = None;
             if self.at(T::Identifier) && self.peek_at(1).token_type == T::Colon {
-                if !named {
-                    let s = self.peek().span.start..self.peek_at(1).span.end;
-                    self.unsupported(s, "named arguments (`name: value`) outside `.over(...)`");
-                    return Err(Reported);
-                }
                 let t = self.bump();
                 arg_name = Some(Ident { name: t.value.clone(), span: t.span.clone() });
                 self.bump();
@@ -758,7 +758,7 @@ impl<'a> Parser<'a> {
                 let name = Ident { name: v, span: t.span.clone() };
                 self.bump();
                 if self.at(T::Lpar) {
-                    let args = self.args(false)?;
+                    let args = self.args()?;
                     let span = name.span.start..self.prev_end();
                     Ok(Expr { kind: ExprKind::Call { name, args }, span })
                 }
@@ -888,11 +888,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.bump();
-                let rec = is_let && self.at(T::Rec);
-                if rec {
-                    let s = self.bump().span.clone();
-                    self.unsupported(s, "`let rec` inside a fn body");
-                }
+                let rec = is_let && self.eat(T::Rec);
                 if is_let && matches!(self.peek().value.as_str(), "view" | "temp") && self.peek_at(1).token_type == T::Identifier {
                     let s = self.peek().span.clone();
                     self.err(
@@ -916,9 +912,7 @@ impl<'a> Parser<'a> {
                     return Err(Reported);
                 }
                 self.expect_semi()?;
-                // an unsupported `let rec` stays defined (as an error), so its uses are quiet
-                let v = if rec { Expr { kind: ExprKind::Error, span: v.span } } else { v };
-                locals.push(LocalDef { name: n, value: v, is_let });
+                locals.push(LocalDef { name: n, value: v, is_let, rec });
             }
             body = self.expr(0)?;
             bang = if self.at(T::Bang) { Some(self.bump().span.clone()) } else { None };
@@ -958,7 +952,7 @@ impl<'a> Parser<'a> {
         self.bump();
         let ty = self.ty()?;
         self.expect(T::Gt, "`>` closing the type")?;
-        let args = self.args(false)?;
+        let args = self.args()?;
         Ok(Expr { kind: ExprKind::Raw { ty: Box::new(ty), args }, span: start..self.prev_end() })
     }
 
@@ -1224,7 +1218,7 @@ mod tests {
     #[test]
     fn unsupported_features() {
         assert!(parse_codes("use \"x.yql\";").is_empty());
-        assert_eq!(parse_codes("tx;"), vec!["E0110"]);
+        assert_eq!(parse_codes("tx;"), vec!["E0101"]);
         assert!(parse_codes("#impact on;").is_empty());
         assert!(parse_codes("#warn rows > 1000;").is_empty());
     }
