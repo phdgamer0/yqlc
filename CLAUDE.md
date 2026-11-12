@@ -20,7 +20,7 @@ Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check/` (types, safety ru
 - `src/explain.rs`: `yqlc explain` texts. Every error code needs one (a test enforces this)
 - `src/cli.rs`: argument parsing; `src/fix.rs`: `yqlc fix`; `src/connect.rs`: `yqlc connect` (starter file with the schema as a comment); `src/lsp.rs`: `yqlc lsp`, the language server (hand-written JSON-RPC over stdio with serde_json; `tests/lsp.rs` drives it); `src/ide.rs`: its completion and hover, token-based so they work on code that does not compile
 - `editors/`: VS Code extension and Neovim plugin (syntax highlighting + LSP client)
-- `examples/`: 43 example programs (`examples/lib/` holds a file they import); `tests/examples.rs` compiles and runs all of them
+- `examples/`: 47 example programs (`examples/lib/` holds a file they import); `tests/examples.rs` compiles and runs all of them
 - `tests/exec.rs`, `tests/m2.rs` … `tests/m5.rs` run generated SQL on real databases (with bound parameters; writes run on fresh copies of Chinook) and check the results; `m5.rs` also checks that the schema model after DDL equals what SQLite built. `tests/m8.rs` covers the lints of `check/lints.rs` and the index prefilters of filters (`transpiler::cond`). `tests/regressions.rs` has one test per bug found in review. `tests/diagnostics.rs` holds the insta snapshots of error output (review them with `cargo insta review`, or `INSTA_UPDATE=always cargo test` and read the diff) and a no-panic fuzz test.
 - `docs/*.yql`: example programs, kept in sync with the spec (DB paths are relative to the .yql file)
 
