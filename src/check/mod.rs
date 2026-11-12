@@ -1246,20 +1246,8 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// The argument of a `Query<X>` parameter of record type `X`: a finished query with exactly
     /// X's columns. It becomes a CTE, and the parameter a query over it with X's column types.
     fn record_arg(&mut self, q: QState, arg: &'p Expr, p: &Param, fn_name: &str, rec: &Rc<Table>) -> Option<Val> {
-        let saved_used = std::mem::take(&mut self.used_ctes);
         let db = q.db.clone();
-        let sel = self.finish_select(q, &arg.span, arg.span.end, false);
-        let deps = std::mem::replace(&mut self.used_ctes, saved_used);
-        let sel = sel?;
-        let probe = texpr(TKind::Exists { select: Box::new(sel.clone()), correlated: false }, Ty::bool(), arg.span.clone());
-        if let Some(r) = query::subquery_outer_refs(&probe).first() {
-            self.emit(
-                Diagnostic::error("E0356", format!("the argument of `{}: Query<{}>` cannot depend on the row it is used under", p.name.name, rec.name))
-                    .primary(arg.span.clone(), "a record argument is computed once for the whole statement")
-                    .secondary(r.span.clone(), "this refers to an enclosing row"),
-            );
-            return None;
-        }
+        let (sel, deps) = self.materialize(q, &arg.span, &format!("the argument of `{}: Query<{}>`", p.name.name, rec.name))?;
         let cols: Vec<(String, Ty)> = sel.cols.iter().map(|c| (c.name.clone(), c.expr.ty.clone())).collect();
         if !same_columns(&cols, rec) {
             let missing: Vec<&str> = rec.columns.iter().filter(|c| !cols.iter().any(|(n, _)| *n == c.name)).map(|c| c.name.as_str()).collect();
@@ -1281,6 +1269,36 @@ impl<'p, 'l> Checker<'p, 'l> {
         let key = self.register_local_cte(&format!("{fn_name}.{}", p.name.name), rec.clone(), db.clone(), sel, deps, &p.name.span);
         let table = self.ctes[&key].table.clone();
         Some(Val::Table { db, table, span: arg.span.clone() })
+    }
+
+    /// A finished query that becomes a CTE: it is computed once for the whole statement, so it
+    /// cannot refer to the rows of enclosing queries. Returns it with the CTEs it uses.
+    fn materialize(&mut self, q: QState, span: &Span, what: &str) -> Option<(Select, Vec<String>)> {
+        let saved_used = std::mem::take(&mut self.used_ctes);
+        let sel = self.finish_select(q, span, span.end, false);
+        let deps = std::mem::replace(&mut self.used_ctes, saved_used);
+        let sel = sel?;
+        let probe = texpr(TKind::Exists { select: Box::new(sel.clone()), correlated: false }, Ty::bool(), span.clone());
+        if let Some(r) = query::subquery_outer_refs(&probe).first() {
+            self.emit(
+                Diagnostic::error("E0356", format!("{what} cannot depend on the row it is used under"))
+                    .primary(span.clone(), "it is computed once for the whole statement")
+                    .secondary(r.span.clone(), "this refers to an enclosing row"),
+            );
+            return None;
+        }
+        Some((sel, deps))
+    }
+
+    /// `.join(query, …)`: the query becomes a CTE named after its first table (`Album` for
+    /// `M.Album.where(…).select(…)`), joined like a table with the query's output columns.
+    fn join_query(&mut self, q: QState, span: &Span) -> Option<(String, Rc<Table>)> {
+        let db = q.db.clone();
+        let name = q.sources[0].name.clone();
+        let (sel, deps) = self.materialize(q, span, "a joined query")?;
+        let table = cte_table(&name, None, &sel);
+        let key = self.register_local_cte(&format!("{name}.join"), table, db.clone(), sel, deps, span);
+        Some((db, self.ctes[&key].table.clone()))
     }
 
     /// `type X = { field: T, … };`

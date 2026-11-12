@@ -706,15 +706,13 @@ impl<'p> Checker<'p, '_> {
         let from = &t.ty.base;
         let allowed = match &to {
             Base::Str(_) => !matches!(from, Base::Bytes | Base::Bool),
-            Base::I32 => false,
-            Base::I64 => from.is_numeric() || *from == Base::Bool,
+            Base::I64 | Base::I32 => from.is_numeric() || *from == Base::Bool,
             Base::Bool => from.is_integer(),
             Base::Bytes | Base::Uuid | Base::Json => from.is_str(),
             _ => from.is_numeric(),
         };
         if !allowed {
             let why = match (&to, from) {
-                (Base::I32, _) => "narrowing to `i32` is not supported yet: SQLite cannot detect the overflow",
                 (Base::Bool, _) => "only integers convert to `bool` (0 is false, anything else true); for text, compare it: `x == \"true\"`",
                 (Base::Bytes | Base::Uuid | Base::Json, _) => "only text converts to this type",
                 (Base::Str(_), Base::Bytes) => "bytes are not necessarily valid text",
@@ -731,7 +729,13 @@ impl<'p> Checker<'p, '_> {
             return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to, nullable: true }, sp));
         }
         let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
-        Some(texpr(TKind::Cast { expr: Box::new(t), to }, ty, sp))
+        let narrow = to == Base::I32 && t.ty.base != Base::Bool;
+        let cast = texpr(TKind::Cast { expr: Box::new(t), to }, ty.clone(), sp.clone());
+        if narrow {
+            // SQLite has only 64-bit integers: a value outside the range of i32 fails the statement
+            return Some(texpr(TKind::guard(cast, Check::I32, "a number outside the range of i32".to_string(), None), ty, sp));
+        }
+        Some(cast)
     }
 
     /// A branch value of `if` / `match`: `null` is allowed, its type comes from the other branches.
