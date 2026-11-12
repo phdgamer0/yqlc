@@ -61,6 +61,8 @@ pub struct Table {
     pub has_collate: bool,
     /// A `let temp` view: it exists only on the connection that runs the script.
     pub temp_view: bool,
+    /// The SQL name of a `let` inside a fn (`fn.name`), when it differs from `name`.
+    pub sql_name: Option<String>,
 }
 
 impl Table {
@@ -333,7 +335,7 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();

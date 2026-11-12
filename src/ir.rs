@@ -154,6 +154,8 @@ pub enum TKind {
     /// `x.in(q)`. `skip_nulls`: the subquery's column is nullable, so NULLs are filtered out and
     /// membership is a plain true/false.
     InSubquery { expr: Box<TExpr>, select: Box<Select>, skip_nulls: bool, correlated: bool },
+    /// A query used as a value: one column, at most one row (none gives NULL).
+    Subquery { select: Box<Select>, correlated: bool },
     /// A parameter of an exported fn, bound at run time. `index` is 0-based.
     Param { index: usize, name: String },
     /// A window function (boxed: it is large and rare).
@@ -694,9 +696,24 @@ impl TExpr {
         }
     }
 
+    /// The query of `.exists()`, `.in(q)` or a scalar subquery.
+    pub fn subquery(&self) -> Option<&Select> {
+        match &self.kind {
+            TKind::Exists { select, .. } | TKind::InSubquery { select, .. } | TKind::Subquery { select, .. } => Some(select),
+            _ => None,
+        }
+    }
+
+    pub fn subquery_mut(&mut self) -> Option<&mut Select> {
+        match &mut self.kind {
+            TKind::Exists { select, .. } | TKind::InSubquery { select, .. } | TKind::Subquery { select, .. } => Some(select),
+            _ => None,
+        }
+    }
+
     /// The tables read by the subqueries in this tree.
     pub fn subquery_tables(&self, out: &mut Vec<String>) {
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &self.kind {
+        if let Some(select) = self.subquery() {
             out.extend(select.tables());
         }
         for c in self.children() {
@@ -707,7 +724,7 @@ impl TExpr {
     /// Every expression inside the subqueries of this tree (for checks such as "uses parameters").
     pub fn subquery_exprs(&self) -> Vec<&TExpr> {
         let mut out = Vec::new();
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &self.kind {
+        if let Some(select) = self.subquery() {
             out.extend(select.exprs());
         }
         for c in self.children() {
@@ -754,7 +771,7 @@ impl TExpr {
                     o.rename_alias(from, to);
                 }
             }
-            TKind::Exists { select, .. } => select.rename_alias(from, to),
+            TKind::Exists { select, .. } | TKind::Subquery { select, .. } => select.rename_alias(from, to),
             TKind::InSubquery { expr, select, .. } => {
                 expr.rename_alias(from, to);
                 select.rename_alias(from, to);
@@ -793,7 +810,7 @@ impl TExpr {
 
     /// Whether the value depends on the current row.
     pub fn has_column(&self) -> bool {
-        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. })
+        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. } | TKind::Subquery { correlated: true, .. })
             || self.children().iter().any(|c| c.has_column())
     }
 
@@ -826,7 +843,7 @@ impl TExpr {
                 a.is_some() == b.is_some() && x.len() == y.len() && o.is_some() == p.is_some()
             }
             // subqueries are never treated as equal (conservative for grouping, de-duplication, tautologies)
-            (TKind::Exists { .. } | TKind::InSubquery { .. }, _) => false,
+            (TKind::Exists { .. } | TKind::InSubquery { .. } | TKind::Subquery { .. }, _) => false,
             (a, b) if self.children().is_empty() && other.children().is_empty() => a == b,
             _ => false,
         };

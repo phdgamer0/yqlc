@@ -78,6 +78,37 @@ struct AliasEntry<'p> {
 }
 
 /// `let name = query;`
+/// A `let` as a read-only table with the query's output columns.
+fn cte_table(name: &str, sql_name: Option<String>, sel: &Select) -> Rc<Table> {
+        Rc::new(Table {
+            name: name.to_string(),
+            columns: sel
+                .cols
+                .iter()
+                .map(|c| crate::schema::Column {
+                    name: c.name.clone(),
+                    ty: c.expr.ty.clone(),
+                    decl: String::new(),
+                    pk: false,
+                    has_default: false,
+                    generated: false,
+                    rowid_alias: false,
+                    format_checked: true,
+                    length_checked: true,
+                    type_checked: true,
+                    collation: "BINARY".into(),
+                })
+                .collect(),
+            fks: Vec::new(),
+            indexes: Vec::new(),
+            unique_keys: Vec::new(),
+            is_view: true,
+            is_cte: true,
+            sql_name,
+            ..Default::default()
+        })
+}
+
 struct CteEntry {
     db: String,
     select: Select,
@@ -147,6 +178,9 @@ enum LocalKind<'p> {
     Query(Val),
     /// `alias` inside a fn body; `order` is its position, for define-before-use.
     Alias(&'p Expr, usize),
+    /// `let` inside a fn body: checked at its first use in an expansion of the fn, then the
+    /// key of its CTE (None after an error).
+    Let { value: &'p Expr, order: usize, fn_name: &'p str, cte: std::cell::RefCell<Option<Option<String>>> },
 }
 
 struct Local<'p> {
@@ -195,6 +229,8 @@ pub struct Checker<'p, 'l> {
     ctes: HashMap<String, CteEntry>,
     /// `let`s referred to by the statement being checked.
     used_ctes: Vec<String>,
+    /// Instances of each `let` inside a fn so far, to give every expansion its own CTE name.
+    local_lets: HashMap<String, usize>,
     /// Rows of the enclosing queries while a subquery is checked (innermost last).
     outer: Vec<Row>,
     /// Exported-fn parameters used as interval counts: index -> largest allowed magnitude.
@@ -322,6 +358,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             pending_view: None,
             outer_visible: 0,
             outer_hits: 0,
+            local_lets: HashMap::new(),
             unresolved: std::collections::HashSet::new(),
             rec_step: None,
             locals: HashMap::new(),
@@ -643,7 +680,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         names.sort_by_key(|n| self.ctes.get(n).map(|c| c.index).unwrap_or(usize::MAX));
         names.dedup();
-        names.iter().filter_map(|n| self.ctes.get(n)).map(|c| Cte { name: c.table.name.clone(), select: c.select.clone(), recursive: c.recursive }).collect()
+        names.iter().filter_map(|n| self.ctes.get(n).map(|c| Cte { name: n.clone(), select: c.select.clone(), recursive: c.recursive })).collect()
     }
 
     fn duplicate_name(&mut self, name: &Ident) -> bool {
@@ -1011,34 +1048,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.pending_view = Some(Stmt { db, kind: StmtKind::Ddl(ddl), item: index, span: name.span.start..value.span.end, export: None, tx: None, one: false, ctes: Vec::new() });
             return;
         }
-        let table = |sel: &Select| {
-            Rc::new(Table {
-                name: name.name.clone(),
-                columns: sel
-                    .cols
-                    .iter()
-                    .map(|c| crate::schema::Column {
-                        name: c.name.clone(),
-                        ty: c.expr.ty.clone(),
-                        decl: String::new(),
-                        pk: false,
-                        has_default: false,
-                        generated: false,
-                        rowid_alias: false,
-                        format_checked: true,
-                        length_checked: true,
-                        type_checked: true,
-                        collation: "BINARY".into(),
-                    })
-                    .collect(),
-                fks: Vec::new(),
-                indexes: Vec::new(),
-                unique_keys: Vec::new(),
-                is_view: true,
-                is_cte: true,
-                ..Default::default()
-            })
-        };
+        let table = |sel: &Select| cte_table(&name.name, None, sel);
         let entry = CteEntry { db: db.clone(), table: table(&base), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
         let Some((op_name, step_expr)) = step else {
             self.ctes.insert(name.name.clone(), CteEntry { deps, ..entry });
@@ -1133,6 +1143,49 @@ impl<'p, 'l> Checker<'p, 'l> {
         self.finish_select(q, &e.span, e.span.end, true).map(|s| (db, s))
     }
 
+    /// The first use of a `let` inside a fn body in one expansion of the fn: checks its query and
+    /// registers it as a CTE named `fn.name` (`fn.name_2`, … for later expansions, which may
+    /// get other arguments). The name cannot clash: YQL names never contain a dot.
+    fn local_let(&mut self, id: &Ident, value: &'p Expr, order: usize, fn_name: &str) -> Option<String> {
+        let saved_limit = std::mem::replace(&mut self.local_alias_limit, order);
+        // the query is the same for every row, so it cannot see the rows it is used under
+        let saved_outer = std::mem::replace(&mut self.outer_visible, self.outer.len());
+        let saved_used = std::mem::take(&mut self.used_ctes);
+        let body = self.cte_body(value);
+        let deps = std::mem::replace(&mut self.used_ctes, saved_used);
+        self.local_alias_limit = saved_limit;
+        self.outer_visible = saved_outer;
+        let (db, sel) = body?;
+        // a query argument built under the caller's rows may still refer to them
+        let probe = texpr(TKind::Exists { select: Box::new(sel.clone()), correlated: false }, Ty::bool(), value.span.clone());
+        if let Some(r) = query::subquery_outer_refs(&probe).first() {
+            self.emit(
+                Diagnostic::error("E0356", format!("`let {}` cannot depend on the row it is used under", id.name))
+                    .primary(value.span.clone(), "a `let` is computed once for the whole statement")
+                    .secondary(r.span.clone(), "this refers to an enclosing row")
+                    .help("use `alias` to substitute the query where it is used instead"),
+            );
+            return None;
+        }
+        if let Some(t) = self.dbs.get(&db).and_then(|d| d.tables.as_ref()).and_then(|ts| ts.keys().find(|t| t.eq_ignore_ascii_case(&id.name)).cloned()) {
+            self.emit(
+                Diagnostic::error("E0341", format!("`let {}` has the same name as the table `{db}.{t}`", id.name))
+                    .primary(id.span.clone(), "`.{}.Col` would be ambiguous")
+                    .help("choose a different name"),
+            );
+            return None;
+        }
+        let n = self.local_lets.entry(format!("{fn_name}.{}", id.name)).or_insert(0);
+        *n += 1;
+        let key = if *n == 1 { format!("{fn_name}.{}", id.name) } else { format!("{fn_name}.{}_{n}", id.name) };
+        // ordered after every top-level `let` (they cannot depend on it) and after the local
+        // `let`s it uses, which were registered while its query was checked
+        let index = usize::MAX / 2 + self.local_lets.values().sum::<usize>();
+        let entry = CteEntry { db, table: cte_table(&id.name, Some(key.clone()), &sel), select: sel, index, span: id.span.clone(), used: Cell::new(true), deps, recursive: false };
+        self.ctes.insert(key.clone(), entry);
+        Some(key)
+    }
+
     /// `DB.tx { s1!; s2!; }`: statements that run in one transaction on one database.
     fn tx_item(&mut self, index: usize, db: &Ident, body: &'p [(Expr, Span)], close: &Span, out: &mut Vec<Stmt>) {
         let before = self.diags.len();
@@ -1215,14 +1268,15 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     fn add_local_aliases(&mut self, frame: &mut HashMap<String, Local<'p>>, def: &'p FnDef) {
-        for (order, (name, value)) in def.locals.iter().enumerate() {
+        for (order, LocalDef { name, value, is_let }) in def.locals.iter().enumerate() {
             if let Some(prev) = frame.get(&name.name) {
                 let prev = prev.span.clone();
                 self.emit(Diagnostic::error("E0205", format!("`{}` is defined more than once", name.name)).primary(name.span.clone(), "redefined here").secondary(prev, "first defined here"));
                 continue;
             }
             self.check_shadow(name);
-            frame.insert(name.name.clone(), Local { kind: LocalKind::Alias(value, order), span: name.span.clone(), used: Cell::new(false) });
+            let kind = if *is_let { LocalKind::Let { value, order, fn_name: &def.name.name, cte: Default::default() } } else { LocalKind::Alias(value, order) };
+            frame.insert(name.name.clone(), Local { kind, span: name.span.clone(), used: Cell::new(false) });
         }
     }
 
@@ -1247,7 +1301,11 @@ impl<'p, 'l> Checker<'p, 'l> {
         let mut unused: Vec<(&String, &Local)> = frame.iter().filter(|(_, l)| !l.used.get()).collect();
         unused.sort_by_key(|(_, l)| l.span.start);
         for (name, l) in unused {
-            let (lint, what) = if matches!(l.kind, LocalKind::Alias(..)) { (Lint::UnusedAlias, "alias") } else { (Lint::UnusedParam, "parameter") };
+            let (lint, what) = match l.kind {
+                LocalKind::Alias(..) => (Lint::UnusedAlias, "alias"),
+                LocalKind::Let { .. } => (Lint::UnusedLet, "`let`"),
+                _ => (Lint::UnusedParam, "parameter"),
+            };
             self.emit(Diagnostic::lint(lint, format!("{what} `{name}` of `{}` is never used", def.name.name)).primary(l.span.clone(), "defined here"));
         }
     }
@@ -1637,6 +1695,32 @@ impl<'p, 'l> Checker<'p, 'l> {
                         }
                     }
                     return Self::at_use_site(v, &id.name, &id.span);
+                }
+                LocalKind::Let { value, order, fn_name, cte } => {
+                    let known = cte.borrow().clone();
+                    let key = match known {
+                        Some(k) => k,
+                        None => {
+                            let (value, order, fn_name) = (*value, *order, *fn_name);
+                            if order >= self.local_alias_limit {
+                                self.emit(Diagnostic::error("E0203", format!("`{}` is used before it is defined", id.name)).primary(id.span.clone(), "used here").help("a `let` must be defined above its first use"));
+                                return Val::Error;
+                            }
+                            let k = self.local_let(id, value, order, fn_name);
+                            if let Some(LocalKind::Let { cte, .. }) = self.locals.get(&id.name).map(|l| &l.kind) {
+                                *cte.borrow_mut() = Some(k.clone());
+                            }
+                            k
+                        }
+                    };
+                    let Some(key) = key else {
+                        self.poisoned_use = true;
+                        return Val::Error;
+                    };
+                    let c = &self.ctes[&key];
+                    let (db, table) = (c.db.clone(), c.table.clone());
+                    self.used_ctes.push(key);
+                    return Val::Table { db, table, span: id.span.clone() };
                 }
                 LocalKind::Alias(value, order) => {
                     let (value, order) = (*value, *order);

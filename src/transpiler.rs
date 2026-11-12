@@ -137,6 +137,8 @@ pub fn expr(e: &TExpr) -> String {
             format!("EXISTS (SELECT 1 FROM ({}))", select_body(select, false))
         }
         TKind::Exists { select, .. } => format!("EXISTS ({})", select_body(select, false)),
+        // the value carries no collation: SQLite compares it as BINARY whatever the column's
+        TKind::Subquery { select, .. } => format!("({})", select_body(select, false)),
         TKind::InSubquery { expr: x, select, skip_nulls, .. } => {
             // with a column on the left, its collation decides, as for a bare subquery column
             let mut select = select.clone();

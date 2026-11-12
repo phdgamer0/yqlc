@@ -100,13 +100,22 @@ pub struct FnDef {
     pub name: Ident,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
-    /// `alias` statements inside a block body, in order.
-    pub locals: Vec<(Ident, Expr)>,
+    /// `alias` and `let` statements inside a block body, in order.
+    pub locals: Vec<LocalDef>,
     pub body: Expr,
     /// The `!` that fires the body: a fired fn is an exported statement.
     pub bang: Option<Span>,
     /// Text of the `---` doc comments directly above the fn.
     pub doc: Option<String>,
+}
+
+/// `alias name = expr;` or `let name = query;` inside a fn body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalDef {
+    pub name: Ident,
+    pub value: Expr,
+    /// `let`: a named query, emitted as a CTE of the statement the fn produces.
+    pub is_let: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

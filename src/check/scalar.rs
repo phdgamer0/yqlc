@@ -72,8 +72,13 @@ impl<'p> Checker<'p, '_> {
             | ExprKind::Error => match self.expr(e, row) {
                 Val::Scalar(t) => Some(t),
                 Val::Error => None,
-                Val::Query(_) | Val::Table { .. } => {
-                    self.emit(Diagnostic::error("E0312", "expected a value, found a query").primary(sp, "this is a query").note("subqueries are not supported yet"));
+                Val::Query(q) => self.scalar_subquery(*q, sp, row),
+                Val::Table { .. } => {
+                    self.emit(
+                        Diagnostic::error("E0312", "expected a value, found a table")
+                            .primary(sp, "this is a table")
+                            .help("a query used as a value selects one column and returns at most one row, e.g. `Music.Album.where(.AlbumId == t.AlbumId).select(.Title).first()`"),
+                    );
                     None
                 }
                 Val::Db(name) => {
@@ -885,6 +890,42 @@ impl<'p> Checker<'p, '_> {
         let otherwise = if wildcard.is_some() { Some(Box::new(values.pop().expect("wildcard arm"))) } else { None };
         let whens = patterns.into_iter().zip(values).collect();
         Some(texpr(TKind::Case { scrutinee: Some(Box::new(x)), whens, otherwise }, ty, sp))
+    }
+
+    /// A query used as a value: `(SELECT …)`. It must select one column and provably return at
+    /// most one row; SQLite would silently take the first of several. No row gives NULL, so the
+    /// value is nullable unless the query aggregates without grouping (always exactly one row).
+    fn scalar_subquery(&mut self, q: QState, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        if let Some(r) = row
+            && r.db != q.db
+        {
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, r.db)).primary(sp, format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            return None;
+        }
+        let correlated = q.correlated;
+        let sel = self.finish_select(q, &sp, sp.end, false)?;
+        if sel.cols.len() != 1 {
+            self.emit(
+                Diagnostic::error("E0344", format!("a query used as a value must return one column, not {}", sel.cols.len()))
+                    .primary(sp, "select exactly one column with `.select(.Col)`"),
+            );
+            return None;
+        }
+        let rows = super::query::value_rows(&sel);
+        if rows == super::query::ValueRows::Many {
+            let at = sp.end;
+            self.emit(
+                Diagnostic::error("E0355", "a query used as a value must return at most one row")
+                    .primary(sp, "this query may return several rows")
+                    .note("SQLite would silently use the first row and drop the others")
+                    .note("yqlc accepts an aggregate without `.group_by(...)`, `.first()`, `.limit(1)`, or a `.where(...)` that fixes every column of a unique key with `==`")
+                    .suggest("keep one row", at..at, ".first()", Applicability::MaybeIncorrect),
+            );
+            return None;
+        }
+        let mut ty = sel.cols[0].expr.ty.clone();
+        ty.nullable |= rows == super::query::ValueRows::AtMostOne;
+        Some(texpr(TKind::Subquery { select: Box::new(sel), correlated }, ty, sp))
     }
 
     /// `x.in(query)`: membership in the single column of a subquery.
