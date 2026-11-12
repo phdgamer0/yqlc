@@ -234,3 +234,59 @@ M.Employee.all_rows().order_by(.EmployeeId).select(e => (r(e.EmployeeId) as n, e
 M.Employee.all_rows().order_by(.EmployeeId).select(e => (r(e.EmployeeId) as n, e.EmployeeId))!;";
     assert_eq!(codes(corr), ["E0356"]);
 }
+
+// ----- `yqlc fix` and the lints of milestone 8 ---------------------------------------------------
+
+/// Applies machine-applicable fixes until nothing changes, like `yqlc fix`.
+fn fixed(body: &str) -> String {
+    let mut body = body.to_string();
+    for _ in 0..10 {
+        let prefix = format!("#M = sqlite(\"{CHINOOK}\"); #allow(unenforced_types, \"Chinook matches its types\");\n");
+        let src = format!("{prefix}{body}\n");
+        let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+        let (new, applied) = yqlc::fix::apply(&src, &c.diags);
+        if applied.is_empty() {
+            break;
+        }
+        body = new[prefix.len()..].trim_end().to_string();
+    }
+    body
+}
+
+/// The replacement a diagnostic of `code` suggests, and whether `yqlc fix` would apply it.
+fn suggestion(body: &str, code: &str) -> (String, bool) {
+    let c = comp(body, 1);
+    let d = c.diags.iter().find(|d| d.code_str() == code).unwrap_or_else(|| panic!("no {code} for {body}: {:?}", c.diags));
+    let s = d.helps.iter().find_map(|h| h.suggestion.as_ref()).unwrap_or_else(|| panic!("{code} has no suggestion"));
+    (s.replacement.clone(), s.applicability == yqlc::diag::Applicability::MachineApplicable)
+}
+
+#[test]
+fn fixes_that_keep_the_meaning_are_applied() {
+    // parentheses around what already binds tighter
+    assert_eq!(
+        fixed("#pedantic;\n#allow(magic_number, \"t\")\nM.Track.where(.TrackId > 2 && .TrackId < 9 || .TrackId == 20 && .Milliseconds > 0).select(.Name)!;"),
+        "#pedantic;\n#allow(magic_number, \"t\")\nM.Track.where((.TrackId > 2 && .TrackId < 9) || (.TrackId == 20 && .Milliseconds > 0)).select(.Name)!;"
+    );
+    // an ordering that SQL does not keep
+    assert_eq!(
+        fixed("let l = M.Track.where(.TrackId < 9).order_by(.Name).select(.TrackId, .Name);\nl.all_rows().order_by(.TrackId).select(.Name, .TrackId)!;"),
+        "let l = M.Track.where(.TrackId < 9).select(.TrackId, .Name);\nl.all_rows().order_by(.TrackId).select(.Name, .TrackId)!;"
+    );
+}
+
+#[test]
+fn fixes_that_may_change_the_meaning_are_only_offered() {
+    // the columns become non-nullable, and the rows are the same only while the foreign key holds
+    let outer = "M.InvoiceLine.left_join(M.Invoice).where(.InvoiceLine.InvoiceLineId < 3).select(.InvoiceLine.InvoiceLineId, .Invoice.Total ?? 0d as total)!;";
+    assert_eq!(suggestion(outer, "useless_outer_join"), ("join".to_string(), false));
+    assert_eq!(fixed(outer), outer);
+    let filtered = "M.Album.left_join(M.Track).where((.Track.TrackId ?? 0) == 5).select(.Album.Title)!;";
+    assert_eq!(suggestion(filtered, "useless_outer_join"), ("join".to_string(), false));
+    // removing a join can change which rows come back
+    let unused = "M.Track.join(M.Album).where(.Track.TrackId < 3).select(.Track.Name)!;";
+    assert_eq!(suggestion(unused, "unused_join"), (String::new(), false));
+    assert_eq!(fixed(unused), unused);
+    // a column's type is the schema's decision
+    assert_eq!(suggestion("M.create table Prices { id: i64 @pk, unit_price: f64 }!;", "float_money"), ("Decimal".to_string(), false));
+}
