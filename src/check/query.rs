@@ -329,7 +329,7 @@ fn select_aliases(s: &Select) -> Vec<String> {
 
 impl<'p> Checker<'p, '_> {
     pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), db: q.db.clone() }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), db: q.db.clone() }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -901,6 +901,10 @@ impl<'p> Checker<'p, '_> {
         let agg = if q.group.is_some() { AggCtx::Grouped } else { AggCtx::Forbidden("in `.order_by(...)` without `.group_by(...)`") };
         let mut row = self.row_of(q, agg);
         row.no_window = None;
+        // after `.select(...)`, a key may name an output column
+        if q.compound.is_none() {
+            row.selected = q.select.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        }
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut keys = Vec::new();
         let mut ok = true;
