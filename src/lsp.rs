@@ -236,7 +236,8 @@ impl Server {
                 return;
             }
         };
-        doc.diags = compiled.diags;
+        // positions in files imported with `use` are shown at the `use`
+        doc.diags = compiled.modules.in_main_file(&compiled.diags, text.len());
         let lines = Lines::new(&doc.text, self.enc);
         let out: Vec<Value> = doc.diags.iter().map(|d| to_lsp(d, &lines, uri)).collect();
         self.send(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": { "uri": uri, "diagnostics": out } }));

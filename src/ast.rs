@@ -35,6 +35,8 @@ pub struct Item {
     pub attrs: Vec<LintAttr>,
     pub kind: ItemKind,
     pub span: Span,
+    /// Defined in a file imported with `use` (it is not reported as unused).
+    pub imported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +67,8 @@ pub enum ItemKind {
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
     /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`
     Let { name: Ident, value: Expr, rec: bool, life: LetLife },
+    /// `use "./common.yql";`: replaced by the definitions of that file before checking.
+    Use { path: String, path_span: Span },
     /// `type Name = { field: T, … };`: a named record type.
     TypeDef { name: Ident, fields: Vec<(Ident, TypeExpr)> },
 }
@@ -230,7 +234,7 @@ pub enum ExprKind {
     /// `table.add_column(name: T @attr = default)`
     AddColumn { recv: Box<Expr>, col: Box<ColumnDef>, call_span: Span },
     /// `raw<T>("sql with {} slots", args…)`: the first argument must be a string literal.
-    Raw { ty: TypeExpr, args: Vec<Arg> },
+    Raw { ty: Box<TypeExpr>, args: Vec<Arg> },
     /// Placeholder after a syntax error.
     Error,
 }

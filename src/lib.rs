@@ -59,6 +59,56 @@ pub struct Compiled {
     pub outputs: Vec<DbOutput>,
     /// Sorted by position, deduplicated, with lint levels applied.
     pub diags: Vec<Diagnostic>,
+    /// Files imported with `use`, whose text follows the main file's in diagnostic positions.
+    pub modules: Modules,
+}
+
+/// The texts of the files imported with `use`, in the order they follow the main file.
+#[derive(Debug, Default)]
+pub struct Modules {
+    /// The main file and every imported file, each starting on a new line.
+    pub source: String,
+    /// (start offset in `source`, path as written relative to the main file, the `use` in the
+    /// main file that brought it in).
+    pub files: Vec<(usize, String, diag::Span)>,
+}
+
+impl Modules {
+    /// A source map for rendering diagnostics, which may point into imported files.
+    pub fn source_map<'a>(&'a self, file_name: &'a str, src: &'a str) -> SourceMap<'a> {
+        if self.files.is_empty() {
+            return SourceMap::new(file_name, src);
+        }
+        let mut sm = SourceMap::new(file_name, &self.source);
+        for (start, name, _) in &self.files {
+            sm.add_file(*start, name);
+        }
+        sm
+    }
+
+    /// Diagnostics as positions in the main file only (for the editor and `yqlc fix`): a
+    /// position in an imported file moves to the `use` that imported it, and fixes there are dropped.
+    pub fn in_main_file(&self, diags: &[Diagnostic], main_len: usize) -> Vec<Diagnostic> {
+        let at_use = |off: usize| self.files.iter().rev().find(|(s, _, _)| *s <= off).map(|f| (f.1.clone(), f.2.clone()));
+        diags
+            .iter()
+            .map(|d| {
+                let mut d = d.clone();
+                if let Some((name, sp)) = d.primary_span().filter(|s| s.start > main_len).and_then(|s| at_use(s.start)) {
+                    d.message = format!("in `{name}`: {}", d.message);
+                    d.labels.retain(|l| l.span.start <= main_len);
+                    d.labels.insert(0, diag::Label { span: sp, msg: "in the file imported here".to_string(), primary: true });
+                }
+                d.labels.retain(|l| l.span.start <= main_len);
+                for h in &mut d.helps {
+                    if h.suggestion.as_ref().is_some_and(|s| s.span.start > main_len) {
+                        h.suggestion = None;
+                    }
+                }
+                d
+            })
+            .collect()
+    }
 }
 
 impl Compiled {
@@ -87,6 +137,13 @@ impl SchemaLoader for FsLoader {
         }
     }
 
+    fn read_module(&self, path: &str) -> Result<(String, String), String> {
+        let p = self.base_dir.join(path);
+        let id = std::fs::canonicalize(&p).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        Ok((id.display().to_string(), text))
+    }
+
     fn count(&self, dialect: &str, conn: &str, sql: &str) -> Result<i64, String> {
         match dialect {
             "sqlite" => schema::count_sqlite(&self.base_dir.join(conn), sql),
@@ -102,14 +159,130 @@ impl SchemaLoader for FsLoader {
     }
 }
 
-pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Options) -> Compiled {
-    let lexed = tokenizer::tokenize_str(src);
+/// Tokenizes and parses one file whose text starts at `base` in the combined source.
+fn parse_at(text: &str, base: usize) -> (ast::Program, Vec<Diagnostic>) {
+    let mut lexed = tokenizer::tokenize_str(text);
+    for t in &mut lexed.tokens {
+        t.span = t.span.start + base..t.span.end + base;
+    }
+    for d in &mut lexed.docs {
+        d.span = d.span.start + base..d.span.end + base;
+    }
+    for d in &mut lexed.diags {
+        d.shift(base);
+    }
     let lex_errors: Vec<usize> = lexed.diags.iter().filter_map(|d| d.primary_span().map(|s| s.start)).collect();
     let (prog, parse_diags) = parser::parse(&lexed.tokens, lex_errors, lexed.docs.clone());
-    let syntax_errors: Vec<usize> = lexed.diags.iter().chain(&parse_diags).filter_map(|d| d.primary_span().map(|s| s.start)).collect();
-    let checked = check::check(src, &prog, loader, &syntax_errors);
     let mut diags = lexed.diags;
     diags.extend(parse_diags);
+    (prog, diags)
+}
+
+/// `a/./b/../c` -> `a/c` (without touching the file system; a leading `..` stays).
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out: Vec<Component> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.last(), Some(Component::Normal(_))) => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out.iter().collect()
+}
+
+/// Replaces each `use "file";` by that file's definitions (docs/SPEC.md §1). A file is
+/// imported once; a cycle is an error. Database paths in an imported file are relative to it.
+struct Importer<'a> {
+    loader: &'a dyn SchemaLoader,
+    modules: Modules,
+    done: std::collections::HashSet<String>,
+    stack: Vec<String>,
+    diags: Vec<Diagnostic>,
+}
+
+impl Importer<'_> {
+    fn expand(&mut self, items: Vec<ast::Item>, dir: &Path, top_use: Option<&diag::Span>) -> Vec<ast::Item> {
+        let mut out = Vec::new();
+        for item in items {
+            let ast::ItemKind::Use { path, path_span } = &item.kind else {
+                out.push(item);
+                continue;
+            };
+            let rel = normalize(&dir.join(path));
+            let shown = rel.display().to_string();
+            let (id, text) = match self.loader.read_module(&shown) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.diags.push(Diagnostic::error("E0209", format!("cannot read `{shown}`")).primary(path_span.clone(), e));
+                    continue;
+                }
+            };
+            if self.stack.contains(&id) {
+                self.diags.push(Diagnostic::error("E0209", format!("`{shown}` imports itself")).primary(path_span.clone(), "an import cycle").note("a file cannot import a file that imports it"));
+                continue;
+            }
+            if !self.done.insert(id.clone()) {
+                continue;
+            }
+            let use_span = top_use.cloned().unwrap_or_else(|| item.span.clone());
+            let src = &mut self.modules.source;
+            if !src.ends_with('\n') {
+                src.push('\n');
+            }
+            let base = src.len();
+            src.push_str(&text);
+            self.modules.files.push((base, shown.clone(), use_span.clone()));
+            let (prog, diags) = parse_at(&text, base);
+            self.diags.extend(diags);
+            let mdir = rel.parent().map(Path::to_path_buf).unwrap_or_default();
+            self.stack.push(id);
+            let inner = self.expand(prog.items, &mdir, Some(&use_span));
+            self.stack.pop();
+            for mut it in inner {
+                match &mut it.kind {
+                    ast::ItemKind::Db { conn, .. } => {
+                        if conn != ":memory:" && !Path::new(conn.as_str()).is_absolute() {
+                            *conn = mdir.join(&*conn).display().to_string();
+                        }
+                    }
+                    ast::ItemKind::Alias { .. } | ast::ItemKind::Fn(_) | ast::ItemKind::TypeDef { .. } | ast::ItemKind::Unsupported { .. } => {}
+                    ast::ItemKind::Let { life: ast::LetLife::Cte, .. } => {}
+                    _ => {
+                        self.diags.push(
+                            Diagnostic::error("E0210", "a file imported with `use` can only define things")
+                                .primary(it.span.clone(), "not a definition")
+                                .note("an imported file may declare databases and define aliases, `let`s, types and fns; statements, transactions, views and file-wide attributes belong in the main file")
+                                .secondary(path_span.clone(), "imported here"),
+                        );
+                        continue;
+                    }
+                }
+                it.imported = true;
+                out.push(it);
+            }
+        }
+        out
+    }
+}
+
+pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Options) -> Compiled {
+    let (mut prog, mut diags) = parse_at(src, 0);
+    let mut modules = Modules::default();
+    if prog.items.iter().any(|i| matches!(i.kind, ast::ItemKind::Use { .. })) {
+        // the main file itself is on the stack: importing it back is a cycle
+        let main_id = Path::new(file_name).file_name().and_then(|n| loader.read_module(&n.to_string_lossy()).ok()).map(|m| m.0);
+        let mut imp = Importer { loader, modules: Modules { source: src.to_string(), files: Vec::new() }, done: Default::default(), stack: main_id.into_iter().collect(), diags: Vec::new() };
+        prog.items = imp.expand(std::mem::take(&mut prog.items), Path::new(""), None);
+        diags.extend(imp.diags);
+        modules = imp.modules;
+    }
+    let full_src = if modules.files.is_empty() { src } else { modules.source.as_str() };
+    let syntax_errors: Vec<usize> = diags.iter().filter(|d| d.severity == Severity::Error).filter_map(|d| d.primary_span().map(|s| s.start)).collect();
+    let checked = check::check(full_src, &prog, loader, &syntax_errors);
 
     // lint levels: default, then file-wide attributes, then item attributes (innermost wins)
     for mut d in checked.diags {
@@ -144,7 +317,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
 
     let mut outputs = Vec::new();
     if diags.iter().any(|d| d.severity == Severity::Error) {
-        return Compiled { outputs, diags };
+        return Compiled { outputs, diags, modules };
     }
     let mut stmts = checked.stmts;
     let rewrites = optimizer::optimize(&mut stmts, opts.opt_level);
@@ -160,7 +333,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     diags.sort_by_key(|d| d.primary_span().map(|s| s.start).unwrap_or(usize::MAX));
     let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
     if !has_errors {
-        let sm = SourceMap::new(file_name, src);
+        let sm = modules.source_map(file_name, src);
         let allows: Vec<String> = checked
             .allows
             .iter()
@@ -231,12 +404,12 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             outputs.push(DbOutput { name: name.clone(), dialect: dialect.clone(), conn: conn.clone(), sql, manifest });
         }
     }
-    Compiled { outputs, diags }
+    Compiled { outputs, diags, modules }
 }
 
 /// Renders all diagnostics plus a summary line, rustc style.
 pub fn render_human(c: &Compiled, file_name: &str, src: &str, color: bool, allow_warnings: bool) -> String {
-    let sm = SourceMap::new(file_name, src);
+    let sm = c.modules.source_map(file_name, src);
     let mut out = String::new();
     for d in &c.diags {
         out.push_str(&diag::render(d, &sm, color));
@@ -313,13 +486,13 @@ fn json_str(s: &str) -> String {
 
 /// One JSON object per line (JSON Lines), for editors and CI.
 pub fn render_json(c: &Compiled, file_name: &str, src: &str) -> String {
-    let sm = SourceMap::new(file_name, src);
+    let sm = c.modules.source_map(file_name, src);
     let span_json = |s: &diag::Span| {
         let (l1, c1) = sm.line_col(s.start);
         let (l2, c2) = sm.line_col(s.end);
         format!(
             "\"file\":{},\"byte_start\":{},\"byte_end\":{},\"line_start\":{l1},\"column_start\":{c1},\"line_end\":{l2},\"column_end\":{c2}",
-            json_str(file_name),
+            json_str(sm.file_at(s.start).0),
             s.start,
             s.end
         )
