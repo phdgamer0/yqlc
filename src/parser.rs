@@ -858,22 +858,40 @@ impl<'a> Parser<'a> {
         }
         else if self.eat(T::LBrace) {
             loop {
-                if self.at(T::Alias) {
-                    self.bump();
-                    let n = self.ident("an alias name")?;
-                    self.expect(T::Assign, "`=`")?;
-                    let v = self.expr(0)?;
-                    self.expect_semi()?;
-                    locals.push((n, v));
-                }
-                else if self.at(T::Let) {
-                    let s = self.peek().span.clone();
-                    self.unsupported(s, "`let` inside a fn body");
-                    return Err(Reported);
-                }
-                else {
+                let is_let = self.at(T::Let);
+                if !is_let && !self.at(T::Alias) {
                     break;
                 }
+                self.bump();
+                if is_let && self.at(T::Rec) {
+                    let s = self.peek().span.clone();
+                    self.unsupported(s, "`let rec` inside a fn body");
+                    return Err(Reported);
+                }
+                if is_let && matches!(self.peek().value.as_str(), "view" | "temp") && self.peek_at(1).token_type == T::Identifier {
+                    let s = self.peek().span.clone();
+                    self.err(
+                        Diagnostic::error("E0349", format!("`let {}` cannot be inside a fn", self.peek().value))
+                            .primary(s, "creating a view is a schema change")
+                            .help("define the view at the top level of the script"),
+                    );
+                    // keep parsing the body as a plain `let`
+                    self.bump();
+                }
+                let n = self.ident(if is_let { "a name for the `let`" } else { "an alias name" })?;
+                self.expect(T::Assign, "`=`")?;
+                let v = self.expr(0)?;
+                if is_let && self.at(T::Bang) {
+                    let b = self.peek().span.clone();
+                    self.err(
+                        Diagnostic::error("E0102", "a `let` cannot be fired")
+                            .primary(b.clone(), "`let` names a query; fire the statement that uses it")
+                            .suggest("remove the `!`", b, "", Applicability::MachineApplicable),
+                    );
+                    return Err(Reported);
+                }
+                self.expect_semi()?;
+                locals.push(LocalDef { name: n, value: v, is_let });
             }
             body = self.expr(0)?;
             bang = if self.at(T::Bang) { Some(self.bump().span.clone()) } else { None };

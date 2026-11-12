@@ -223,9 +223,62 @@ fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
     e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValueRows {
+    /// An aggregate without grouping: always one row.
+    One,
+    AtMostOne,
+    Many,
+}
+
+/// How many rows a query used as a value can return.
+pub(super) fn value_rows(sel: &Select) -> ValueRows {
+    let limit = sel.limit.as_ref().map(|l| match l.kind {
+        TKind::Int(n) => Some(n),
+        _ => None,
+    });
+    if sel.compound.is_empty() && sel.group_by.is_empty() && sel.cols.iter().any(|c| c.expr.has_agg()) {
+        return if sel.offset.is_none() && matches!(limit, None | Some(Some(1..))) { ValueRows::One } else { ValueRows::AtMostOne };
+    }
+    if sel.one || matches!(limit, Some(Some(..=1))) {
+        return ValueRows::AtMostOne;
+    }
+    if sel.compound.is_empty() && sel.joins.is_empty() {
+        let pinned = pinned_by_wheres(sel);
+        if sel.from.keys.iter().any(|(cols, _)| cols.iter().all(|c| pinned.contains(&c.as_str()))) {
+            return ValueRows::AtMostOne;
+        }
+    }
+    ValueRows::Many
+}
+
+/// Columns of the FROM table that the filters fix to one value each (`c == x`, `x` not reading
+/// the table). Unique keys are BINARY; a text column compared with another column on the left
+/// would use that column's collation, so that form does not count.
+fn pinned_by_wheres(sel: &Select) -> Vec<&str> {
+    use crate::optimizer::{carries_collation, conjuncts, mentions, stored_as_text};
+    let alias = sel.from.alias.as_str();
+    fn col<'a>(e: &'a TExpr, alias: &str) -> Option<&'a str> {
+        match &e.unguarded().kind {
+            TKind::Column { table, name } if table == alias => Some(name.as_str()),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    for c in sel.wheres.iter().flat_map(conjuncts) {
+        let TKind::Binary { op: BinOp::Eq, lhs, rhs } = &c.kind else { continue };
+        match (col(lhs, alias), col(rhs, alias)) {
+            (Some(n), None) if !mentions(rhs, alias) => out.push(n),
+            (None, Some(n)) if !mentions(lhs, alias) && (!stored_as_text(&lhs.ty.base) || !carries_collation(lhs)) => out.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Column references inside the subqueries of `e` that point at tables outside those subqueries.
-fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
-    let (TKind::Exists { select, .. } | TKind::InSubquery { select, .. }) = &e.kind else { return Vec::new() };
+pub(super) fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
+    let Some(select) = e.subquery() else { return Vec::new() };
     let inner = select_aliases(select);
     let mut out = Vec::new();
     let mut stack: Vec<&TExpr> = select.exprs();
@@ -236,7 +289,7 @@ fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
             out.push(x);
         }
         stack.extend(x.children());
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &x.kind {
+        if let Some(select) = x.subquery() {
             stack.extend(select.exprs());
         }
     }
@@ -1853,5 +1906,5 @@ fn ir_from(s: &Source) -> From {
         .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
         .collect();
     let collations = t.columns.iter().filter(|c| c.collation != "BINARY").map(|c| (c.name.clone(), c.collation.clone())).collect();
-    From { table: t.name.clone(), alias: s.alias.clone(), keys, collations }
+    From { table: t.sql_name.clone().unwrap_or_else(|| t.name.clone()), alias: s.alias.clone(), keys, collations }
 }

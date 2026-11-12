@@ -85,7 +85,7 @@ fn main_select(s: &mut Stmt) -> Option<&mut Select> {
 
 /// Whether a subquery in `e` refers to the source `alias` (a correlated reference).
 fn mentioned_in_subquery(e: &TExpr, alias: &str) -> bool {
-    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind
+    if let Some(select) = e.subquery()
         && select.exprs().iter().any(|x| mentions(x, alias))
     {
         return true;
@@ -95,7 +95,7 @@ fn mentioned_in_subquery(e: &TExpr, alias: &str) -> bool {
 
 /// The source aliases declared by the subqueries in `e`, at any depth.
 fn subquery_aliases(e: &TExpr, out: &mut Vec<String>) {
-    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind {
+    if let Some(select) = e.subquery() {
         fn of(sel: &Select, out: &mut Vec<String>) {
             out.push(sel.from.alias.clone());
             out.extend(sel.joins.iter().map(|j| j.source.alias.clone()));
@@ -238,7 +238,7 @@ fn push_into_grouped_ctes(s: &mut Stmt, log: &mut Log) {
             fn only_keys(e: &TExpr, alias: &str, keys: &[&str]) -> bool {
                 match &e.kind {
                     TKind::Column { table, name } => table == alias && keys.contains(&name.as_str()),
-                    TKind::Exists { .. } | TKind::InSubquery { .. } => false,
+                    TKind::Exists { .. } | TKind::InSubquery { .. } | TKind::Subquery { .. } => false,
                     _ => e.children().iter().all(|c| only_keys(c, alias, keys)),
                 }
             }
@@ -311,7 +311,7 @@ fn for_each_select(s: &mut Stmt, f: &mut dyn FnMut(&mut Select)) {
         }
     }
     fn walk_expr(e: &mut TExpr, f: &mut dyn FnMut(&mut Select)) {
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &mut e.kind {
+        if let Some(select) = e.subquery_mut() {
             walk_select(select, f);
         }
         for c in e.children_mut() {
@@ -333,11 +333,11 @@ fn for_each_select(s: &mut Stmt, f: &mut dyn FnMut(&mut Select)) {
 
 /// Whether `e` (or a subquery in it) refers to a column of the source named `alias`. Subqueries
 /// with a source of the same alias count too, which only makes the caller more careful.
-fn mentions(e: &TExpr, alias: &str) -> bool {
+pub(crate) fn mentions(e: &TExpr, alias: &str) -> bool {
     if matches!(&e.kind, TKind::Column { table, .. } if table == alias) {
         return true;
     }
-    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind
+    if let Some(select) = e.subquery()
         && select.exprs().iter().any(|x| mentions(x, alias))
     {
         return true;
@@ -345,7 +345,7 @@ fn mentions(e: &TExpr, alias: &str) -> bool {
     e.children().iter().any(|c| mentions(c, alias))
 }
 
-fn conjuncts(e: &TExpr) -> Vec<&TExpr> {
+pub(crate) fn conjuncts(e: &TExpr) -> Vec<&TExpr> {
     match &e.kind {
         TKind::Binary { op: BinOp::And, lhs, rhs } => {
             let mut v = conjuncts(lhs);
@@ -373,7 +373,7 @@ pub fn stored_as_text(b: &crate::types::Base) -> bool {
 }
 
 /// Whether SQLite may take a collation from `e`: a column, also through `CAST` and unary operators.
-fn carries_collation(e: &TExpr) -> bool {
+pub(crate) fn carries_collation(e: &TExpr) -> bool {
     match &e.kind {
         TKind::Column { .. } => true,
         TKind::Guard { how, .. } if how.collate.is_some() => true,
@@ -470,7 +470,7 @@ fn column_names<'a>(e: &'a TExpr, out: &mut Vec<&'a str>) {
     if let TKind::Column { name, .. } = &e.kind {
         out.push(name);
     }
-    if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &e.kind {
+    if let Some(select) = e.subquery() {
         for x in select.exprs() {
             column_names(x, out);
         }
