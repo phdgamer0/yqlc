@@ -1238,14 +1238,18 @@ impl<'p> Checker<'p, '_> {
                 }
                 let p = self.scalar(&args[0].expr, row)?;
                 let TKind::Str(pattern) = &p.kind else {
-                    if !p.ty.is_error() {
+                    if p.ty.is_error() || !want_str(self, &p) || !self.not_null(&p, "as a `.like()` pattern") {
+                        return None;
+                    }
+                    if p.has_param() {
                         self.emit(
-                            Diagnostic::error("E0110", "`.like()` with a non-literal pattern is not supported yet")
-                                .primary(p.span.clone(), "expected a string literal")
-                                .help("use `.contains(...)`, `.starts_with(...)` or `.ends_with(...)`; they escape their argument"),
+                            Diagnostic::lint(Lint::LikeParam, "the caller controls the wildcards of this pattern")
+                                .primary(p.span.clone(), "a parameter in a `.like()` pattern")
+                                .note("`%` and `_` in the value match any text; `\\` must be followed by `%`, `_` or `\\`, or the statement fails")
+                                .help("to match the text as it is, use `.contains(...)`, `.starts_with(...)` or `.ends_with(...)`"),
                         );
                     }
-                    return None;
+                    return Some(texpr(TKind::StrMatch { kind: StrMatch::Like, expr: Box::new(t), pat: Box::new(p) }, Ty::bool(), sp));
                 };
                 if let Some(bad) = like_pattern_error(pattern) {
                     self.emit(Diagnostic::error("E0006", "invalid like pattern").primary(p.span.clone(), bad).note("in patterns `%` matches any text, `_` one character, and `\\` escapes `%`, `_` or `\\`"));
