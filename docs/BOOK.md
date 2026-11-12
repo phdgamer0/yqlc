@@ -1520,7 +1520,20 @@ SELECT "Track"."Name" FROM "Track" ORDER BY "Track"."Composer" DESC NULLS LAST, 
 Keys may be any orderable expression (numbers, strings, dates and times), such as `.Name.len()`
 or `.Bytes ?? 0`. Ordering by a `bool` is E0316. Ordering keys must depend on the row:
 `.order_by(1)` would mean "the first column" in SQL, so YQL rejects it (E0320). Ordering keys
-cannot refer to output columns by their `as` names; repeat the expression instead.
+cannot be constants.
+
+After `.select(...)`, a key can also name an output column:
+
+```yql
+Music.Track.where(.TrackId < 6).select(.Name, .Name.len() as chars).order_by(.chars.desc(), .Name)!;
+```
+
+```sql
+SELECT "Track"."Name", length("Track"."Name") AS "chars" FROM "Track" WHERE "Track"."TrackId" < 6 ORDER BY length("Track"."Name") DESC, "Track"."Name";
+```
+
+When the table has a column of the same name, `.name` still means the table's column. In a
+join, where a bare `.name` is otherwise ambiguous (§10.2), it means the output column.
 
 ### 9.5 Limits
 
@@ -1659,8 +1672,9 @@ A few more details:
 
 - A computed column inside the subquery needs a name (`count() as n`), and so does the subquery
   in `.select` (`as tracks`), as every computed column does (E0315).
-- Methods written after a scalar subquery are still query methods, so `q.is_some()` is E0206.
-  Test for a row with `q.exists()`, or give a default with `q ?? d`.
+- A method of values written after the query (`.is_some()`, `.is_null()`, `.len()`, `.lower()` …)
+  applies to the query's value: `q.first().is_some()` is true when the first row exists and its
+  value is not NULL. To test only for a row, use `q.exists()`.
 - The value carries no collation: SQLite compares the result of a subquery as plain text
   (`BINARY`), whatever the collation of the column it came from.
 
@@ -1934,8 +1948,8 @@ related rows, its *window*, but keeps every row. It is written as a function cal
   them;
 - `order_by:` orders the rows inside each partition, with `.desc()` / `.asc()` as in `.order_by`.
 
-Each takes one expression or a list `[a, b]`. Named arguments exist only here: `name: value` in any
-other call is E0110.
+Each takes one expression or a list `[a, b]`. Besides `.over`, only calls of your own functions
+take named arguments (§13.1); `name: value` anywhere else is E0308.
 
 ```yql
 Music.Track.where(.TrackId <= 5).select(
@@ -2274,6 +2288,14 @@ Music.Track.where(.Milliseconds > or_zero(.Bytes)).select(.Name)!;
 Music.Track.where(.Milliseconds > or_zero(null)).select(.Name)!;
 ```
 
+Arguments can be passed by name, in any order, after the positional ones. Each parameter gets
+exactly one argument (E0308 otherwise):
+
+```yql
+fn between_ids(q: Query<Music.Track>, lo: i64, hi: i64) = q.where(.TrackId >= lo && .TrackId <= hi);
+between_ids(Music.Track, hi: 4, lo: 2).select(.Name)!;
+```
+
 A template sees the **row of the query that calls it**: in `longer_than`, `.Milliseconds` is a
 column of whatever query uses it. It does not see the caller's lambda parameters or local aliases.
 
@@ -2404,8 +2426,20 @@ Music.Album.where(.AlbumId < 3).select((al) => (al.Title, first_name(Music.Track
 
 A local `let` follows the rules of a top-level one: it may not be named like a table (E0341), and
 an unused one raises `unused_let`. `let view` and `let temp` create views, which are schema
-changes of the script, so they cannot be inside a function (E0349), and `let rec` inside a
-function is not implemented yet (E0110).
+changes of the script, so they cannot be inside a function (E0349).
+
+`let rec` works inside a function too, and can use the parameters. Everyone below a manager:
+
+```yql
+--- Everyone below a manager, nearest first.
+fn reports(boss: i64) {
+  let rec under = Music.Employee.where(.EmployeeId == boss).select(.EmployeeId, .LastName, 0 as depth)
+    .union_all(Music.Employee.all_rows().join(under, (e, u) => (e.ReportsTo ?? 0) == u.EmployeeId).select((e, u) => (e.EmployeeId, e.LastName, u.depth + 1 as depth)));
+  under.where(.depth > 0).order_by(.depth, .EmployeeId).select(.LastName, .depth)!
+}
+```
+
+It becomes `WITH RECURSIVE "reports.under" AS (…)` in the exported statement.
 
 ### 13.5 Return types
 
@@ -4023,7 +4057,7 @@ if          = "if" expr "{" expr "}" { "else" "if" expr "{" expr "}" } "else" "{
 match       = "match" expr "{" [ ( expr | "_" ) "=>" expr { "," ( expr | "_" ) "=>" expr } [ "," ] ] "}" ;
 record      = "{" [ NAME ":" expr { "," NAME ":" expr } [ "," ] ] "}" ;
 args        = "(" [ arg { "," arg } [ "," ] ] ")" ;
-arg         = [ NAME ":" ] expr [ "as" NAME ] ;                          (* "name:" only in .over(...), else E0110 *)
+arg         = [ NAME ":" ] expr [ "as" NAME ] ;                          (* "name:" in calls of fns and .over(...), else E0308 *)
 lambda      = ( IDENT | "(" [ IDENT { "," IDENT } ] ")" ) "=>" ( expr | "(" arg { "," arg } ")" ) ;
 literal     = INTEGER | FLOAT | DECIMAL | STRING | "true" | "false" | "null"
             | ( "date" | "time" | "datetime" | "uuid" | "b" ) STRING ;
@@ -4082,7 +4116,7 @@ names instead of codes (Appendix D, §14.8).
 | E0104 | chained comparison (`a < b < c`) |
 | E0105 | a statement that does nothing: a query that is never fired, a bare value, an empty transaction |
 | E0106 | `as` outside `.select(...)` / `.returning(...)` |
-| E0110 | a feature of the language design that is not implemented yet (Appendix E) |
+| E0110 | a dialect of the language design that is not implemented yet (Appendix E) |
 
 **E02xx: names**
 
@@ -4246,12 +4280,10 @@ the compiler from looking at every use, and never apply to definitions imported 
 
 ## Appendix E. What Is Not Implemented Yet
 
-The language design (`docs/SPEC.md`) is larger than what yqlc implements today. These parts are
-designed but not built. Using them gives error **E0110** (or a usage error on the command line)
-rather than a confusing message:
+The SQLite dialect is complete: everything in this book works. What the language design
+(`docs/SPEC.md`) adds beyond it is designed but not built, and gives error **E0110** (or a usage
+error on the command line) rather than a confusing message:
 
-- `let rec` inside fn bodies;
-- named arguments (`f(x: 1)`), except `partition_by:` and `order_by:` in `.over(...)`;
 - the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
 - the dialect-aware passes of `-O2`.
 
