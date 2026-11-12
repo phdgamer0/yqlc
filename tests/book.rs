@@ -42,7 +42,7 @@ fn book_examples_compile() {
     for ex in &all {
         let src = if ex.code.lines().any(|l| l.starts_with("#Music =")) { ex.code.clone() } else { {
             // the book's convention (see "Conventions"), unless the block is about that lint
-            let allow = if ex.code.contains("unchecked_date_format") || ex.expect.as_deref() == Some("unchecked_date_format") { "" } else { "#allow(unchecked_date_format, \"Chinook dates are canonical\");\n" };
+            let allow = if ex.code.contains("unenforced_types") || ex.expect.as_deref() == Some("unenforced_types") { "" } else { "#allow(unenforced_types, \"Chinook dates are canonical\");\n" };
             format!("#Music = sqlite(\"{db}\");\n{allow}{}", ex.code)
         } };
         let c = compile(&src, "book.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());

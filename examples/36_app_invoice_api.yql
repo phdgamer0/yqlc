@@ -31,7 +31,6 @@ fn customer_summary(customer: i64) = of_customer(Music.Invoice, customer)
   .select(count() as invoices, (sum(.Total) ?? 0d) as spent)!;
 
 --- Creates an invoice with the customer's address and returns its id.
-#allow(unguarded_length, "the API validates lengths against the manifest")
 fn create_invoice(customer: i64, at: DateTime, address: String<70>?, city: String<40>?, country: String<40>?, total: Decimal) -> i64 = Music.Invoice
   .insert({ CustomerId: customer, InvoiceDate: at, BillingAddress: address, BillingCity: city, BillingCountry: country, Total: total })
   .returning(.InvoiceId)!;

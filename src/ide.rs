@@ -38,7 +38,7 @@ impl Ctx {
                     ctx.dbs.push(DbInfo { name: name.name.clone(), dialect: dialect.name.clone(), conn: conn.clone(), schema });
                 }
                 ItemKind::Alias { name, value } => ctx.aliases.push((name.name.clone(), text(&value.span))),
-                ItemKind::Let { name, value, rec } => ctx.lets.push((name.name.clone(), format!("let {}{} = {}", if *rec { "rec " } else { "" }, name.name, text(&value.span)))),
+                ItemKind::Let { name, value, rec, .. } => ctx.lets.push((name.name.clone(), format!("let {}{} = {}", if *rec { "rec " } else { "" }, name.name, text(&value.span)))),
                 // schema changes of the file, in order
                 ItemKind::Fire { expr, .. } | ItemKind::Bare { expr } => ctx.follow(expr),
                 ItemKind::Tx { stmts, .. } => stmts.iter().for_each(|(e, _)| ctx.follow(e)),
@@ -135,7 +135,7 @@ fn defined_table(ct: &crate::ast::CreateTable) -> Table {
                 (other, _) => Base::Unmappable(other.to_string()),
             };
             let pk = c.attrs.iter().any(|a| a.name.name == "pk");
-            crate::schema::Column { name: c.name.name.clone(), ty: Ty { base, nullable: c.ty.nullable }, decl: String::new(), pk, has_default: c.default.is_some(), generated: false, rowid_alias: false, format_checked: false, length_checked: false }
+            crate::schema::Column { name: c.name.name.clone(), ty: Ty { base, nullable: c.ty.nullable }, decl: String::new(), pk, has_default: c.default.is_some(), generated: false, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false, collation: "BINARY".into() }
         })
         .collect();
     Table { name: ct.name.name.clone(), columns, ..Default::default() }

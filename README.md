@@ -24,8 +24,12 @@ Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.Title as alb
 ```sql
 -- name: track_by_id :one
 -- params: ?1 id i64
-SELECT "Track"."TrackId", "Track"."Name", … FROM "Track" WHERE "Track"."TrackId" = ?1 LIMIT 1;
+SELECT "Track"."TrackId", "Track"."Name", … FROM "Track"
+  WHERE "Track"."TrackId" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract('{}', 'yqlc: parameter id is not a valid i64') END
+  LIMIT 1;
 ```
+
+Every value is what its type says or the statement fails: parameters, and columns whose type the database does not enforce, are checked when the statement runs ([Runtime checks](docs/BOOK.md#185-runtime-checks)). This listing is from a file that trusts Chinook's data (`#allow(unenforced_types, "…")`), so the columns are read unchecked.
 
 ## Documentation
 

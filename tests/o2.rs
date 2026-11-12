@@ -13,7 +13,7 @@ fn chinook() -> String {
 
 /// The SQL of the last statement, and the `--explain-opt` notes, at `opt`.
 fn comp(db: &str, body: &str, opt: u8) -> (String, Vec<String>) {
-    let src = format!("#M = sqlite(\"{db}\");\n{body}\n");
+    let src = format!("#M = sqlite(\"{db}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n");
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, explain_opt: true, ..Options::default() });
     let bad: Vec<_> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).collect();
     assert!(bad.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
@@ -300,14 +300,16 @@ l.join(M.Album, (x, a) => x.aid == a.AlbumId)
  .where((x, a) => x.TrackId.in(M.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId && t.Milliseconds > 400000).select(.TrackId)))
  .select((x, a) => (x.Name, a.Title))!;",
     );
-    // the subquery declares `Track`, so the `let` (also `Track`) is not merged
-    assert!(!has(&notes, "inlined"), "{notes:?}\n{sql}");
+    // the subquery declares `Track` too: the `let`'s `Track` is renamed and the rows stay the same
+    assert!(has(&notes, "inlined"), "{notes:?}\n{sql}");
+    assert!(sql.contains("FROM \"Track\" AS \"Track_"), "{sql}");
 }
 
 #[test]
 fn constant_let_columns_never_become_column_positions() {
     let db = chinook();
     for body in [
+        "let l = M.Track.where(.Milliseconds > 300000).select(.TrackId, .Name, -1 as k);\nl.all_rows().order_by(.k, .TrackId).limit(3).select(.TrackId, .Name)!;",
         "let l = M.Track.where(.Milliseconds > 300000).select(.TrackId, .Name, 1 as k);\nl.all_rows().order_by(.k, .Name).limit(3).select(.TrackId, .Name)!;",
         "let m = M.Track.where(.Milliseconds > 300000).select(.TrackId, 2 as k);\nm.all_rows().group_by(.k).select(.k, count() as n)!;",
         "let l = M.Track.where(.Milliseconds > 300000).select(.TrackId, 9 as k);\nl.all_rows().order_by(.k, .TrackId).select(.TrackId)!;",
@@ -330,4 +332,16 @@ fn group_key_filters_stay_out_of_lets_with_collations() {
         let (_, notes) = o2(&db, body);
         assert!(!has(&notes, "moved a filter"), "{body}: {notes:?}");
     }
+}
+
+#[test]
+fn merged_lets_rename_clashing_tables() {
+    let db = chinook();
+    // the outer query joins `Album`, which the `let` also reads
+    let (sql, notes) = o2(&db, "let l = M.Album.where(.ArtistId < 10).select(.AlbumId, .Title);\nl.all_rows().join(M.Album, (x, a) => x.AlbumId == a.AlbumId).select((x, a) => (x.Title, a.ArtistId))!;");
+    assert!(has(&notes, "inlined"), "{notes:?}\n{sql}");
+    assert!(sql.contains("FROM \"Album\" AS \"Album_2\" JOIN \"Album\""), "{sql}");
+    // constant columns used as keys still sort and group as before
+    let (sql, notes) = o2(&db, "let m = M.Track.where(.Milliseconds > 300000).select(.TrackId, 2 as k);\nm.all_rows().group_by(.k).select(.k, count() as n)!;");
+    assert!(has(&notes, "inlined") && sql.contains("GROUP BY CAST(2 AS INTEGER)"), "{notes:?}\n{sql}");
 }
