@@ -16,6 +16,8 @@ pub enum StrMatch {
     Contains,
     StartsWith,
     EndsWith,
+    /// `.like(pattern)` with a pattern that is not a literal (converted to GLOB at run time).
+    Like,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

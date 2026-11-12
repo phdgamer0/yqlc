@@ -243,7 +243,6 @@ impl Lint {
                 | Lint::DistinctAfterJoin
                 | Lint::OrderByInSubquery
                 | Lint::Tautology
-                | Lint::LikeParam
                 | Lint::MagicNumber
                 | Lint::LongChain
                 | Lint::MixedLogic
