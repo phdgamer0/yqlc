@@ -244,8 +244,6 @@ impl Lint {
                 | Lint::OrderByInSubquery
                 | Lint::Tautology
                 | Lint::LikeParam
-                | Lint::RawSql
-                | Lint::UnusedType
                 | Lint::MagicNumber
                 | Lint::LongChain
                 | Lint::MixedLogic
