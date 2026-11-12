@@ -1,0 +1,15 @@
+-- 47: `#guards loud;`: bad stored data always fails the statement.
+-- By default (`#guards silent;`), a filter tests a checked column's stored value first, so SQLite
+-- can use an index; a row whose stored value fails that test is dropped without being checked.
+-- Under a negation (`!q.exists()`), in a count or an outer join, such a row can then change an
+-- answer instead of failing the statement. `#guards loud;` reads every checked value through its
+-- check. The price: filters on checked columns cannot use an index, which yqlc states in an
+-- `info[guards]` note when it compiles this file.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+#guards loud;
+
+-- customers without an invoice over 20: any invalid Total or CustomerId fails the statement
+Music.Customer.where(c => !Music.Invoice.where((.CustomerId == c.CustomerId) && .Total > 20d).exists()).order_by(.CustomerId).limit(5).select(.CustomerId, .LastName)!;
+
+--- How many invoices a customer has; an invalid CustomerId anywhere fails instead of being skipped.
+fn invoice_count(customer: i64) = Music.Invoice.where(.CustomerId == customer).select(count() as invoices)!;
