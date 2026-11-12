@@ -1086,7 +1086,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return;
         }
-        if life != LetLife::Cte {
+        if life != LetLife::Cte && step.is_none() {
             // a view: a schema change, run by the script; later statements read it like a table
             self.used_ctes = deps;
             let ctes = self.take_ctes();
@@ -1154,6 +1154,34 @@ impl<'p, 'l> Checker<'p, 'l> {
         let e = self.ctes.get_mut(&name.name).expect("inserted above");
         e.select.compound.push((op, step_sel));
         e.deps = deps;
+        if life != LetLife::Cte {
+            // `let rec view`: a view over the recursive query, which keeps the view's name inside
+            // it (`CREATE VIEW x AS WITH RECURSIVE x AS (…) SELECT … FROM x`)
+            let e = self.ctes.remove(&name.name).expect("inserted above");
+            let n = &name.name;
+            let cols = e.select.cols.iter().map(|c| OutCol { expr: texpr(TKind::Column { table: n.clone(), name: c.name.clone() }, c.expr.ty.clone(), name.span.clone()), name: c.name.clone() }).collect();
+            let select = Select {
+                compound: Vec::new(),
+                from: From { table: n.clone(), alias: n.clone(), keys: Vec::new(), collations: Vec::new() },
+                joins: Vec::new(),
+                distinct: false,
+                cols,
+                wheres: Vec::new(),
+                group_by: Vec::new(),
+                having: Vec::new(),
+                order: Vec::new(),
+                limit: None,
+                offset: None,
+                one: false,
+            };
+            self.used_ctes = e.deps.clone();
+            let mut ctes = self.take_ctes();
+            ctes.push(Cte { name: n.clone(), select: e.select, recursive: true });
+            let ddl = Ddl::CreateView { name: n.clone(), select: Box::new(select), temp: life == LetLife::Temp, ctes };
+            self.apply_ddl(&db, &ddl);
+            self.views.insert(n.clone(), (db.clone(), index, name.span.clone()));
+            self.pending_view = Some(Stmt { db, kind: StmtKind::Ddl(ddl), item: index, span: name.span.start..value.span.end, export: None, tx: None, one: false, ctes: Vec::new() });
+        }
     }
 
     /// The query of a `let`: rows must be chosen explicitly (`.where` / `.all_rows()`); all
