@@ -303,7 +303,26 @@ impl<'a> Parser<'a> {
                 self.expect_semi()?;
                 Ok(Some(ItemKind::Let { name, value, rec, life }))
             }
-            T::Use | T::Type | T::Tx | T::Create | T::Rec => {
+            T::Type => {
+                self.bump();
+                let name = self.ident("a name for the type")?;
+                self.expect(T::Assign, "`=`")?;
+                self.expect(T::LBrace, "`{` starting the record's fields")?;
+                let mut fields = Vec::new();
+                while !self.at(T::RBrace) {
+                    let f = self.ident("a field name")?;
+                    self.expect(T::Colon, "`:`")?;
+                    let ty = self.ty()?;
+                    fields.push((f, ty));
+                    if !self.eat(T::Comma) {
+                        break;
+                    }
+                }
+                self.expect(T::RBrace, "`,` or `}`")?;
+                self.expect_semi()?;
+                Ok(Some(ItemKind::TypeDef { name, fields }))
+            }
+            T::Use | T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
                 self.unsupported(span, &format!("`{}`", t.value));
                 self.bump();

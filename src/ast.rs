@@ -65,6 +65,8 @@ pub enum ItemKind {
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
     /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`
     Let { name: Ident, value: Expr, rec: bool, life: LetLife },
+    /// `type Name = { field: T, … };`: a named record type.
+    TypeDef { name: Ident, fields: Vec<(Ident, TypeExpr)> },
 }
 
 /// A `match` arm pattern: a literal, or `_`.

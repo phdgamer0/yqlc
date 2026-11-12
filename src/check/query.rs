@@ -193,6 +193,18 @@ impl QState {
         Self::earliest(vec![("limit", self.limit.as_ref().map(|l| l.1.clone())), ("offset", self.offset.as_ref().map(|o| o.1.clone())), ("first", self.first.clone())])
     }
 
+    /// The output columns, when they are known before the query is finished: its `.select(...)`,
+    /// or every column of its single, ungrouped source.
+    pub(super) fn output_columns(&self) -> Option<Vec<(String, Ty)>> {
+        if let Some((cols, _)) = &self.select {
+            return Some(cols.iter().map(|c| (c.name.clone(), c.expr.ty.clone())).collect());
+        }
+        if self.compound.is_some() || self.group.is_some() || self.sources.len() != 1 {
+            return None;
+        }
+        Some(self.sources[0].table.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect())
+    }
+
     pub(super) fn select_has_agg(&self) -> bool {
         self.select.as_ref().is_some_and(|(cols, _)| cols.iter().any(|c| c.expr.has_agg()))
     }

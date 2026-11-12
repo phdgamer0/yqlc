@@ -335,7 +335,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let mut ok = true;
         let ty = match self.resolve_type(&def.ty) {
             Some(PType::Value(t)) => t,
-            Some(PType::Query { .. }) => {
+            Some(PType::Query { .. } | PType::Record(_)) => {
                 self.emit(Diagnostic::error("E0347", "a column holds values, not queries").primary(def.ty.span.clone(), "a query type"));
                 return None;
             }
