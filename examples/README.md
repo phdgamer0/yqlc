@@ -55,3 +55,7 @@ of them and runs the SQL they produce on Chinook (programs that write run on a p
 | [41_records_and_local_lets.yql](41_records_and_local_lets.yql) | Record types (`type X = { … }`) for `Query<X>` parameters and `-> X?` results; `let` inside fn bodies |
 | [42_raw_sql_and_patterns.yql](42_raw_sql_and_patterns.yql) | `raw<T>("… {} …", values)`, `.like()` with computed patterns, `i32()` narrowing, computed `.offset` |
 | [43_modules.yql](43_modules.yql) | `use` to import a database, aliases, a `let`, a type and fns from [lib/catalog.yql](lib/catalog.yql) |
+| [44_index_friendly_filters.yql](44_index_friendly_filters.yql) | Filters on run-time-checked columns and the `(x ?? 0) == v` idiom that still search an index; `.starts_with` as GLOB |
+| [45_pedantic.yql](45_pedantic.yql) | A file that passes `#pedantic;`: named numbers, parenthesized logic, ordered limits, short chains |
+| [46_lean_joins_and_lets.yql](46_lean_joins_and_lets.yql) | Joins and `let`s without wasted work: `.join` on NOT NULL foreign keys, `.exists()` instead of a join, `let`s that select what is read |
+| [47_loud_guards.yql](47_loud_guards.yql) | `#guards loud;`: invalid stored values always fail the statement, at the cost of index use |
