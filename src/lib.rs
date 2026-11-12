@@ -662,6 +662,8 @@ fn size_lints(pending: Vec<check::SizeLint>, checked: &check::Checked, explicit:
             s.db == db
                 && match &s.kind {
                     ir::StmtKind::Ddl(ir::Ddl::CreateTable(t)) => t.name == table,
+                    // a trigger changes neither the table's rows nor its indexes
+                    ir::StmtKind::Ddl(ir::Ddl::CreateTrigger(_) | ir::Ddl::DropTrigger { .. }) => false,
                     ir::StmtKind::Ddl(d) => d.table() == table,
                     _ => false,
                 }
@@ -703,7 +705,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             if let ir::Ddl::CreateTable(t) = d {
                 created.push((s.db.clone(), t.name.clone()));
             }
-            else if !matches!(d, ir::Ddl::AddIndex { .. }) {
+            else if !matches!(d, ir::Ddl::AddIndex { .. } | ir::Ddl::CreateTrigger(_) | ir::Ddl::DropTrigger { .. }) {
                 changed.push((s.db.clone(), d.table().to_string()));
             }
         }

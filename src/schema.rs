@@ -1,3 +1,4 @@
+use crate::ast::{TriggerEvent, TriggerTiming};
 use crate::types::{Base, Ty, map_sqlite_type};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -63,6 +64,21 @@ pub struct Table {
     pub temp_view: bool,
     /// The SQL name of a `let` inside a fn (`fn.name`), when it differs from `name`.
     pub sql_name: Option<String>,
+    /// The triggers on the table or view, in creation order.
+    pub triggers: Vec<Trigger>,
+}
+
+/// A trigger, as far as the compiler needs it: its name (trigger names share the database's
+/// namespace with tables and indexes), and when it fires. An `instead of` trigger makes its
+/// view writable for its event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trigger {
+    pub name: String,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    /// `UPDATE OF a, b`: the trigger fires only for updates that set one of these columns
+    /// (as written in its SQL; compare ignoring case). Empty: every update.
+    pub of: Vec<String>,
 }
 
 impl Table {
@@ -175,6 +191,53 @@ fn broken_objects(c: &Connection) -> Result<Vec<(String, String, String)>, Strin
         }
     }
     Ok(out)
+}
+
+/// The triggers on `table`, in creation order, read from their SQL.
+fn triggers_of(c: &Connection, table: &str) -> Result<Vec<Trigger>, String> {
+    let mut st = c.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY rowid").map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = st.query_map([table], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().filter_map(|(name, sql)| trigger_shape(&sql).map(|(timing, event, of)| Trigger { name, timing, event, of })).collect())
+}
+
+/// `CREATE [TEMP] TRIGGER [IF NOT EXISTS] name [BEFORE | AFTER | INSTEAD OF] event [OF cols] ON …`:
+/// the timing (BEFORE when not written), the event, and the columns of `UPDATE OF`.
+fn trigger_shape(sql: &str) -> Option<(TriggerTiming, TriggerEvent, Vec<String>)> {
+    let words: Vec<&str> = sql.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
+    let mut rest = &words[words.iter().position(|w| is(w, "TRIGGER"))? + 1..];
+    if rest.len() >= 3 && is(rest[0], "IF") && is(rest[1], "NOT") && is(rest[2], "EXISTS") {
+        rest = &rest[3..];
+    }
+    // the name (it may be a keyword)
+    rest = rest.get(1..)?;
+    let mut timing = TriggerTiming::Before;
+    for (i, w) in rest.iter().enumerate() {
+        let event = match w.to_ascii_uppercase().as_str() {
+            "BEFORE" => {
+                timing = TriggerTiming::Before;
+                continue;
+            }
+            "AFTER" => {
+                timing = TriggerTiming::After;
+                continue;
+            }
+            "INSTEAD" => {
+                timing = TriggerTiming::InsteadOf;
+                continue;
+            }
+            "INSERT" => TriggerEvent::Insert,
+            "DELETE" => TriggerEvent::Delete,
+            "UPDATE" => TriggerEvent::Update,
+            _ => continue,
+        };
+        let mut of = Vec::new();
+        if event == TriggerEvent::Update && rest.get(i + 1).is_some_and(|w| is(w, "OF")) {
+            of = rest[i + 2..].iter().take_while(|w| !is(w, "ON")).map(|w| w.to_string()).collect();
+        }
+        return Some((timing, event, of));
+    }
+    None
 }
 
 fn quote_str_sql(s: &str) -> String {
@@ -335,7 +398,8 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None });
+        let triggers = triggers_of(conn, &name)?;
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();

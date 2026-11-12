@@ -428,6 +428,33 @@ pub enum Ddl {
     Truncate { table: String },
     /// `let view` / `let temp`: `CREATE [TEMP] VIEW name AS [WITH …] select`.
     CreateView { name: String, select: Box<Select>, temp: bool, ctes: Vec<Cte> },
+    CreateTrigger(Box<TriggerSpec>),
+    /// `table`: the table or view the trigger is on.
+    DropTrigger { name: String, table: String },
+}
+
+/// `Db.create trigger …` (docs/SPEC.md §28).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerSpec {
+    pub name: String,
+    /// The table, or for `instead of` the view.
+    pub table: String,
+    pub timing: crate::ast::TriggerTiming,
+    pub event: crate::ast::TriggerEvent,
+    /// `update of (cols)`
+    pub of: Vec<String>,
+    /// Refers to the old / new row as columns of the tables `OLD` / `NEW`.
+    pub when: Option<TExpr>,
+    pub body: Vec<TriggerStmt>,
+}
+
+/// A statement of a trigger's body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TriggerStmt {
+    /// An insert, update or delete.
+    Write(Box<StmtKind>),
+    /// `fail("message")`: the write that fired the trigger fails with `yqlc: message`.
+    Fail(String),
 }
 
 impl Ddl {
@@ -436,6 +463,8 @@ impl Ddl {
         match self {
             Ddl::CreateTable(t) => &t.name,
             Ddl::CreateView { name, .. } => name,
+            Ddl::CreateTrigger(t) => &t.table,
+            Ddl::DropTrigger { table, .. } => table,
             Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } | Ddl::DropView { name: table } => table,
         }
     }
@@ -488,6 +517,7 @@ pub enum FkAction {
     Cascade,
     Restrict,
     SetNull,
+    SetDefault,
     NoAction,
 }
 
@@ -497,6 +527,7 @@ impl FkAction {
             "cascade" => FkAction::Cascade,
             "restrict" => FkAction::Restrict,
             "set_null" => FkAction::SetNull,
+            "set_default" => FkAction::SetDefault,
             "no_action" => FkAction::NoAction,
             _ => return None,
         })
@@ -507,6 +538,7 @@ impl FkAction {
             FkAction::Cascade => "CASCADE",
             FkAction::Restrict => "RESTRICT",
             FkAction::SetNull => "SET NULL",
+            FkAction::SetDefault => "SET DEFAULT",
             FkAction::NoAction => "NO ACTION",
         }
     }
@@ -635,6 +667,15 @@ impl StmtKind {
             StmtKind::Delete(d) => {
                 let mut v: Vec<&mut TExpr> = d.wheres.iter_mut().collect();
                 v.extend(d.returning.iter_mut().map(|c| &mut c.expr));
+                v
+            }
+            StmtKind::Ddl(Ddl::CreateTrigger(t)) => {
+                let mut v: Vec<&mut TExpr> = t.when.iter_mut().collect();
+                for s in &mut t.body {
+                    if let TriggerStmt::Write(k) = s {
+                        v.extend(k.exprs_mut());
+                    }
+                }
                 v
             }
             StmtKind::Ddl(d) => {

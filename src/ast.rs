@@ -249,6 +249,10 @@ pub enum ExprKind {
     CreateTable(Box<CreateTable>),
     /// `table.add_column(name: T @attr = default)`
     AddColumn { recv: Box<Expr>, col: Box<ColumnDef>, call_span: Span },
+    /// `Db.create trigger name <timing> <event> on Target [when cond] { stmt!; … }`
+    CreateTrigger(Box<CreateTrigger>),
+    /// `Db.drop trigger name`
+    DropTrigger { db: Box<Expr>, name: Ident },
     /// `raw<T>("sql with {} slots", args…)`: the first argument must be a string literal.
     Raw { ty: Box<TypeExpr>, args: Vec<Arg> },
     /// Placeholder after a syntax error.
@@ -271,6 +275,61 @@ pub struct ColumnDef {
     pub attrs: Vec<Attr>,
     pub default: Option<Expr>,
     pub span: Span,
+}
+
+/// When a trigger runs relative to the write that fires it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+    After,
+    /// On a view: the body runs in place of the write.
+    InsteadOf,
+}
+
+impl TriggerTiming {
+    pub fn text(self) -> &'static str {
+        match self {
+            TriggerTiming::Before => "before",
+            TriggerTiming::After => "after",
+            TriggerTiming::InsteadOf => "instead of",
+        }
+    }
+}
+
+/// The write that fires a trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl TriggerEvent {
+    pub fn text(self) -> &'static str {
+        match self {
+            TriggerEvent::Insert => "insert",
+            TriggerEvent::Update => "update",
+            TriggerEvent::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTrigger {
+    /// The database: `Music` in `Music.create trigger …`.
+    pub db: Expr,
+    pub name: Ident,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    /// `update of (a, b)`: only updates that set one of these columns fire the trigger.
+    pub of: Vec<Ident>,
+    /// The table (or, for `instead of`, the view) the trigger is on.
+    pub target: Ident,
+    pub when: Option<Expr>,
+    /// The fired statements of the body, each with its `!`.
+    pub body: Vec<(Expr, Span)>,
+    /// `create trigger name … on Target`, for messages.
+    pub head_span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

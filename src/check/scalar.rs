@@ -69,6 +69,8 @@ impl<'p> Checker<'p, '_> {
             | ExprKind::Call { .. }
             | ExprKind::Paren(_)
             | ExprKind::CreateTable(_)
+            | ExprKind::CreateTrigger(_)
+            | ExprKind::DropTrigger { .. }
             | ExprKind::AddColumn { .. }
             | ExprKind::Error => match self.expr(e, row) {
                 Val::Scalar(t) => Some(t),
