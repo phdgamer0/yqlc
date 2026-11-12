@@ -29,7 +29,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0304" => "A query has no `.where(...)`, so it touches every row. Say so explicitly:\n\n    Music.Track.all_rows().select(.Name)!;\n\nThis prevents accidents like deleting a whole table.",
         "E0305" => "A query has no `.select(...)`, so it returns every column. Say so explicitly:\n\n    Music.Track.where(.TrackId == 1).all_cols()!;\n\nor list the columns you need with `.select(.A, .B)`.",
         "E0306" => "A safety marker is redundant: `.all_rows()` with a `.where(...)`, or `.all_cols()` with a `.select(...)`. Remove it.",
-        "E0308" => "A method or function was called with the wrong number of arguments.",
+        "E0308" => "A method or function was called with the wrong arguments: too few or too many, an unknown or repeated `name: value` argument, a positional argument after a named one, or a named argument where none are allowed.\n\nNamed arguments work in calls of your own fns (`f(id: 5, name: \"x\")`, in any order, after the positional ones) and in `.over(partition_by: …, order_by: …)`. Built-in functions and methods take positional arguments.",
         "E0309" => "`.all_rows()` must be called directly on the table:\n\n    Music.Track.all_rows().order_by(.Name).select(.Name)!;",
         "E0310" => "Query methods are in the wrong order.\n\nYQL requires methods in execution order: filters (`where`) first, then ordering, then row limits (`limit`, `offset`, `first`). Projection (`select`/`all_cols`) may come anywhere after the filters.",
         "E0311" => "A query method is applied twice. Combine the calls, e.g. `.order_by(.A, .B)`.",

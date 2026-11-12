@@ -125,6 +125,8 @@ pub struct LocalDef {
     pub value: Expr,
     /// `let`: a named query, emitted as a CTE of the statement the fn produces.
     pub is_let: bool,
+    /// `let rec`: a recursive CTE, `base.union_all(step)`.
+    pub rec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
