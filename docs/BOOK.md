@@ -3679,6 +3679,14 @@ checked; a row the bare test drops is one the check would have rejected anyway. 
 in filters (`where`, join conditions, grouped `where`), never in an output or under `!`, where it
 could hide a bad value. The `non_sargable` lint reports filters that still cannot use an index.
 
+The bare test decides on the stored value, so a row whose value is invalid can be dropped before
+its check runs. Usually that changes nothing: a row with `CustomerId = 'x'` is not customer 5. But
+under a negation it can change an answer instead of failing: in
+`!M.R.where(.k == 3).exists()`, a row with `k = 'x'` counts as "no match". If bad data must
+**always** fail the statement, write `#guards loud;` at the top of the file. yqlc then reads every
+checked value through its check, and prints a note that filters on those columns can no longer
+use an index and may be much slower. `#guards silent;` is the default.
+
 **Turning the column checks off.** When you know that the data has its declared types, because
 only your own application writes it, or because you have checked it, say so with
 `#allow(unenforced_types, "<why>")`. Like any `#allow`, it applies to the next item, or to the

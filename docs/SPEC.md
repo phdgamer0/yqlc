@@ -1321,6 +1321,14 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   In an output or under `NOT` there are no prefilters: there, P could turn a guard failure into a
   value computed from invalid data. The `non_sargable` lint (§13.3) reports the comparisons that
   still cannot use an index.
+- **`#guards silent;` / `#guards loud;`** (file-wide, at most once, E0338; default `silent`). A
+  prefilter decides on the stored value: a row whose invalid value fails P is dropped without its
+  guard running. In a subquery under `!` (`!q.exists()`, `!x.in(q)`), an aggregate or an outer
+  join, that dropped row can change the answer instead of failing the statement. `#guards loud;`
+  emits no prefilter on a guarded value anywhere, so every invalid value a filter reads fails the
+  statement; prefilters on unguarded columns (`??` on a trusted column) stay. It is reported with an
+  `info[guards]` note: filters on checked columns can then not use an index, so they may be much
+  slower.
 - Joins inferred from foreign keys read their columns like any other read (guarded when unenforced).
 - Like every lint attribute, `#allow(unenforced_types, …)` written on an `alias`, `let` or template
   fn applies to the code of that item wherever it is used.

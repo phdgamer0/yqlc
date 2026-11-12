@@ -455,6 +455,20 @@ impl<'a> Parser<'a> {
                 self.expect_semi()?;
                 Ok(Some(ItemKind::Impact { on }))
             }
+            "guards" => {
+                let v = self.ident("`silent` or `loud`")?;
+                let loud = match v.name.as_str() {
+                    "silent" => false,
+                    "loud" => true,
+                    _ => {
+                        self.err(Diagnostic::error("E0101", format!("expected `silent` or `loud`, found `{}`", v.name)).primary(v.span, "expected `silent` or `loud`"));
+                        return Err(Reported);
+                    }
+                };
+                let span = name.span.start..v.span.end;
+                self.expect_semi()?;
+                Ok(Some(ItemKind::Guards { loud, span }))
+            }
             "pedantic" if self.at(T::Semicolon) => {
                 self.bump();
                 Ok(Some(ItemKind::Pedantic))

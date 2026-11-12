@@ -247,11 +247,15 @@ pub struct Checked {
     pub pedantic: bool,
     /// Lints that apply only if their table is large, decided once its size is known.
     pub size_lints: Vec<SizeLint>,
+    /// `#guards loud;`
+    pub loud_guards: bool,
 }
 
 pub struct Checker<'p, 'l> {
     /// Lints waiting for the size of their table (`lints::SizeLint`).
     pending_size: Vec<SizeLint>,
+    /// `#guards silent;` / `#guards loud;`, if given.
+    guards: Option<bool>,
     src: &'p str,
     loader: &'l dyn SchemaLoader,
     dbs: HashMap<String, DbEntry>,
@@ -425,6 +429,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             failed_tables: Vec::new(),
             history: Vec::new(),
             pending_size: Vec::new(),
+            guards: None,
         }
     }
 
@@ -552,6 +557,20 @@ impl<'p, 'l> Checker<'p, 'l> {
                     }
                     self.impact = Some(*on);
                 }
+                ItemKind::Guards { loud, span } => {
+                    if self.guards.is_some() {
+                        self.emit(Diagnostic::error("E0338", "`#guards` is set more than once").primary(item.span.clone(), "second `#guards`").help("keep one `#guards silent;` or `#guards loud;`"));
+                    }
+                    self.guards = Some(*loud);
+                    if *loud {
+                        self.emit(
+                            Diagnostic::named(crate::diag::Severity::Info, "guards", "loud guards: an invalid stored value always fails the statement")
+                                .primary(span.clone(), "set here, for the whole file")
+                                .note("filters can no longer test a checked column's stored value first, so SQLite cannot use an index on it: queries that filter on such columns may be much slower")
+                                .help("`#allow(unenforced_types, \"<why>\")` on trusted data, or `#guards silent;` (the default), keeps the index searches"),
+                        );
+                    }
+                }
                 ItemKind::Pedantic => self.pedantic = true,
                 ItemKind::Bare { expr } => self.bare(expr),
                 // replaced by the imported definitions before checking
@@ -658,7 +677,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         unused.sort_by_key(|(s, _)| *s);
         self.diags.extend(unused.into_iter().map(|(_, d)| d));
         let dbs = self.db_order.iter().map(|n| (n.clone(), self.dbs[n].dialect.clone(), self.dbs[n].conn.clone())).collect();
-        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, size_lints: self.pending_size }
+        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, size_lints: self.pending_size, loud_guards: self.guards == Some(true) }
     }
 
     fn lint_attrs(&mut self, item: usize, attrs: &[LintAttr]) {
