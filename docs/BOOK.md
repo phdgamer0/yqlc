@@ -1532,8 +1532,10 @@ Music.Track.where(.TrackId < 6).select(.Name, .Name.len() as chars).order_by(.ch
 SELECT "Track"."Name", length("Track"."Name") AS "chars" FROM "Track" WHERE "Track"."TrackId" < 6 ORDER BY length("Track"."Name") DESC, "Track"."Name";
 ```
 
-When the table has a column of the same name, `.name` still means the table's column. In a
-join, where a bare `.name` is otherwise ambiguous (§10.2), it means the output column.
+When the table has a column of the same name and the output is something else
+(`.select(.Milliseconds as Bytes).order_by(.Bytes)`), the name is ambiguous (E0324): give the
+output another name, or order before the `.select` to use the table's column. In a join, where a
+bare `.name` is otherwise ambiguous (§10.2), it means the output column.
 
 ### 9.5 Limits
 

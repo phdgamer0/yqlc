@@ -178,11 +178,19 @@ struct Row {
     no_window: Option<&'static str>,
     /// Output columns visible to a `.where` after `.group_by` (HAVING).
     outputs: Vec<OutCol>,
-    /// Output columns of the `.select(...)` before an `.order_by(...)`: a bare `.name` that is not
-    /// a column of the (single) table names one of them.
+    /// Output columns of the `.select(...)` before an `.order_by(...)`: a bare `.name` may name
+    /// one of them. A name that is also a different column of the (single) table is ambiguous.
     selected: Vec<OutCol>,
+    /// Names in `selected` for which the table's column is not an option (after `.group_by`,
+    /// a column that is not a key), so the output column is meant.
+    selected_only: Vec<String>,
     /// The query's database.
     db: String,
+}
+
+/// Where the output column `name` of `row.selected` is written.
+fn t_span(row: &Row, name: &str) -> Span {
+    row.selected.iter().find(|o| o.name == name).map(|o| o.expr.span.clone()).unwrap_or(0..0)
 }
 
 /// A parameter type: a value, or a query over one table.
@@ -290,6 +298,8 @@ pub struct Checker<'p, 'l> {
     outer_hits: usize,
     /// The `let rec` whose recursive step is being checked.
     rec_step: Option<String>,
+    /// How many enclosing rows there were when the step's check began: more means a subquery.
+    rec_outer: usize,
     /// Names that a statement used but could not find.
     unresolved: std::collections::HashSet<String>,
     /// Parameters and local aliases of the fn being checked or expanded.
@@ -406,6 +416,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             value_db: None,
             unresolved: std::collections::HashSet::new(),
             rec_step: None,
+            rec_outer: 0,
             locals: HashMap::new(),
             local_alias_limit: usize::MAX,
             diags: Vec::new(),
@@ -1167,7 +1178,9 @@ impl<'p, 'l> Checker<'p, 'l> {
         let saved_visible = self.visible;
         self.visible = index + 1;
         let saved_rec = self.rec_step.replace(name.name.clone());
+        let saved_depth = std::mem::replace(&mut self.rec_outer, self.outer.len());
         let step_checked = self.cte_body(step_expr);
+        self.rec_outer = saved_depth;
         self.rec_step = saved_rec;
         self.visible = saved_visible;
         let self_refs = self.used_ctes.iter().filter(|n| **n == name.name).count();
@@ -1282,7 +1295,10 @@ impl<'p, 'l> Checker<'p, 'l> {
         let saved_outer = std::mem::replace(&mut self.outer_visible, self.outer.len());
         let saved_used = std::mem::take(&mut self.used_ctes);
         let saved_rec = self.rec_step.replace(key.clone());
+        // the caller's row is on `outer` (for its aliases): only rows above it mean a subquery
+        let saved_depth = std::mem::replace(&mut self.rec_outer, self.outer.len());
         let step = self.cte_body(step_expr);
+        self.rec_outer = saved_depth;
         self.rec_step = saved_rec;
         let used = std::mem::replace(&mut self.used_ctes, saved_used);
         self.local_alias_limit = saved_limit;
@@ -2097,7 +2113,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         self.poisoned_use = true;
                         return Val::Error;
                     };
-                    if self.rec_step.as_deref() == Some(key.as_str()) && (row.is_some() || !self.outer.is_empty()) {
+                    if self.rec_step.as_deref() == Some(key.as_str()) && (row.is_some() || self.outer.len() > self.rec_outer) {
                         self.emit(
                             Diagnostic::error("E0342", format!("the recursive step must read `{}` directly, not in a subquery", id.name))
                                 .primary(id.span.clone(), "used inside a subquery")
@@ -2238,7 +2254,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 );
                 return Val::Error;
             }
-            if self.rec_step.as_deref() == Some(id.name.as_str()) && (row.is_some() || !self.outer.is_empty()) {
+            if self.rec_step.as_deref() == Some(id.name.as_str()) && (row.is_some() || self.outer.len() > self.rec_outer) {
                 self.emit(
                     Diagnostic::error("E0342", format!("the recursive step must read `{}` directly, not in a subquery", id.name))
                         .primary(id.span.clone(), "used inside a subquery")
@@ -2419,11 +2435,22 @@ impl<'p, 'l> Checker<'p, 'l> {
         };
         if row.sources.len() == 1 {
             let src = row.sources[0].clone();
-            // the table's own column first, as before any `.select`
-            if src.table.column(&id.name).is_none()
-                && let Some(t) = selected(row)
-            {
-                return Some(t);
+            if let Some(t) = selected(row) {
+                let same = matches!(&t.unguarded().kind, TKind::Column { table, name } if *name == id.name && *table == src.alias);
+                if src.table.column(&id.name).is_none() || row.selected_only.contains(&id.name) {
+                    return Some(t);
+                }
+                if !same {
+                    // the reader of the result sees the output column; the table's column of that
+                    // name is something else. Neither reading is safe to pick silently.
+                    self.emit(
+                        Diagnostic::error("E0324", format!("`.{}` is both a column of `{}` and an output column", id.name, src.name))
+                            .primary(sp.clone(), "ambiguous")
+                            .secondary(t_span(row, &id.name), "the output column")
+                            .help("to order by the table's column, put `.order_by(...)` before `.select(...)`; to order by the output, give it another name with `as`"),
+                    );
+                    return None;
+                }
             }
             return self.source_column(&src, id, sp);
         }
