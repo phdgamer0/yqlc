@@ -137,6 +137,17 @@ pub fn expr(e: &TExpr) -> String {
             format!("EXISTS (SELECT 1 FROM ({}))", select_body(select, false))
         }
         TKind::Exists { select, .. } => format!("EXISTS ({})", select_body(select, false)),
+        TKind::Raw { parts, args } => {
+            let mut out = String::from("(");
+            for (i, p) in parts.iter().enumerate() {
+                out.push_str(p);
+                if let Some(a) = args.get(i) {
+                    let _ = write!(out, "({})", expr(a));
+                }
+            }
+            out.push(')');
+            out
+        }
         // the value carries no collation: SQLite compares it as BINARY whatever the column's
         TKind::Subquery { select, .. } => format!("({})", select_body(select, false)),
         TKind::InSubquery { expr: x, select, skip_nulls, .. } => {

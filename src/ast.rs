@@ -229,6 +229,8 @@ pub enum ExprKind {
     CreateTable(Box<CreateTable>),
     /// `table.add_column(name: T @attr = default)`
     AddColumn { recv: Box<Expr>, col: Box<ColumnDef>, call_span: Span },
+    /// `raw<T>("sql with {} slots", args…)`: the first argument must be a string literal.
+    Raw { ty: TypeExpr, args: Vec<Arg> },
     /// Placeholder after a syntax error.
     Error,
 }

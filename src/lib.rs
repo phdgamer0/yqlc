@@ -284,8 +284,9 @@ fn manifest_query(e: &ir::Export, kind: &str, sql: &str, result: &[ir::OutCol]) 
         .collect();
     let cols: Vec<String> = result.iter().map(|c| format!("{{\"name\":{},{}}}", json_str(&c.name), ty_json(&c.expr.ty))).collect();
     let doc = e.doc.as_deref().map(json_str).unwrap_or_else(|| "null".to_string());
+    let rtype = e.result_type.as_deref().map(|t| format!(",\"type\":{}", json_str(t))).unwrap_or_default();
     format!(
-        "{{\"name\":{},\"doc\":{doc},\"kind\":\"{kind}\",\"sql\":{},\"params\":[{}],\"columns\":[{}]}}",
+        "{{\"name\":{},\"doc\":{doc},\"kind\":\"{kind}\",\"sql\":{},\"params\":[{}],\"columns\":[{}]{rtype}}}",
         json_str(&e.name),
         json_str(sql),
         params.join(","),

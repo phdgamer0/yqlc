@@ -154,6 +154,8 @@ pub enum TKind {
     /// `x.in(q)`. `skip_nulls`: the subquery's column is nullable, so NULLs are filtered out and
     /// membership is a plain true/false.
     InSubquery { expr: Box<TExpr>, select: Box<Select>, skip_nulls: bool, correlated: bool },
+    /// `raw<T>(...)`: SQL text around the slot values (`parts` has one more element than `args`).
+    Raw { parts: Vec<String>, args: Vec<TExpr> },
     /// A query used as a value: one column, at most one row (none gives NULL).
     Subquery { select: Box<Select>, correlated: bool },
     /// A parameter of an exported fn, bound at run time. `index` is 0-based.
@@ -350,6 +352,8 @@ pub struct Export {
     pub name: String,
     pub doc: Option<String>,
     pub params: Vec<ExportParam>,
+    /// The record type named by the return annotation (`-> TrackAlbum`), for the manifest.
+    pub result_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -666,7 +670,7 @@ impl TExpr {
             TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => vec![expr],
             TKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
             TKind::StrMatch { expr, pat, .. } => vec![expr, pat],
-            TKind::Func { args, .. } => args.iter().collect(),
+            TKind::Func { args, .. } | TKind::Raw { args, .. } => args.iter().collect(),
             TKind::InList { expr, items } => std::iter::once(&**expr).chain(items.iter()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
@@ -684,7 +688,7 @@ impl TExpr {
             TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => vec![expr],
             TKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
             TKind::StrMatch { expr, pat, .. } => vec![expr, pat],
-            TKind::Func { args, .. } => args.iter_mut().collect(),
+            TKind::Func { args, .. } | TKind::Raw { args, .. } => args.iter_mut().collect(),
             TKind::InList { expr, items } => std::iter::once(&mut **expr).chain(items.iter_mut()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
@@ -746,7 +750,7 @@ impl TExpr {
                 expr.rename_alias(from, to);
                 pat.rename_alias(from, to);
             }
-            TKind::Func { args, .. } => args.iter_mut().for_each(|a| a.rename_alias(from, to)),
+            TKind::Func { args, .. } | TKind::Raw { args, .. } => args.iter_mut().for_each(|a| a.rename_alias(from, to)),
             TKind::InList { expr, items } => {
                 expr.rename_alias(from, to);
                 items.iter_mut().for_each(|a| a.rename_alias(from, to));
@@ -810,7 +814,7 @@ impl TExpr {
 
     /// Whether the value depends on the current row.
     pub fn has_column(&self) -> bool {
-        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. } | TKind::Subquery { correlated: true, .. })
+        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. } | TKind::Subquery { correlated: true, .. } | TKind::Raw { .. })
             || self.children().iter().any(|c| c.has_column())
     }
 
@@ -844,6 +848,8 @@ impl TExpr {
             }
             // subqueries are never treated as equal (conservative for grouping, de-duplication, tautologies)
             (TKind::Exists { .. } | TKind::InSubquery { .. } | TKind::Subquery { .. }, _) => false,
+            // raw SQL may be nondeterministic (`random()`)
+            (TKind::Raw { .. }, _) => false,
             (a, b) if self.children().is_empty() && other.children().is_empty() => a == b,
             _ => false,
         };

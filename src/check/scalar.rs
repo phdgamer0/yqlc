@@ -49,6 +49,7 @@ impl<'p> Checker<'p, '_> {
                 );
                 None
             }
+            ExprKind::Raw { ty, args } => self.raw(ty, args, sp, row),
             ExprKind::If { branches, otherwise } => self.if_expr(branches, otherwise, sp, row),
             ExprKind::Match { scrutinee, arms } => self.match_expr(scrutinee, arms, sp, row),
             ExprKind::Record(_) => {
@@ -928,6 +929,58 @@ impl<'p> Checker<'p, '_> {
         Some(texpr(TKind::Subquery { select: Box::new(sel), correlated }, ty, sp))
     }
 
+    /// `raw<T>("sql {}", args…)`: SQL that yqlc does not check. The text must be a string literal
+    /// that is one expression on its own; values enter only through `{}` slots. The result is
+    /// checked at run time to be a `T`, like any value the database does not enforce.
+    fn raw(&mut self, ty: &TypeExpr, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
+        let ty = match self.resolve_type(ty)? {
+            PType::Value(t) => t,
+            _ => {
+                self.emit(Diagnostic::error("E0208", "`raw<T>` produces a value").primary(ty.span.clone(), "a query type"));
+                return None;
+            }
+        };
+        let Some(first) = args.first() else {
+            self.emit(Diagnostic::error("E0308", "`raw<T>(...)` needs the SQL text").primary(sp, "e.g. `raw<f64>(\"random()\")`"));
+            return None;
+        };
+        let ExprKind::Str(text) = &first.expr.kind else {
+            self.emit(
+                Diagnostic::error("E0357", "the SQL of `raw<T>(...)` must be a string literal")
+                    .primary(first.expr.span.clone(), "not a literal")
+                    .note("text built at run time could carry SQL injection")
+                    .help("write the SQL as a literal and pass values through `{}` slots: `raw<bool>(\"{} > 0\", x)`"),
+            );
+            return None;
+        };
+        let parts = match raw_parts(text) {
+            Ok(p) => p,
+            Err(why) => {
+                self.emit(Diagnostic::error("E0357", "invalid `raw<T>(...)` SQL").primary(first.expr.span.clone(), why).note("the text must be one SQL expression; values go through `{}` slots"));
+                return None;
+            }
+        };
+        if parts.len() != args.len() {
+            self.emit(
+                Diagnostic::error("E0308", format!("the SQL has {} slot{} but {} value{} given", parts.len() - 1, if parts.len() == 2 { "" } else { "s" }, args.len() - 1, if args.len() == 2 { " was" } else { "s were" }))
+                    .primary(sp, "each `{}` takes one value"),
+            );
+            return None;
+        }
+        let mut vals = Vec::new();
+        for a in &args[1..] {
+            vals.push(self.scalar(&a.expr, row)?);
+        }
+        self.emit(Diagnostic::lint(Lint::RawSql, "`raw<T>(...)` is SQL that yqlc does not check").primary(sp.clone(), "unchecked SQL").note(format!("its result is checked at run time to be `{ty}`")));
+        let raw = texpr(TKind::Raw { parts, args: vals }, ty.clone(), sp.clone());
+        let check = match Check::for_type(&ty.base) {
+            Some(c) => c,
+            None if !ty.nullable => Check::NotNull,
+            None => return Some(raw),
+        };
+        Some(texpr(TKind::guard(raw, check, format!("raw SQL returned a value that is not {ty}"), None), ty, sp))
+    }
+
     /// `x.in(query)`: membership in the single column of a subquery.
     fn in_subquery(&mut self, t: TExpr, arg: &'p Expr, sp: Span, row: Option<&Row>) -> Option<TExpr> {
         let before = self.outer_hits;
@@ -1385,3 +1438,90 @@ pub fn like_pattern_error(p: &str) -> Option<String> {
     None
 }
 
+
+/// The SQL text of `raw<T>(...)` split at its `{}` slots (`{{` and `}}` are literal braces). The
+/// text must stay one expression: no `;`, comments or parameter markers, balanced parentheses
+/// and quotes, and no aggregate, window function or `select`, which would change the shape of
+/// the query around it without the checker knowing.
+pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
+    const SHAPE: &[&str] = &[
+        "count", "sum", "avg", "min", "max", "total", "group_concat", "string_agg", "json_group_array", "json_group_object", "over", "select", "row_number", "rank",
+        "dense_rank", "ntile", "lag", "lead", "first_value", "last_value", "nth_value", "percent_rank", "cume_dist",
+    ];
+    let mut parts = vec![String::new()];
+    let mut depth = 0usize;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let cur = parts.last_mut().expect("one part");
+                cur.push(c);
+                loop {
+                    match it.next() {
+                        Some(x) if x == close => {
+                            cur.push(x);
+                            // a doubled quote is an escaped quote
+                            if close != ']' && it.peek() == Some(&close) {
+                                cur.push(it.next().expect("peeked"));
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(x) => cur.push(x),
+                        None => return Err(format!("unclosed `{c}`")),
+                    }
+                }
+            }
+            '{' if it.peek() == Some(&'{') => {
+                it.next();
+                parts.last_mut().expect("one part").push('{');
+            }
+            '}' if it.peek() == Some(&'}') => {
+                it.next();
+                parts.last_mut().expect("one part").push('}');
+            }
+            '{' if it.peek() == Some(&'}') => {
+                it.next();
+                parts.push(String::new());
+            }
+            '{' | '}' => return Err("a lone brace; write `{}` for a slot, `{{` or `}}` for a brace".into()),
+            ';' => return Err("`;` would end the statement".into()),
+            '-' if it.peek() == Some(&'-') => return Err("comments are not allowed".into()),
+            '/' if it.peek() == Some(&'*') => return Err("comments are not allowed".into()),
+            '?' | ':' | '@' | '$' => return Err(format!("`{c}` would be a parameter; pass values through `{{}}` slots")),
+            '(' => {
+                depth += 1;
+                parts.last_mut().expect("one part").push(c);
+            }
+            ')' => {
+                depth = depth.checked_sub(1).ok_or("unbalanced `)`")?;
+                parts.last_mut().expect("one part").push(c);
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let mut word = String::from(c);
+                while let Some(&n) = it.peek() {
+                    if n.is_ascii_alphanumeric() || n == '_' || n == '$' {
+                        word.push(n);
+                        it.next();
+                    }
+                    else {
+                        break;
+                    }
+                }
+                if SHAPE.contains(&word.to_ascii_lowercase().as_str()) {
+                    return Err(format!("`{word}` is not allowed in raw SQL; use the YQL form and pass its value through a `{{}}` slot"));
+                }
+                parts.last_mut().expect("one part").push_str(&word);
+            }
+            c => parts.last_mut().expect("one part").push(c),
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced `(`".into());
+    }
+    if parts.iter().all(|p| p.trim().is_empty()) && parts.len() == 1 {
+        return Err("empty SQL".into());
+    }
+    Ok(parts)
+}

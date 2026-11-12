@@ -744,9 +744,13 @@ impl<'a> Parser<'a> {
                 self.lambda(start, vec![p])
             }
             T::Identifier if v == "raw" && self.peek_at(1).token_type == T::Lt => {
-                let s = t.span.clone();
-                self.unsupported(s, "`raw<T>(...)`");
-                Err(Reported)
+                let start = t.span.start;
+                self.bump();
+                self.bump();
+                let ty = self.ty()?;
+                self.expect(T::Gt, "`>` closing the type")?;
+                let args = self.args(false)?;
+                Ok(Expr { kind: ExprKind::Raw { ty, args }, span: start..self.prev_end() })
             }
             T::Identifier => {
                 let name = Ident { name: v, span: t.span.clone() };
