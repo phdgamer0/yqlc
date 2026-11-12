@@ -62,6 +62,9 @@ pub enum ItemKind {
     Threshold { level: Ident, metric: Ident, value: String, value_span: Span },
     /// `#impact on;` / `#impact off;`
     Impact { on: bool },
+    /// `#guards silent;` / `#guards loud;`: whether filters may test a checked column's bare value
+    /// first (so SQLite can use an index), or always read it through its run-time check.
+    Guards { loud: bool, span: Span },
     /// `#pedantic;`: enables the pedantic lint group for this file.
     Pedantic,
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
@@ -180,6 +183,17 @@ impl BinOp {
 
     pub fn is_comparison(self) -> bool {
         matches!(self, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte)
+    }
+
+    /// The comparison with its operands swapped (`a < b` is `b > a`); other operators unchanged.
+    pub fn flipped(self) -> BinOp {
+        match self {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Lte => BinOp::Gte,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Gte => BinOp::Lte,
+            o => o,
+        }
     }
 }
 

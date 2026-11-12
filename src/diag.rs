@@ -48,7 +48,6 @@ pub enum Lint {
     UnindexedJoin,
     LargeOffset,
     SelectWithoutLimit,
-    NotInNullable,
     FloatEquality,
     FloatMoney,
     DistinctAfterJoin,
@@ -59,6 +58,9 @@ pub enum Lint {
     LikeParam,
     UselessDefault,
     UselessNullCheck,
+    UselessOuterJoin,
+    UnusedJoin,
+    UnusedLetColumn,
     InexactDecimal,
     AsciiCaseMapping,
     PlaintextSecret,
@@ -100,7 +102,6 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::UnindexedJoin,
     Lint::LargeOffset,
     Lint::SelectWithoutLimit,
-    Lint::NotInNullable,
     Lint::FloatEquality,
     Lint::FloatMoney,
     Lint::DistinctAfterJoin,
@@ -111,6 +112,9 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::LikeParam,
     Lint::UselessDefault,
     Lint::UselessNullCheck,
+    Lint::UselessOuterJoin,
+    Lint::UnusedJoin,
+    Lint::UnusedLetColumn,
     Lint::InexactDecimal,
     Lint::AsciiCaseMapping,
     Lint::PlaintextSecret,
@@ -145,7 +149,6 @@ impl Lint {
             Lint::UnindexedJoin => "unindexed_join",
             Lint::LargeOffset => "large_offset",
             Lint::SelectWithoutLimit => "select_without_limit",
-            Lint::NotInNullable => "not_in_nullable",
             Lint::FloatEquality => "float_equality",
             Lint::FloatMoney => "float_money",
             Lint::DistinctAfterJoin => "distinct_after_join",
@@ -156,6 +159,9 @@ impl Lint {
             Lint::LikeParam => "like_param",
             Lint::UselessDefault => "useless_default",
             Lint::UselessNullCheck => "useless_null_check",
+            Lint::UselessOuterJoin => "useless_outer_join",
+            Lint::UnusedJoin => "unused_join",
+            Lint::UnusedLetColumn => "unused_let_column",
             Lint::InexactDecimal => "inexact_decimal",
             Lint::AsciiCaseMapping => "ascii_case_mapping",
             Lint::PlaintextSecret => "plaintext_secret",
@@ -191,7 +197,6 @@ impl Lint {
             Lint::UnindexedJoin => "a join key with no index on either side",
             Lint::LargeOffset => "`.offset(n)` with a literal n > 1000; keyset pagination (`.where(.Id > last)`) is faster",
             Lint::SelectWithoutLimit => "an `.all_rows()` select without `.limit` on a large table",
-            Lint::NotInNullable => "`!x.in(subquery)` where the subquery column is nullable: if any NULL is present, nothing matches",
             Lint::FloatEquality => "`==` / `!=` on `f64` values, which are rarely exactly equal; compare with a tolerance or use `Decimal`",
             Lint::FloatMoney => "`f64` columns or casts named like `price`, `amount`, `total`, `cost` or `balance`; use `Decimal`",
             Lint::DistinctAfterJoin => "`.distinct()` on a joined query, which often hides a wrong join",
@@ -202,6 +207,9 @@ impl Lint {
             Lint::LikeParam => "`.like(param)`, where the caller controls the wildcards",
             Lint::UselessDefault => "`x ?? d` where `x` is never NULL",
             Lint::UselessNullCheck => "`.is_null()` / `.is_some()` on a value that is never NULL",
+            Lint::UselessOuterJoin => "an outer join that keeps no row without a match: a NOT NULL foreign key guarantees one, or a filter drops the others",
+            Lint::UnusedJoin => "a joined table that nothing reads outside its join condition",
+            Lint::UnusedLetColumn => "a column of a `let` that no statement reads",
             Lint::InexactDecimal => "`Decimal` arithmetic involving a column on SQLite, which computes it in floating point (0.1 + 0.2 = 0.30000000000000004); constant arithmetic is computed exactly by yqlc",
             Lint::AsciiCaseMapping => "`.lower()` / `.upper()` on SQLite, which only change ASCII letters (`\"É\".lower()` stays `É`)",
             Lint::PlaintextSecret => "writing a literal or parameter into a column named like `password`, `secret`, `token` or `api_key`; store a hash instead",
@@ -228,35 +236,13 @@ impl Lint {
         }
     }
 
-    /// Lints of the catalogue that are accepted in attributes but do not fire yet.
-    pub fn planned(self) -> bool {
-        matches!(
-            self,
-            Lint::NonSargable
-                | Lint::LeadingWildcard
-                | Lint::UnindexedFilter
-                | Lint::UnindexedJoin
-                | Lint::LargeOffset
-                | Lint::SelectWithoutLimit
-                | Lint::NotInNullable
-                | Lint::FloatMoney
-                | Lint::DistinctAfterJoin
-                | Lint::OrderByInSubquery
-                | Lint::Tautology
-                | Lint::MagicNumber
-                | Lint::LongChain
-                | Lint::MixedLogic
-                | Lint::ImplicitOrder
-        )
-    }
-
     pub fn from_name(s: &str) -> Option<Lint> {
         ALL_LINTS.iter().copied().find(|l| l.name() == s)
     }
 
     pub fn default_level(self) -> Level {
         match self {
-            Lint::NotInNullable | Lint::PlaintextSecret | Lint::CrossJoin | Lint::ShadowedBuiltin => Level::Deny,
+            Lint::PlaintextSecret | Lint::CrossJoin | Lint::ShadowedBuiltin => Level::Deny,
             Lint::MagicNumber | Lint::MissingDoc | Lint::LongChain | Lint::MixedLogic | Lint::ImplicitOrder | Lint::UnenforcedTypes => Level::Pedantic,
             _ => Level::Warn,
         }

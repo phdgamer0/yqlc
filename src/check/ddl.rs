@@ -355,6 +355,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(Diagnostic::error("E0347", "a `String<0>` column can only hold empty strings").primary(def.ty.span.clone(), "length 0"));
             ok = false;
         }
+        if ty.base == Base::F64 {
+            self.lint_float_money(&def.name.name, def.name.span.clone(), "the column holds");
+        }
         let mut spec = ColumnSpec { name: def.name.name.clone(), ty: ty.clone(), pk: false, auto: false, unique: false, default: None, refs: None };
         let mut seen: Vec<&str> = Vec::new();
         for a in &def.attrs {

@@ -16,7 +16,7 @@ fn copy(name: &str) -> String {
 }
 
 fn comp_in(dir: &Path, db: &str, body: &str, opt: u8) -> Compiled {
-    let src = format!("#M = sqlite(\"{db}\");\n#allow(unenforced_types, \"Chinook matches its types\");\n{body}\n");
+    let src = format!("#M = sqlite(\"{db}\"); #allow(unused_join, \"not what these tests are about\"); #allow(unused_let_column, \"not what these tests are about\"); #allow(useless_outer_join, \"not what these tests are about\");\n#allow(unenforced_types, \"Chinook matches its types\");\n{body}\n");
     compile(&src, "t.yql", &FsLoader { base_dir: dir.to_path_buf() }, &Options { opt_level: opt, ..Options::default() })
 }
 

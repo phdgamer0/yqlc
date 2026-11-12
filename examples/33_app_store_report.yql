@@ -9,10 +9,7 @@ let sales = Music.InvoiceLine.all_rows()
   .join(Music.Invoice)
   .join(Music.Track)
   .select(
-    .InvoiceLine.InvoiceLineId,
     .Invoice.CustomerId,
-    .Invoice.BillingCountry,
-    .Invoice.InvoiceDate,
     .Track.TrackId,
     .Track.GenreId,
     .InvoiceLine.Quantity,
