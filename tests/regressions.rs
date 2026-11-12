@@ -76,7 +76,7 @@ fn deepest_allowed_expression_compiles_on_a_normal_stack() {
         .spawn(|| {
             let n = yqlc::parser::MAX_DEPTH - 10;
             let long = vec![".TrackId"; n].join(" + ");
-            sql(&format!("M.Track.where({long} > 0).select(.Name)!;"))
+            sql(&format!("#allow(non_sargable, \"t\")\nM.Track.where({long} > 0).select(.Name)!;"))
         })
         .unwrap();
     assert!(h.join().unwrap().contains("WHERE"));

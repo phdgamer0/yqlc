@@ -181,7 +181,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Binary { op, lhs, rhs } => binary(*op, lhs, rhs),
         TKind::IsNull { expr: x, negated } => format!("{} IS {}NULL", operand(x), if *negated { "NOT " } else { "" }),
         TKind::StrMatch { kind, expr: x, pat } => str_match(*kind, x, pat),
-        TKind::Like { expr: x, pattern } => format!("{} GLOB {}", operand(x), quote_str(&like_to_glob(pattern))),
+        TKind::Like { expr: x, pattern } => glob(x, &like_to_glob(pattern)),
         // SQLite's one-argument trim only strips spaces; YQL trims all ASCII whitespace
         TKind::Func { func: Func::Trim, args } => format!("trim({}, char(32, 9, 10, 11, 12, 13))", expr(&args[0])),
         TKind::Func { func, args } => func_call(*func, args),
@@ -499,21 +499,6 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
 
 fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
     let (a, b) = if op.is_comparison() { (direct_operand(l), compared(l, r)) } else { (operand(l), operand(r)) };
-    // `guarded column = value`: SQLite can't use an index through the guard, so the bare column
-    // is compared too. A value of the wrong type never equals a valid one, so this filters
-    // nothing the guarded comparison would keep, and every row it keeps is still checked.
-    if op == BinOp::Eq {
-        let bare = |g: &TExpr| match &g.kind {
-            TKind::Guard { expr, how } if how.collate.is_some() && matches!(expr.kind, TKind::Column { .. }) => Some(operand(expr)),
-            _ => None,
-        };
-        if let Some(c) = bare(l).filter(|_| !r.has_column()) {
-            return format!("{c} = {} AND {a} = {b}", operand(r));
-        }
-        if let Some(c) = bare(r).filter(|_| !l.has_column()) {
-            return format!("{} = {c} AND {a} = {b}", operand(l));
-        }
-    }
     match op {
         BinOp::Coalesce => format!("COALESCE({}, {})", expr(l), expr(r)),
         // floor division: truncate, then step down when the remainder's sign differs from the
@@ -531,26 +516,79 @@ fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
         // SQLite stores Decimal (NUMERIC) values as INTEGER when they are whole numbers, so
         // dividing two of them would truncate. Force real division.
         BinOp::Div if l.ty.base == Base::Decimal => format!("CAST({a} AS REAL) / {b}"),
-        _ => {
-            let sym = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Mod => "%",
-                BinOp::Concat => "||",
-                BinOp::Eq => "=",
-                BinOp::Neq => "<>",
-                BinOp::Lt => "<",
-                BinOp::Lte => "<=",
-                BinOp::Gt => ">",
-                BinOp::Gte => ">=",
-                BinOp::And => "AND",
-                BinOp::Or => "OR",
-                BinOp::Coalesce | BinOp::FloorDiv => unreachable!("handled above"),
-            };
-            format!("{a} {sym} {b}")
+        _ => format!("{a} {} {b}", op_sql(op)),
+    }
+}
+
+fn op_sql(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Concat => "||",
+        BinOp::Eq => "=",
+        BinOp::Neq => "<>",
+        BinOp::Lt => "<",
+        BinOp::Lte => "<=",
+        BinOp::Gt => ">",
+        BinOp::Gte => ">=",
+        BinOp::And => "AND",
+        BinOp::Or => "OR",
+        BinOp::Coalesce | BinOp::FloorDiv => unreachable!("not a plain SQL operator"),
+    }
+}
+
+/// Whether `d op r` is false, for literals `d` and `r` (the default of a `??` and the value it is
+/// compared with): then `(x ?? d) op r` holds only where `x` is not NULL. Text must differ under
+/// every collation (BINARY, NOCASE, RTRIM).
+pub fn default_never_matches(op: BinOp, d: &TExpr, r: &TExpr) -> bool {
+    match (&d.kind, &r.kind) {
+        (TKind::Int(x), TKind::Int(y)) => !crate::ir::compare(op, i128::from(*x), i128::from(*y)),
+        (TKind::Bool(x), TKind::Bool(y)) => !crate::ir::compare(op, i128::from(*x), i128::from(*y)),
+        (TKind::Str(x) | TKind::Date(x) | TKind::Time(x) | TKind::DateTime(x) | TKind::Uuid(x), TKind::Str(y) | TKind::Date(y) | TKind::Time(y) | TKind::DateTime(y) | TKind::Uuid(y)) => {
+            op == BinOp::Eq && !x.trim_end_matches(' ').eq_ignore_ascii_case(y.trim_end_matches(' '))
         }
+        _ => false,
+    }
+}
+
+/// For `l op r` that SQLite cannot answer with an index on the column inside `l`: a condition on
+/// the bare column that every row the comparison keeps also satisfies, which SQLite can search an
+/// index for. The comparison is still evaluated (`P AND l op r`), so the result, and every check
+/// a guard makes on the rows it keeps, are unchanged; since P is implied by the comparison, P AND
+/// the comparison is the comparison under SQL's three-valued logic too.
+///
+/// - `guarded column op r`: a valid value is the stored value itself, compared the same way (the
+///   guard states the column's own collation), so `column op r` holds whenever the guarded
+///   comparison does.
+/// - `(column ?? d) op r` on integers (and `==` on text, which is never weaker under the column's
+///   collation than under BINARY): if the comparison holds, either the column is NULL and `d op r`,
+///   or `column op r`. When `d op r` is known to be false (literals), that is `column op r`;
+///   otherwise `(column op r OR column IS NULL)`, which SQLite answers with two index searches.
+pub fn index_prefilter(op: BinOp, l: &TExpr, r: &TExpr) -> Option<String> {
+    // `r` may read other tables (a join, or the outer row of a correlated subquery): for each
+    // row of those, it is a constant SQLite can search the column's index for
+    let other = |e: &TExpr, alias: &str| !crate::optimizer::mentions(e, alias) && !e.has_agg() && !e.has_window() && !matches!(e.kind, TKind::Raw { .. });
+    if !matches!(op, BinOp::Eq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte) {
+        return None;
+    }
+    let sym = op_sql(op);
+    match &l.kind {
+        TKind::Guard { expr: c, how } if how.collate.is_some() && matches!(&c.kind, TKind::Column { table, .. } if other(r, table)) => Some(format!("{} {sym} {}", operand(c), operand(r))),
+        TKind::Binary { op: BinOp::Coalesce, lhs, rhs: d } if matches!(&lhs.unguarded().kind, TKind::Column { table, .. } if other(r, table)) && !d.has_column() && !d.has_agg() && !d.has_window() => {
+            let c = operand(lhs.unguarded());
+            let base = &lhs.ty.base;
+            let text = matches!(base, Base::Str(_) | Base::Date | Base::Time | Base::DateTime | Base::Uuid);
+            if !(base.is_integer() || *base == Base::Bool || (text && op == BinOp::Eq)) {
+                return None;
+            }
+            let never = default_never_matches(op, d, r);
+            let rs = operand(r);
+            Some(if never { format!("{c} {sym} {rs}") } else { format!("({c} {sym} {rs} OR {c} IS NULL)") })
+        }
+        _ => None,
     }
 }
 
@@ -576,6 +614,67 @@ fn like_dynamic(x: &TExpr, pat: &TExpr) -> String {
     format!("{} GLOB (SELECT CASE WHEN instr(p, '\\') = 0 THEN {glob} ELSE {err} END FROM (SELECT {escaped} AS p))", operand(x))
 }
 
+/// The bare column inside a guard that states the column's collation: a valid value is the stored
+/// value itself, compared the same way, so a test on the bare column keeps every row the test on
+/// the guarded value keeps, and SQLite can search an index for it (see `index_prefilter`).
+fn guarded_column(x: &TExpr) -> Option<String> {
+    match &x.kind {
+        TKind::Guard { expr: c, how } if how.collate.is_some() && matches!(c.kind, TKind::Column { .. }) => Some(operand(c)),
+        _ => None,
+    }
+}
+
+fn glob(x: &TExpr, pattern: &str) -> String {
+    format!("{} GLOB {}", operand(x), quote_str(pattern))
+}
+
+/// The GLOB pattern of `.starts_with("literal")`, which SQLite can search an index for.
+fn prefix_glob(p: &str) -> String {
+    format!("{}*", like_to_glob(&p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")))
+}
+
+/// A filter condition (WHERE, ON, HAVING). Wherever a false result only drops the row (through
+/// `AND` and `OR`, which are monotone), a test SQLite cannot search an index for gets a
+/// `prefilter` on the bare column in front. A row the prefilter drops is one the test would have
+/// rejected, or one with an invalid stored value whose guard would have failed the statement;
+/// dropping that row reads nothing from it. Elsewhere (outputs, under `NOT`) a prefilter could
+/// turn such a failure into a value computed from invalid data, so there are none.
+fn cond(e: &TExpr) -> String {
+    match &e.kind {
+        TKind::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs } => format!("{} {} {}", cond_operand(lhs), op_sql(*op), cond_operand(rhs)),
+        _ => match prefilter(e) {
+            Some(p) => format!("{p} AND {}", operand(e)),
+            None => expr(e),
+        },
+    }
+}
+
+fn cond_operand(e: &TExpr) -> String {
+    let s = cond(e);
+    if needs_parens(e) || prefilter(e).is_some() { format!("({s})") } else { s }
+}
+
+/// A test on the bare column that every row passing `e` also passes (see `cond`).
+pub fn prefilter(e: &TExpr) -> Option<String> {
+    match &e.kind {
+        TKind::Binary { op, lhs, rhs } if op.is_comparison() => index_prefilter(*op, lhs, rhs).or_else(|| index_prefilter(op.flipped(), rhs, lhs)),
+        // a guarded column is NULL exactly when the column is
+        TKind::IsNull { expr: x, negated: false } if matches!(&x.kind, TKind::Guard { expr: c, .. } if matches!(c.kind, TKind::Column { .. })) => Some(format!("{} IS NULL", operand(x.unguarded()))),
+        TKind::InList { expr: x, items } if !items.iter().any(|i| i.has_column() || i.has_agg() || i.has_window()) => {
+            guarded_column(x).map(|c| format!("{c} IN ({})", items.iter().map(operand).collect::<Vec<_>>().join(", ")))
+        }
+        TKind::Between { expr: x, lo, hi } if !lo.has_column() && !hi.has_column() && !lo.has_agg() && !hi.has_agg() => {
+            guarded_column(x).map(|c| format!("{c} BETWEEN {} AND {}", operand(lo), operand(hi)))
+        }
+        TKind::Like { expr: x, pattern } => guarded_column(x).map(|c| format!("{c} GLOB {}", quote_str(&like_to_glob(pattern)))),
+        TKind::StrMatch { kind: StrMatch::StartsWith, expr: x, pat } => match &pat.kind {
+            TKind::Str(p) if !p.is_empty() => guarded_column(x).map(|c| format!("{c} GLOB {}", quote_str(&prefix_glob(p)))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
     if kind == StrMatch::Like {
         return like_dynamic(x, pat);
@@ -589,7 +688,8 @@ fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
         let q = quote_str(p);
         return match kind {
             StrMatch::Contains => format!("instr({xs}, {q}) > 0"),
-            StrMatch::StartsWith => format!("substr({xs}, 1, {n}) = {q}"),
+            // GLOB with a literal prefix can search an index on the column
+            StrMatch::StartsWith => glob(x, &prefix_glob(p)),
             StrMatch::EndsWith | StrMatch::Like => format!("substr({xs}, -{n}) = {q}"),
         };
     }
@@ -614,7 +714,7 @@ fn source(f: &From) -> String {
 }
 
 fn conjunction(preds: &[TExpr]) -> String {
-    if preds.len() == 1 { expr(&preds[0]) } else { preds.iter().map(operand).collect::<Vec<_>>().join(" AND ") }
+    if preds.len() == 1 { cond(&preds[0]) } else { preds.iter().map(cond_operand).collect::<Vec<_>>().join(" AND ") }
 }
 
 /// A row count: a literal, or a parameter clamped at 0 (a negative LIMIT means "no limit" in
@@ -962,7 +1062,7 @@ fn select_core(s: &Select, force_where: bool, cols_override: Option<&str>) -> St
         };
         let _ = write!(out, " {kw} {}", source(&j.source));
         if let Some(on) = &j.on {
-            let _ = write!(out, " ON {}", expr(on));
+            let _ = write!(out, " ON {}", cond(on));
         }
     }
     if !s.wheres.is_empty() {

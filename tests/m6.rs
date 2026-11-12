@@ -12,7 +12,7 @@ fn chinook() -> String {
 }
 
 fn comp(body: &str, opt: u8) -> (Compiled, String) {
-    let src = format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"Chinook dates are canonical\");\n{body}\n", chinook());
+    let src = format!("#M = sqlite(\"{}\"); #allow(unused_join, \"not what these tests are about\"); #allow(unused_let_column, \"not what these tests are about\"); #allow(useless_outer_join, \"not what these tests are about\");\n#allow(unenforced_types, \"Chinook dates are canonical\");\n{body}\n", chinook());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, ..Options::default() });
     (c, src)
 }

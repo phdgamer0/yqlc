@@ -7,6 +7,7 @@
 //! - `funcs.rs`: date/time, math and window functions
 mod ddl;
 mod funcs;
+mod lints;
 mod query;
 mod scalar;
 
@@ -18,6 +19,7 @@ use crate::schema::{Schema, Table};
 use crate::types::{Base, Ty};
 use query::QState;
 use scalar::is_atomic_syntax;
+pub use lints::{LARGE_TABLE, SizeLint};
 pub use scalar::like_pattern_error;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -243,9 +245,13 @@ pub struct Checked {
     pub impact: Option<bool>,
     /// `#pedantic;` was given.
     pub pedantic: bool,
+    /// Lints that apply only if their table is large, decided once its size is known.
+    pub size_lints: Vec<SizeLint>,
 }
 
 pub struct Checker<'p, 'l> {
+    /// Lints waiting for the size of their table (`lints::SizeLint`).
+    pending_size: Vec<SizeLint>,
     src: &'p str,
     loader: &'l dyn SchemaLoader,
     dbs: HashMap<String, DbEntry>,
@@ -418,6 +424,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             stale: HashMap::new(),
             failed_tables: Vec::new(),
             history: Vec::new(),
+            pending_size: Vec::new(),
         }
     }
 
@@ -512,7 +519,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.poisoned_use = false;
             self.item_span = item.span.clone();
             let before = self.diags.len();
+            let before_size = self.pending_size.len();
             self.lint_attrs(i, &item.attrs);
+            self.syntax_lints(item);
             match &item.kind {
                 ItemKind::Db { name, dialect, conn, conn_span } => self.db_item(i, name, dialect, conn, conn_span),
                 ItemKind::FileLint(attr) => {
@@ -568,6 +577,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             for d in &mut self.diags[before..] {
                 d.item.get_or_insert(i);
             }
+            for l in &mut self.pending_size[before_size..] {
+                l.diag.item.get_or_insert(i);
+            }
         }
         for (i, def) in exports {
             let item = &prog.items[i];
@@ -578,6 +590,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.poisoned_use = false;
             self.item_span = item.span.clone();
             let before = self.diags.len();
+            let before_size = self.pending_size.len();
             match self.fn_item(i, def, true) {
                 Some(stmt) => stmts.push(stmt),
                 None => self.ensure_error(before, &item.span),
@@ -585,9 +598,15 @@ impl<'p, 'l> Checker<'p, 'l> {
             for d in &mut self.diags[before..] {
                 d.item.get_or_insert(i);
             }
+            for l in &mut self.pending_size[before_size..] {
+                l.diag.item.get_or_insert(i);
+            }
         }
         // statements in source order (a stable sort keeps a transaction's statements together)
         stmts.sort_by_key(|s| s.item);
+        if !syntax_errors && !self.any_expansion_cut {
+            self.lint_let_columns(&stmts);
+        }
         self.note_history();
         // unused bindings
         let mut unused: Vec<(usize, Diagnostic)> = Vec::new();
@@ -639,7 +658,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         unused.sort_by_key(|(s, _)| *s);
         self.diags.extend(unused.into_iter().map(|(_, d)| d));
         let dbs = self.db_order.iter().map(|n| (n.clone(), self.dbs[n].dialect.clone(), self.dbs[n].conn.clone())).collect();
-        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic }
+        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, size_lints: self.pending_size }
     }
 
     fn lint_attrs(&mut self, item: usize, attrs: &[LintAttr]) {
@@ -1233,6 +1252,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             return None;
         }
         let db = q.db.clone();
+        self.lint_ignored_order(&q, "a `let`");
         self.finish_select(q, &e.span, e.span.end, true).map(|s| (db, s))
     }
 
@@ -1327,6 +1347,7 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// cannot refer to the rows of enclosing queries. Returns it with the CTEs it uses.
     fn materialize(&mut self, q: QState, span: &Span, what: &str) -> Option<(Select, Vec<String>)> {
         let saved_used = std::mem::take(&mut self.used_ctes);
+        self.lint_ignored_order(&q, what);
         let sel = self.finish_select(q, span, span.end, false);
         let deps = std::mem::replace(&mut self.used_ctes, saved_used);
         let sel = sel?;

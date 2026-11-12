@@ -2120,15 +2120,15 @@ Lint attributes on an alias apply to its body wherever it is used (§16.4).
 the query's output columns, with their names and types:
 
 ```yql
-let long = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .AlbumId, .Name);
-long.all_rows().order_by(.Name).select(.Name)!;
+let long = Music.Track.where(.Milliseconds > 600000).select(.AlbumId, .Name);
+long.all_rows().order_by(.Name).select(.Name, .AlbumId)!;
 ```
 
 ```sql
 -- -O0
-WITH "long" AS (SELECT "Track"."TrackId", "Track"."AlbumId", "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000) SELECT "long"."Name" FROM "long" ORDER BY "long"."Name";
+WITH "long" AS (SELECT "Track"."AlbumId", "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000) SELECT "long"."Name", "long"."AlbumId" FROM "long" ORDER BY "long"."Name";
 -- -O1 (the default): a `let` read once that only filters and projects is merged into the query (§17.5)
-SELECT "Track"."Name" FROM "Track" WHERE "Track"."Milliseconds" > 600000 ORDER BY "Track"."Name";
+SELECT "Track"."Name", "Track"."AlbumId" FROM "Track" WHERE "Track"."Milliseconds" > 600000 ORDER BY "Track"."Name";
 ```
 
 A `let` follows the row rules (`.where(...)` or `.all_rows()`); without `.select` it keeps every

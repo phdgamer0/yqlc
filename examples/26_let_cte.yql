@@ -3,7 +3,7 @@
 -- uses it. A `let` behaves like a read-only table whose columns are the query's output columns.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
-let long_tracks = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .AlbumId, .Name, .Milliseconds);
+let long_tracks = Music.Track.where(.Milliseconds > 600000).select(.Name, .Milliseconds);
 
 let album_sizes = Music.Track.all_rows()
   .group_by(.AlbumId)
