@@ -1,0 +1,24 @@
+-- 46: Joins and `let`s that do no extra work.
+-- `useless_outer_join`, `unused_join` and `unused_let_column` report work a query does for
+-- nothing. This file shows the forms they suggest.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+-- InvoiceLine.InvoiceId is NOT NULL and references Invoice, so every line has its invoice:
+-- `.left_join(Music.Invoice)` would add no row (`useless_outer_join`), and `.join` also makes
+-- the invoice's columns non-nullable
+Music.InvoiceLine.join(Music.Invoice).where(.InvoiceLine.InvoiceLineId < 5).order_by(.InvoiceLine.InvoiceLineId).select(.InvoiceLine.InvoiceLineId, .Invoice.BillingCountry)!;
+
+-- a left join is right where the reference is nullable: tracks without an album keep their row
+Music.Track.left_join(Music.Album).where(.Track.TrackId < 4).order_by(.Track.TrackId).select(.Track.Name, .Album.Title ?? "(no album)" as album)!;
+
+-- `unused_join`: to keep the albums that have a track, test for one instead of joining
+Music.Album.where(a => .ArtistId == 1 && Music.Track.where((.AlbumId ?? 0) == a.AlbumId).exists()).order_by(.AlbumId).select(.Title)!;
+
+-- `unused_let_column`: a `let` selects what its users read (here, both statements together)
+let sales = Music.InvoiceLine.all_rows().join(Music.Invoice).select(.InvoiceLine.TrackId, .Invoice.BillingCountry, .InvoiceLine.Quantity);
+sales.all_rows().group_by(.BillingCountry).select(.BillingCountry, sum(.Quantity) as tracks).order_by(.BillingCountry).limit(3)!;
+sales.all_rows().group_by(.TrackId).select(.TrackId, sum(.Quantity) as sold).order_by(sum(.Quantity).desc(), .TrackId).limit(3)!;
+
+-- a join used to count matches is fine: `count()` reads the rows it adds
+Music.Album.join(Music.Track).where(.Album.ArtistId == 1).group_by(.Album.AlbumId, .Album.Title).select(.Album.Title, count() as tracks).order_by(.Album.Title)!;

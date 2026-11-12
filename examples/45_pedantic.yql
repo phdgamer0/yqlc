@@ -1,0 +1,23 @@
+-- 45: Code that passes the pedantic lints.
+-- `#pedantic;` turns on `missing_doc`, `magic_number`, `long_chain`, `mixed_logic`,
+-- `implicit_order` and `unenforced_types`. This file passes all of them.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+#pedantic;
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+-- magic_number: name the numbers in filters
+alias long_track = .Milliseconds > 6 * 60 * 1000;
+alias cheap = .UnitPrice < 1.0d;
+
+-- mixed_logic: `&&` inside `||` needs parentheses
+Music.Track.where((long_track && cheap) || .TrackId == 1).order_by(.TrackId).limit(5).select(.Name)!;
+
+-- implicit_order: a limit needs an order, unless the query has at most one row anyway
+Music.Track.where(long_track).order_by(.Milliseconds.desc(), .TrackId).first().select(.Name)!;
+
+--- One track by its id. `.first()` needs no order: the key fixes the row.
+fn track(id: i64) = Music.Track.where(.TrackId == id).select(.Name).first()!;
+
+-- long_chain: more than 8 calls in a row are split with `let`
+let per_album = Music.Track.where(long_track).group_by(.AlbumId).select(.AlbumId, count() as long_tracks);
+per_album.where(.long_tracks > 1).order_by(.long_tracks.desc(), .AlbumId).limit(3).select(.AlbumId, .long_tracks)!;
