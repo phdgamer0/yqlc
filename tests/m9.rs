@@ -170,9 +170,19 @@ fn order_by_can_name_output_columns() {
     // so a template that returns a record over a join is ordered by the record's fields
     let rec = "type Line = { Name: String<200>, Title: String<160> };\nfn lines(a: i64) -> Query<Line> = M.Track.join(M.Album).where(.Album.ArtistId == a).select(.Track.Name, .Album.Title);\nlines(1).order_by(.Title, .Name).limit(2)!;";
     assert_eq!(texts(&rows(rec, &[])), ["Breaking The Rules", "C.O.D."]);
-    // the table's own column still wins over an output of the same name
-    let own = "M.Track.where(.TrackId < 4).select(.Name, 0 - .TrackId as TrackId).order_by(.TrackId)!;";
-    assert_eq!(texts(&rows(own, &[])), ["For Those About To Rock (We Salute You)", "Balls to the Wall", "Fast As a Shark"]);
+    // a name that is both a table column and a different output column is ambiguous: the reader
+    // of the result sees the output, the table's column is something else
+    has("M.Track.where(.TrackId < 4).select(.Name, 0 - .TrackId as TrackId).order_by(.TrackId)!;", "E0324");
+    has("type R = { Name: String<200>, Bytes: i64 };\nfn f() -> Query<R> = M.Track.where(.TrackId < 6).select(.Name, .Milliseconds as Bytes);\nf().order_by(.Bytes)!;", "E0324");
+    // the same column selected under its own name is not
+    let same = "M.Track.where(.TrackId < 4).select(.Name, .TrackId).order_by(.TrackId.desc())!;";
+    assert_eq!(texts(&rows(same, &[])), ["Fast As a Shark", "Balls to the Wall", "For Those About To Rock (We Salute You)"]);
+    // ordering before the `.select` means the table's column
+    let before = "M.Track.where(.TrackId < 4).order_by(.TrackId.desc()).select(.Name, 0 - .TrackId as TrackId)!;";
+    assert_eq!(texts(&rows(before, &[])), ["Fast As a Shark", "Balls to the Wall", "For Those About To Rock (We Salute You)"]);
+    // after grouping, a table column that is not a key cannot be meant
+    let agg = "M.Track.where(.TrackId < 50).group_by(.AlbumId).select(.AlbumId, count() as Milliseconds).order_by(.Milliseconds.desc(), .AlbumId).limit(2)!;";
+    assert_eq!(ints(&rows(agg, &[])), [5, 6]);
     // a name that is neither is still an error, and ambiguity over tables still is
     has("M.Track.where(.TrackId < 4).select(.Name).order_by(.nope)!;", "E0202");
     has("M.Track.join(M.Album).where(.Track.TrackId < 4).select(.Track.Name).order_by(.Title)!;", "E0323");
@@ -203,4 +213,24 @@ fn a_local_let_cannot_capture_the_callers_row() {
     // with an alias instead, the query is substituted per row and is correct
     let ok = "fn f(id: i64) {\n  alias x = M.Employee.where((.ReportsTo ?? 0) == id);\n  x.select(count() as n)\n}\nM.Employee.where(.EmployeeId < 3).order_by(.EmployeeId).select(e => (f(e.EmployeeId) as n, e.LastName))!;";
     assert_eq!(ints(&rows(ok, &[])), [2, 3]);
+}
+
+#[test]
+fn a_local_let_rec_works_under_a_row() {
+    // nothing in the recursive query depends on the caller's row: 8 reports to 6, 6 to 1
+    let body = "fn r(k: i64) {
+  let rec up = M.Employee.where(.EmployeeId == 8).select(.EmployeeId, .ReportsTo)
+    .union_all(M.Employee.all_rows().join(up, (e, u) => e.EmployeeId == (u.ReportsTo ?? 0)).select((e, u) => (e.EmployeeId, e.ReportsTo)));
+  up.where(.EmployeeId == k).select(count() as n)
+}
+M.Employee.all_rows().order_by(.EmployeeId).select(e => (r(e.EmployeeId) as n, e.EmployeeId))!;";
+    assert_eq!(ints(&rows(body, &[])), [1, 0, 0, 0, 0, 1, 0, 1]);
+    // a step that reads the caller's row is a correlated `let`, and says so
+    let corr = "fn r(k: i64) {
+  let rec up = M.Employee.where(.EmployeeId == 8).select(.EmployeeId, .ReportsTo)
+    .union_all(M.Employee.join(up, (e, u) => e.EmployeeId == (u.ReportsTo ?? 0)).where((e, u) => e.EmployeeId != k).select((e, u) => (e.EmployeeId, e.ReportsTo)));
+  up.all_rows().select(count() as n)
+}
+M.Employee.all_rows().order_by(.EmployeeId).select(e => (r(e.EmployeeId) as n, e.EmployeeId))!;";
+    assert_eq!(codes(corr), ["E0356"]);
 }

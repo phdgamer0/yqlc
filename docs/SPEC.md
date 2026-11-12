@@ -1534,7 +1534,8 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   statement the fn produces, named `fn.name` like any local `let` (`fn.name#2` … for further
   expansions of a template, which may have other arguments). The rules of a top-level `let rec`
   apply (E0342, E0301), and the rules of a local `let`: it is computed once per statement, so
-  neither the base nor the step may depend on the caller's row (E0356).
+  neither the base nor the step may depend on the caller's row (E0356). The fn may be called
+  under a row (in a `.select` lambda, in a subquery) as long as the `let rec` does not read it.
 - The join of the step with the `let rec` itself is the recursion; `unused_join` never reports it.
 
 **Aliases of enclosing rows inside a local `let`**
@@ -1563,9 +1564,14 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 
 **Ordering by output columns**
 - In an `.order_by(...)` after `.select(...)`, a bare `.name` may name an output column: the key
-  is that column's expression. For a query over one table, a column of the table with that name
-  wins (as before the `.select`); over several tables, where a bare name is never a table column,
-  the output column is the only meaning, and E0323 remains for a name that is neither.
+  is that column's expression. Over one table, a name that is also a column of the table is that
+  column when the output is the column itself (`.select(.TrackId).order_by(.TrackId)`); when the
+  output of that name is something else (`.select(.Milliseconds as Bytes).order_by(.Bytes)`) the
+  name is ambiguous (E0324): the reader of the result sees the output, the table's column is
+  another value, and neither is picked silently. To order by the table's column, order before
+  the `.select`. After `.group_by`, a table column that is not a key cannot be a sort key, so
+  there the output column is meant. Over several tables, where a bare name is never a table
+  column, the output column is the only meaning, and E0323 remains for a name that is neither.
 - This makes a template declared `-> Query<X>` over a join orderable by X's fields.
 - After a set operation, keys are output columns already (§18).
 

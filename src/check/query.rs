@@ -329,7 +329,7 @@ fn select_aliases(s: &Select) -> Vec<String> {
 
 impl<'p> Checker<'p, '_> {
     pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), db: q.db.clone() }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone() }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -904,6 +904,11 @@ impl<'p> Checker<'p, '_> {
         // after `.select(...)`, a key may name an output column
         if q.compound.is_none() {
             row.selected = q.select.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            // after `.group_by`, a table column that is not a key cannot be a sort key at all
+            if let Some((keys, _)) = &q.group {
+                let is_key = |n: &str| keys.iter().any(|k| matches!(&k.unguarded().kind, TKind::Column { name, .. } if name == n));
+                row.selected_only = row.selected.iter().map(|o| o.name.clone()).filter(|n| !is_key(n)).collect();
+            }
         }
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut keys = Vec::new();
