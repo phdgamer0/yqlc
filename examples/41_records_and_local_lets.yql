@@ -30,7 +30,7 @@ fn track_row(id: i64) -> TrackRow? = Music.Track.join(Music.Album)
 
 --- Albums with at least `n` tracks longer than `min_ms`.
 fn albums_with_long_tracks(min_ms: i64, n: i64) {
-  let long = Music.Track.where(.Milliseconds > min_ms).select(.TrackId, .AlbumId);
+  let long = Music.Track.where(.Milliseconds > min_ms).select(.AlbumId);
   let per_album = long.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks);
   Music.Album
     .join(per_album, (a, p) => a.AlbumId == (p.AlbumId ?? 0))
@@ -42,7 +42,7 @@ fn albums_with_long_tracks(min_ms: i64, n: i64) {
 -- a template with a local `let`: each call gets its own CTE (`ids`, then `ids_2`)
 fn tracks_of(albums: Query<Album>) {
   let ids = albums.select(.AlbumId);
-  Music.Track.all_rows().join(ids, (t, i) => (t.AlbumId ?? 0) == i.AlbumId).select(.Track.Name)
+  Music.Track.where((.AlbumId ?? 0).in(ids.all_rows().select(.AlbumId))).select(.Name)
 }
 tracks_of(Music.Album.where(.ArtistId == 1))
   .union(tracks_of(Music.Album.where(.ArtistId == 2)))

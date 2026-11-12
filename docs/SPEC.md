@@ -629,26 +629,28 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 **Query performance**
 | Lint | Default | Fires on |
 |---|---|---|
-| `non_sargable` | warn | a function or expression on an indexed column in `where` (`.Name.lower() == x`) |
-| `leading_wildcard` | warn | LIKE patterns starting with `%`, including `.contains()` / `.ends_with()` |
-| `unindexed_filter` | warn | `where` on a column with no index (on tables above a size threshold, if impact data is available) |
-| `unindexed_join` | warn | a join key with no index on either side |
+| `non_sargable` | warn | a comparison in `where` (through `&&` / `\|\|`) whose side is a computation on one column that an index starts with (`.TrackId + 1 == x`, `.Name.lower() == x`); a computation of several columns is not reported, since it cannot be rewritten |
+| `leading_wildcard` | warn | `.contains()`, `.ends_with()` or a `.like` pattern starting with `%` / `_` on a column that an index starts with (on a column without an index nothing is lost; a full read of a large table is `unindexed_filter`) |
+| `unindexed_filter` | warn | a filtered SELECT, update or delete on a **large** table where no part of the filter can use an index |
+| `unindexed_join` | warn | a join on a **large** table whose key has no index on either side (`let`s and views are not judged: SQLite builds a temporary index) |
 | `large_offset` | warn | `.offset(n)` with literal n > 1000; suggests keyset pagination |
-| `select_without_limit` | warn | an `.all_rows()` SELECT without `.limit` on a large table (uses impact counts) |
+| `select_without_limit` | warn | an `.all_rows()` SELECT of a **large** table without `.limit` / `.first()` that neither groups nor aggregates |
 
 **Correctness traps**
 | Lint | Default | Fires on |
 |---|---|---|
-| `not_in_nullable` | **deny** | `!x.in(subquery)` where the subquery column is `T?` (if any NULL is present, nothing matches) |
 | `float_equality` | warn | `==` / `!=` on `f64` |
-| `float_money` | warn | `f64` columns or casts named like `price`, `amount`, `total`, `cost`, `balance`; suggests `Decimal` |
+| `float_money` | warn | an `f64` column defined (`create table`, `.add_column`), an `f64(...)` of a column, or an `f64(...)` output named like `price`, `amount`, `total`, `cost`, `balance`; suggests `Decimal` |
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
-| `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
+| `order_by_in_subquery` | warn | `order_by` without `limit` / `.first()` in a `let`, a query used as a value, an `.in(...)` or `.exists()` subquery, or a query that is joined, where the ordering is not kept |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
-| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce, so integer-range reasoning only ever raises this lint, never the always-true error E0321) |
+| `tautology` / `contradiction` | warn | a part of a condition (`where`, a grouped `where`, a join condition) that is the same for every row; a whole `where` that is always true is the error E0321 instead; `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce, so integer-range reasoning only ever raises this lint, never the always-true error E0321) |
 | `like_param` | warn | a parameter in a `.like(...)` pattern, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
+| `useless_outer_join` | warn | a `left_join` / `right_join` whose condition is exactly a foreign key on NOT NULL columns, so every row has a match (while the foreign key holds; SQLite checks foreign keys only with `PRAGMA foreign_keys = ON`, so the optimizer never turns it into an inner join); or a later `.where(...)` conjunct that requires the optional side to be non-NULL (`.x.is_some()`, `(x ?? d) op r` where `d op r` is false), which drops every row the outer join added |
+| `unused_join` | warn | a joined table that nothing reads outside its own join condition (not judged on queries that group or aggregate, where a join may be there to count matches) |
+| `unused_let_column` | warn | output columns of a `let` that no statement reads (any use of the name counts; not judged for distinct, combined or recursive `let`s, whose columns decide their rows; one column is always left); `-O2` drops them from the SQL |
 | `inexact_decimal` | warn | `Decimal` arithmetic involving a column on SQLite, which computes it in floating point |
 | `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite (only ASCII letters change), unless applied to an ASCII-only literal |
 
@@ -669,11 +671,18 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
 | `unenforced_types` | pedantic | a read of a column whose type nothing in the database enforces, which is checked at run time (§22); `#allow(unenforced_types, "<why>")` turns those checks off for trusted data |
-| `magic_number` | pedantic | numeric literals other than 0/1 in `where`; suggests an `alias` |
+| `magic_number` | pedantic | numeric literals other than 0/1 in `where` (not in an `alias`, which is the fix); suggests an `alias` |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
 | `long_chain` | pedantic | a method chain longer than 8 calls; suggests splitting with `let`/`alias` |
 | `mixed_logic` | pedantic | `&&` and `\|\|` mixed without parentheses |
-| `implicit_order` | pedantic | `.limit`/`.first` without `.order_by` (the result is nondeterministic) |
+| `implicit_order` | pedantic | `.limit`/`.first` without `.order_by` (the result is nondeterministic), unless the query has at most one row anyway (a unique key fixed by the filter, or an aggregate) |
+
+**Large tables.** `unindexed_filter`, `unindexed_join` and `select_without_limit` judge the size of
+the table: a table is large when it has more than **10,000** rows. Sizes are read like impact counts
+(§11: on SQLite by default, on servers only with `--impact` / `#impact on;`; never with
+`#impact off;`), with `SELECT count(*)`. A table that the file creates or changes is not judged.
+The diagnostic notes the size. These lints apply to exported fns too: the table's size is a property
+of the database, not of one run.
 
 `pedantic` lints are off by default and enabled with `#pedantic;` (file) or `--pedantic`. Each one can
 then be adjusted individually with `#allow`/`#warn`/`#deny`.
@@ -872,8 +881,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - **Nullable receivers**: string methods, `.in`, `.between`, arithmetic, comparisons and `++`
   require non-null operands. Only `.is_null()` / `.is_some()` and `??` accept `T?`.
 - **String matching is case-sensitive on every dialect**. On SQLite, `.contains`, `.starts_with` and `.ends_with`
-  compile to `instr`/`substr` (the argument is never a pattern). `.like(pattern)` compiles to a
-  case-sensitive `GLOB`. `.like` patterns use `%`, `_` and `\` as the escape for `%`, `_` and `\`. On SQLite,
+  compile to `instr`/`substr` (the argument is never a pattern), except `.starts_with("literal")`,
+  which compiles to `GLOB 'literal*'` with GLOB's own wildcards bracketed, so SQLite can search an
+  index for the prefix. `.like(pattern)` compiles to a case-sensitive `GLOB`. `.like` patterns use `%`, `_` and `\` as the escape for `%`, `_` and `\`. On SQLite,
   `.lower()` / `.upper()` only change ASCII letters.
 - **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes` and `bool` can become
   `String` (`Json` too, later). `bool(int)` is `x <> 0` and `i64(bool)` is 0 or 1; `Bytes(text)`
@@ -1060,7 +1070,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   for every row (E0320 in a filter).
 - `x.in(q)`: `q` must return exactly one column (E0344) of `x`'s type. NULLs in that column are
   ignored (`… IN (SELECT c FROM (q) WHERE c IS NOT NULL)`), so the result is a plain `bool`, and `!x.in(q)`
-  means "none of the values". This avoids SQL's `NOT IN (… NULL …)` trap, which makes `not_in_nullable` moot.
+  means "none of the values". This avoids SQL's `NOT IN (… NULL …)` trap.
 - Scalar subqueries (a query used as a single value) are supported since milestone 7: one column,
   provably at most one row (§26).
 - Subqueries run on the database of the query around them (E0204). An aggregate inside a subquery
@@ -1273,7 +1283,7 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   only together with `CHECK (c GLOB '[0-9][0-9][0-9][0-9]-*')`. Names are compared exactly, folding
   ASCII case only, as SQLite does. The rowid alias is always an integer. Columns
   of views are guarded; columns of `let`s and set operations are not, because their values were
-  checked where they were read. A guarded column in a filter stops SQLite from using an index on it.
+  checked where they were read. SQLite cannot search an index through a guard; see **Indexes** below.
 - **Opting out**: `#allow(unenforced_types, "<why>")` (for an item, or file-wide with `;`) states
   that the data has its declared types and reads columns unguarded. `unenforced_types` is a pedantic
   lint that otherwise notes each guarded read.
@@ -1290,10 +1300,34 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   sort, group or partition key, an output column, `min` / `max`, the left side of `IN` / `BETWEEN`.
   An explicit collation beats a column's implicit one, so on the right side of a comparison it is
   only stated when the left side is not a column. Guarded and unguarded reads compare alike.
-- **Indexes**: `guarded column = value` with a row-independent value also emits
-  `bare column = value`, so SQLite can use an index on the column; a value of the wrong type never
-  equals a valid one, and every row it keeps is still checked. Other comparisons on a guarded
-  column cannot use an index.
+- **Indexes**: in a filter position (a WHERE, ON or HAVING condition, through `AND` and `OR`, which
+  are monotone), a test SQLite cannot search an index for gets a test **P** on the bare column in
+  front: `P AND test`. P holds for every row the test keeps, so `P AND test` is the test, also
+  under three-valued logic. A row that P drops is one the test rejects, or one with an invalid
+  stored value whose guard would have failed the statement; nothing is read from it.
+  - A guarded column (with its stated collation) compared by `== < <= > >=` with a value that does
+    not read the column's table, or tested by `.in([...])`, `.between(…)`, `.is_null()`, a literal
+    `.like(…)` or `.starts_with("…")`: P is the same test on the bare column. A valid value is the
+    stored value itself, compared the same way.
+  - `(x ?? d) op r` with `x` a column (integers and `bool` for `== < <= > >=`, text types for `==`):
+    if `d op r` is false for literals `d` and `r` (text must differ under every collation), P is
+    `x op r`; otherwise `(x op r OR x IS NULL)`, which SQLite answers with two index searches.
+  - For integers and `bool`, the value compared with may read other tables of the query, or the
+    outer row of a correlated subquery: for each of their rows it is a constant SQLite can search
+    the index for. Text compares under a collation that SQLite takes from the operands, so for text
+    types the value must read no column (a literal, a parameter, a constant); then P and the test
+    compare under the same collation.
+  In an output or under `NOT` there are no prefilters: there, P could turn a guard failure into a
+  value computed from invalid data. The `non_sargable` lint (§13.3) reports the comparisons that
+  still cannot use an index.
+- **`#guards silent;` / `#guards loud;`** (file-wide, at most once, E0338; default `silent`). A
+  prefilter decides on the stored value: a row whose invalid value fails P is dropped without its
+  guard running. In a subquery under `!` (`!q.exists()`, `!x.in(q)`), an aggregate or an outer
+  join, that dropped row can change the answer instead of failing the statement. `#guards loud;`
+  emits no prefilter on a guarded value anywhere, so every invalid value a filter reads fails the
+  statement; prefilters on unguarded columns (`??` on a trusted column) stay. It is reported with an
+  `info[guards]` note: filters on checked columns can then not use an index, so they may be much
+  slower.
 - Joins inferred from foreign keys read their columns like any other read (guarded when unenforced).
 - Like every lint attribute, `#allow(unenforced_types, …)` written on an `alias`, `let` or template
   fn applies to the code of that item wherever it is used.

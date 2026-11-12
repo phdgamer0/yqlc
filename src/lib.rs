@@ -287,7 +287,15 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     }
     let full_src = if modules.files.is_empty() { src } else { modules.source.as_str() };
     let syntax_errors: Vec<usize> = diags.iter().filter(|d| d.severity == Severity::Error).filter_map(|d| d.primary_span().map(|s| s.start)).collect();
-    let checked = check::check(full_src, &prog, loader, &syntax_errors);
+    let mut checked = check::check(full_src, &prog, loader, &syntax_errors);
+    if checked.loud_guards {
+        for s in &mut checked.stmts {
+            loud_guards(s);
+        }
+    }
+    let pending = std::mem::take(&mut checked.size_lints);
+    let sized = size_lints(pending, &checked, checked.impact.or(opts.impact), loader);
+    checked.diags.extend(sized);
 
     // lint levels: default, then file-wide attributes, then item attributes (innermost wins)
     for mut d in checked.diags {
@@ -615,6 +623,63 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
                 d.item = Some(ddl[0].item);
                 out.push(d);
             }
+        }
+    }
+    out
+}
+
+/// `#guards loud;`: marks every run-time guard in the statement, so no filter tests the bare value
+/// first (`transpiler::prefilter`).
+fn loud_guards(s: &mut ir::Stmt) {
+    fn mark(e: &mut ir::TExpr) {
+        if let ir::TKind::Guard { how, .. } = &mut e.kind {
+            how.loud = true;
+        }
+        if let Some(sel) = e.subquery_mut() {
+            sel.exprs_mut().into_iter().for_each(mark);
+        }
+        e.children_mut().into_iter().for_each(mark);
+    }
+    s.kind.exprs_mut().into_iter().for_each(mark);
+    for c in &mut s.ctes {
+        c.select.exprs_mut().into_iter().for_each(mark);
+    }
+    if let ir::StmtKind::Ddl(ir::Ddl::CreateView { select, ctes, .. }) = &mut s.kind {
+        select.exprs_mut().into_iter().for_each(mark);
+        for c in ctes {
+            c.select.exprs_mut().into_iter().for_each(mark);
+        }
+    }
+}
+
+/// Keeps the lints that apply only to large tables (`check::SizeLint`) whose table has more than
+/// `check::LARGE_TABLE` rows. Sizes are read like impact counts: on SQLite by default, on servers
+/// only when asked. A table the file changes or creates is not judged: its size now says nothing
+/// about the table the statement will see.
+fn size_lints(pending: Vec<check::SizeLint>, checked: &check::Checked, explicit: Option<bool>, loader: &dyn SchemaLoader) -> Vec<Diagnostic> {
+    let touched = |db: &str, table: &str| {
+        checked.stmts.iter().any(|s| {
+            s.db == db
+                && match &s.kind {
+                    ir::StmtKind::Ddl(ir::Ddl::CreateTable(t)) => t.name == table,
+                    ir::StmtKind::Ddl(d) => d.table() == table,
+                    _ => false,
+                }
+        })
+    };
+    let mut sizes: std::collections::HashMap<(String, String), Option<i64>> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for l in pending {
+        if touched(&l.db, &l.table) {
+            continue;
+        }
+        let Some((dialect, conn)) = checked.dbs.iter().find(|(n, _, _)| *n == l.db).map(|(_, d, c)| (d.as_str(), c.as_str())) else { continue };
+        if !explicit.unwrap_or(dialect == "sqlite") {
+            continue;
+        }
+        let rows = *sizes.entry((l.db.clone(), l.table.clone())).or_insert_with(|| loader.count(dialect, conn, &format!("SELECT count(*) FROM {}", transpiler::quote_ident(&l.table))).ok());
+        if let Some(n) = rows.filter(|n| *n > check::LARGE_TABLE) {
+            out.push(l.diag.note(format!("`{}` has {n} rows", l.table)));
         }
     }
     out

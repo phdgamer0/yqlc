@@ -7,32 +7,32 @@ pub(super) struct QState {
     /// The FROM table first, then one entry per join.
     pub(super) sources: Vec<Source>,
     /// One per joined source (`sources[i + 1]`).
-    joins: Vec<(JoinKind, Option<TExpr>, Span)>,
+    pub(super) joins: Vec<(JoinKind, Option<TExpr>, Span)>,
     pub(super) source_span: Span,
     /// Set when the query comes from an alias or fn whose body already applied methods.
     pub(super) via_alias: Option<String>,
     pub(super) all_rows: Option<Span>,
     pub(super) first_where: Option<Span>,
-    wheres: Vec<TExpr>,
-    group: Option<(Vec<TExpr>, Span)>,
-    having: Vec<(TExpr, Span)>,
-    select: Option<(Vec<OutCol>, Span)>,
-    all_cols: Option<Span>,
-    order: Option<(Vec<OrderKey>, Span)>,
-    limit: Option<(TExpr, Span)>,
-    offset: Option<(TExpr, Span)>,
-    distinct: Option<Span>,
-    first: Option<Span>,
+    pub(super) wheres: Vec<TExpr>,
+    pub(super) group: Option<(Vec<TExpr>, Span)>,
+    pub(super) having: Vec<(TExpr, Span)>,
+    pub(super) select: Option<(Vec<OutCol>, Span)>,
+    pub(super) all_cols: Option<Span>,
+    pub(super) order: Option<(Vec<OrderKey>, Span)>,
+    pub(super) limit: Option<(TExpr, Span)>,
+    pub(super) offset: Option<(TExpr, Span)>,
+    pub(super) distinct: Option<Span>,
+    pub(super) first: Option<Span>,
     /// `.insert(...)`, `.update(...)` or `.delete()`.
     pub(super) dml: Option<(Dml, Span)>,
     /// `.on_conflict(cols)` target, and what to do on a conflict.
-    conflict: Option<(Vec<String>, Span)>,
-    conflict_action: Option<(ConflictAction, Span)>,
-    returning: Option<(Vec<OutCol>, Span)>,
+    pub(super) conflict: Option<(Vec<String>, Span)>,
+    pub(super) conflict_action: Option<(ConflictAction, Span)>,
+    pub(super) returning: Option<(Vec<OutCol>, Span)>,
     /// A method argument referred to an enclosing query's row (this is a correlated subquery).
     pub(super) correlated: bool,
     /// After `.union(...)` & co: the combined select, whose output columns are now the source.
-    compound: Option<(Select, Span)>,
+    pub(super) compound: Option<(Select, Span)>,
 }
 
 #[derive(Clone)]
@@ -526,6 +526,7 @@ impl<'p> Checker<'p, '_> {
         }
         let correlated = q.correlated;
         let span = q.source_span.start..call.end;
+        self.lint_ignored_order(&q, "an `.exists()` query");
         let Some(sel) = self.finish_select(q, &span, call.start, true) else { return Val::Error };
         Val::Scalar(texpr(TKind::Exists { select: Box::new(sel), correlated }, Ty::bool(), span))
     }
@@ -708,7 +709,7 @@ impl<'p> Checker<'p, '_> {
                 return false;
             }
             Some(false) => self.emit(Diagnostic::lint(Lint::Contradiction, "this condition is never true").primary(p.span.clone(), "false for every row").note("the query always returns no rows")),
-            None => {}
+            None => self.lint_where(q, &p),
         }
         q.first_where.get_or_insert(call.clone());
         q.wheres.push(p);
@@ -736,6 +737,7 @@ impl<'p> Checker<'p, '_> {
             self.not_grouped(s, "after `.group_by(...)`, a `.where(...)` filters groups");
             return false;
         }
+        self.lint_condition(&p);
         q.having.push((p, call.clone()));
         true
     }
@@ -833,6 +835,10 @@ impl<'p> Checker<'p, '_> {
                 );
                 ok = false;
                 continue;
+            }
+            // `f64(x) as price` (a cast of a column named like money is also reported at the cast)
+            if matches!(&t.kind, TKind::Cast { to: Base::F64, expr } if !matches!(&expr.unguarded().kind, TKind::Column { name, .. } if super::lints::money_name(name))) {
+                self.lint_float_money(&n, nspan.clone(), "it is computed as");
             }
             cols.push(OutCol { expr: t, name: n });
         }
@@ -965,6 +971,7 @@ impl<'p> Checker<'p, '_> {
             q.limit = Some((n, call.clone()));
         }
         else {
+            self.lint_offset(&n, call);
             q.offset = Some((n, call.clone()));
         }
         true
@@ -1029,6 +1036,7 @@ impl<'p> Checker<'p, '_> {
             self.clause_order(name, call, c, "removing duplicates after limiting would return fewer rows than the limit");
             return false;
         }
+        self.lint_distinct(q, call);
         q.distinct = Some(call.clone());
         true
     }
@@ -1601,6 +1609,11 @@ impl<'p> Checker<'p, '_> {
                 s.nullable = true;
             }
         }
+        if let Some(c) = &on {
+            self.lint_condition(c);
+            self.lint_join_keys(&q.db, &q.sources, &new, c, call);
+            self.lint_outer_join(q, kind, &new, c, call);
+        }
         let mut new = new;
         new.nullable = matches!(kind, JoinKind::Left | JoinKind::Full);
         q.sources.push(new);
@@ -1736,6 +1749,7 @@ impl<'p> Checker<'p, '_> {
             }
         };
         let db = q.db.clone();
+        self.size_lints(&q);
         match q.dml.clone() {
             None => {
                 let sel = self.finish_select(q, &expr.span, bang.start, false)?;
@@ -1809,9 +1823,11 @@ impl<'p> Checker<'p, '_> {
         if let Some((mut sel, _)) = q.compound {
             // each part was checked when it was combined; ordering and limits apply to the whole
             sel.order = q.order.map(|o| o.0).unwrap_or_default();
+            let limit_at = q.first.clone().or_else(|| q.limit.as_ref().map(|l| l.1.clone()));
             sel.limit = q.limit.map(|l| l.0).or_else(|| q.first.as_ref().map(|s| texpr(TKind::Int(1), Ty::new(Base::I64), s.clone())));
             sel.offset = q.offset.map(|o| o.0);
             sel.one = q.first.is_some();
+            self.lint_implicit_order(limit_at, q.first.is_some(), &sel);
             return Some(sel);
         }
         let mut ok = true;
@@ -1871,25 +1887,29 @@ impl<'p> Checker<'p, '_> {
             );
             return None;
         }
+        let limit_at = q.first.clone().or_else(|| q.limit.as_ref().map(|l| l.1.clone()));
+        let first = q.first.is_some();
+        let join_spans: Vec<(Span, String)> = q.joins.iter().zip(&q.sources[1..]).map(|(j, s)| (j.2.clone(), s.name.clone())).collect();
         let limit = q.limit.map(|l| l.0).or_else(|| q.first.as_ref().map(|s| texpr(TKind::Int(1), Ty::new(Base::I64), s.clone())));
         let from = ir_from(&q.sources[0]);
         let joins = q.joins.into_iter().zip(&q.sources[1..]).map(|((kind, on, _), s)| Join { kind, source: ir_from(s), on }).collect();
-        Some(
-            Select {
-                compound: Vec::new(),
-                from,
-                joins,
-                distinct: q.distinct.is_some(),
-                cols,
-                wheres: q.wheres,
-                group_by: q.group.map(|g| g.0).unwrap_or_default(),
-                having: q.having.into_iter().map(|h| h.0).collect(),
-                order: q.order.map(|o| o.0).unwrap_or_default(),
-                limit,
-                offset: q.offset.map(|o| o.0),
-                one: q.first.is_some(),
-            },
-        )
+        let sel = Select {
+            compound: Vec::new(),
+            from,
+            joins,
+            distinct: q.distinct.is_some(),
+            cols,
+            wheres: q.wheres,
+            group_by: q.group.map(|g| g.0).unwrap_or_default(),
+            having: q.having.into_iter().map(|h| h.0).collect(),
+            order: q.order.map(|o| o.0).unwrap_or_default(),
+            limit,
+            offset: q.offset.map(|o| o.0),
+            one: first,
+        };
+        self.lint_implicit_order(limit_at, first, &sel);
+        self.lint_unused_joins(&sel, &join_spans);
+        Some(sel)
     }
 
     /// `.all_cols()`: every column of every table, which must have distinct names and mappable types.

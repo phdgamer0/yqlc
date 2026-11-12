@@ -482,37 +482,47 @@ fn column_names<'a>(e: &'a TExpr, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Output columns of a `let` that nothing in the statement reads are dropped. Any use of the
-/// name, in any table, keeps the column.
+/// Indices of the output columns of `s.ctes[i]` that nothing in the statement reads (any use of
+/// the name, in any table, counts as a read). None when they cannot be judged: in a write (its
+/// filters and values are not collected here), or for a `let` whose columns decide its rows
+/// (recursive, distinct, combined, or limited without an order).
+pub(crate) fn unused_cte_columns(s: &Stmt, i: usize) -> Option<Vec<usize>> {
+    match &s.kind {
+        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => unused_columns_of(&s.ctes, sel, i),
+        _ => None,
+    }
+}
+
+/// `unused_cte_columns` for the `let`s `ctes` of the query `main` (a statement's, or a view's).
+pub(crate) fn unused_columns_of(ctes: &[crate::ir::Cte], main: &Select, i: usize) -> Option<Vec<usize>> {
+    let c = &ctes[i];
+    if c.recursive || c.select.distinct || unordered_limit(&c.select) || !c.select.compound.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut exprs: Vec<&TExpr> = Vec::new();
+    let parts: Vec<&Select> = ctes.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, o)| &o.select).chain(std::iter::once(main)).collect();
+    for sel in parts {
+        exprs.extend(sel.exprs());
+        names.extend(sel.cols.iter().map(|c| c.name.as_str()));
+    }
+    for e in exprs {
+        column_names(e, &mut names);
+    }
+    Some(c.select.cols.iter().enumerate().filter(|(_, col)| !names.contains(&col.name.as_str())).map(|(k, _)| k).collect())
+}
+
+/// Output columns of a `let` that nothing in the statement reads are dropped.
 fn prune_ctes(s: &mut Stmt, log: &mut Log) {
-    // writes are left alone: their filters and values are not collected here
-    let main: Select = match &s.kind {
-        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => (**sel).clone(),
-        _ => return,
-    };
     for i in 0..s.ctes.len() {
-        let c = &s.ctes[i];
-        if c.recursive || c.select.distinct || unordered_limit(&c.select) || !c.select.compound.is_empty() {
-            continue;
-        }
-        let mut names: Vec<&str> = Vec::new();
-        let mut exprs: Vec<&TExpr> = Vec::new();
-        let parts: Vec<&Select> = s.ctes.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, o)| &o.select).chain(std::iter::once(&main)).collect();
-        for sel in parts {
-            exprs.extend(sel.exprs());
-            names.extend(sel.cols.iter().map(|c| c.name.as_str()));
-        }
-        for e in exprs {
-            column_names(e, &mut names);
-        }
-        let unused: Vec<usize> = c.select.cols.iter().enumerate().filter(|(_, col)| !names.contains(&col.name.as_str())).map(|(k, _)| k).collect();
+        let Some(unused) = unused_cte_columns(s, i) else { continue };
         // a select needs at least one column
-        let unused = if unused.len() == c.select.cols.len() { unused[1..].to_vec() } else { unused };
+        let unused = if unused.len() == s.ctes[i].select.cols.len() { unused[1..].to_vec() } else { unused };
         if unused.is_empty() {
             continue;
         }
-        let name = c.name.clone();
         let c = &mut s.ctes[i];
+        let name = c.name.clone();
         for k in unused.into_iter().rev() {
             let col = c.select.cols.remove(k);
             log.push((col.expr.span.clone(), format!("removed column `{}` of `let {name}`: nothing reads it", col.name)));

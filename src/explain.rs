@@ -60,7 +60,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0335" => "`.on_conflict(cols)` must name exactly the columns of a primary key or unique constraint: only those can conflict.",
         "E0336" => "Views can be read but not written. Write to the underlying table.",
         "E0337" => "Generated columns (`GENERATED ALWAYS AS …`) are computed by the database and cannot be written.",
-        "E0338" => "Invalid threshold directive. Use `#warn rows > 1000;` (a whole number of rows) or `#deny ratio > 0.5;` (a share of the table between 0 and 1).",
+        "E0338" => "Invalid threshold or file directive. Use `#warn rows > 1000;` (a whole number of rows) or `#deny ratio > 0.5;` (a share of the table between 0 and 1). `#impact` and `#guards` may each be set once per file.",
         "E0339" => "A `match` arm can never be reached: its value is already matched by an earlier arm, or it comes after `_`.",
         "E0340" => "A `match` must cover every value. In SQL a value that matches no arm would silently become NULL, so YQL requires a `_ => …` arm (unless the arms cover `true` and `false`).",
         "E0341" => "A `let` has the same name as a table of its database. In SQL the CTE would hide the table, so choose another name.",
@@ -105,9 +105,6 @@ pub fn explain_lint(name: &str) -> Option<String> {
         Level::Pedantic => "off; enabled by `#pedantic;` or --pedantic",
     };
     let mut s = format!("Lint `{name}`, default level: {level}.\n\nFires on {}.", lint.description());
-    if lint.planned() {
-        s.push_str("\n\nThis lint is planned: its name is accepted in attributes, but it does not fire yet.");
-    }
     s.push_str(&format!("\n\nChange its level with `#allow({name}, \"<reason>\")` before an item, or file-wide with `#allow({name}, \"<reason>\");`, `#warn({name});` or `#deny({name});`."));
     Some(s)
 }
@@ -117,19 +114,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn planned_lints_are_exactly_the_ones_never_emitted() {
-        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("lib.rs")].concat();
+    fn every_lint_is_emitted() {
+        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("lib.rs")].concat();
         for l in crate::diag::ALL_LINTS {
             // `impact` is reported by the threshold check, not as a lint diagnostic
             let emitted = *l == crate::diag::Lint::Impact || sources.contains(&format!("Lint::{l:?},")) || sources.contains(&format!("Lint::{l:?})"));
-            assert_eq!(l.planned(), !emitted, "lint `{}`: planned() = {}, emitted = {emitted}", l.name(), l.planned());
+            assert!(emitted, "lint `{}` is never emitted", l.name());
             assert!(explain_lint(l.name()).is_some());
         }
     }
 
     #[test]
     fn every_emitted_code_is_explained() {
-        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("lib.rs")];
+        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("lib.rs")];
         let mut missing = Vec::new();
         for src in sources {
             let mut rest = src;
