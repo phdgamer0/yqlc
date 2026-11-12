@@ -105,6 +105,10 @@ Music.Track.all_rows().where(.TrackId > 1).select(.Name)!; -- ERROR: redundant .
   Works for predicates, expressions, and query fragments.
 - `let name = query;` — becomes a CTE (`WITH name AS (...)`) in every statement that uses it.
 - `let rec name = base.union_all(<query that references name>);` — recursive CTE.
+- Lifetimes: `let view name = query!;` creates a VIEW (it stays in the database) and
+  `let temp name = query!;` a TEMP VIEW (it lives until the connection that runs the script closes).
+  Both are schema changes, so they are fired, and later statements read them by name (`name` or
+  `DB.name`) like a read-only table. Details in §23.
 - All bindings are immutable.
 
 ```
@@ -234,8 +238,8 @@ An unmappable type is a compile error that names the column.
   an unbounded `String`. Negative literal arguments are E0313; negative computed ones count as 0.
 - **fn params** typed `String<N>` are checked at runtime:
   1. The max length is recorded in the JSON manifest so generated bindings validate it.
-  2. yqlc emits a guard in the SQL where the dialect allows it. PG uses a `CASE` that raises an error via a cast, T-SQL uses `IF LEN(@p1) > N THROW …`, and MySQL uses `SIGNAL`. SQLite has no RAISE outside triggers, so the guard is skipped there and yqlc warns that only the manifest enforces the limit.
-  A `String` (unbounded) param has no guard, and inserting it into a bounded column requires `.truncate(n)`.
+  2. yqlc emits a guard in the SQL. PG uses a `CASE` that raises an error via a cast, T-SQL uses `IF LEN(@p1) > N THROW …`, and MySQL uses `SIGNAL`. SQLite uses the guard of §22: the statement fails with `yqlc: parameter n is not a valid String<N>`.
+  Every parameter is guarded on SQLite, not only `String<N>` (§22). Inserting an unbounded `String` into a bounded column still requires `.truncate(n)`.
 
 ### Nulls
 - Nullable columns have type `T?`. Using `T?` where `T` is expected is an error
@@ -610,7 +614,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
 | `order_by_in_subquery` | warn | `order_by` without `limit` in a subquery or CTE, where the ordering is ignored |
 | `count_nullable` | warn | `count(.x)` on a `T?` column, which silently skips NULLs; use `count()` or `.x.is_some()` |
-| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce) |
+| `tautology` / `contradiction` | warn | `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce, so integer-range reasoning only ever raises this lint, never the always-true error E0321) |
 | `like_param` | warn | `.like(param)`, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
@@ -631,10 +635,9 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | Lint | Default | Fires on |
 |---|---|---|
 | `unused_alias` / `unused_let` / `unused_param` / `unused_type` / `unused_db` / `unused_fn` | warn | unused bindings, databases and fns |
-| `unguarded_length` | warn | a `String<N>` parameter of an exported fn on SQLite, where the length cannot be checked in SQL, when its text can reach a result column or be written into a `String<N>` column without a `CHECK (length(c) <= N)` (tables made with `create table` have one). Used only in filters or conditions, a longer value just fails to match; `.truncate(n)` and `.substr` with a literal length bound it. SQLite's `length()` stops at a NUL character, so a CHECK on it does not bound text containing NUL |
 | `shadowed_binding` | warn | an alias/let/param that shadows another name in scope |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function (`days`, `round`, `count` …), which takes over every call by that name |
-| `unchecked_date_format` | **deny** | a date function on a `Date`/`Time`/`DateTime` column without a CHECK on its format (§21) |
+| `unenforced_types` | pedantic | a read of a column whose type nothing in the database enforces, which is checked at run time (§22); `#allow(unenforced_types, "<why>")` turns those checks off for trusted data |
 | `magic_number` | pedantic | numeric literals other than 0/1 in `where`; suggests an `alias` |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
 | `long_chain` | pedantic | a method chain longer than 8 calls; suggests splitting with `let`/`alias` |
@@ -773,10 +776,11 @@ Invariants:
   statement's query (or of an insert's rows), is merged into that query when the `let` only filters
   and projects (no grouping, `.distinct()`, ordering, limits, aggregates, window functions or set
   operations). Its sources, joins and filters move into the query, and its columns are replaced by
-  their expressions. Not done when the query has right/full joins, a set operation, a correlated
-  subquery reading the `let`, a join alias or subquery alias that the `let` also uses (references
-  would bind to the wrong table), or a constant `let` column used as a bare `order_by` / `group_by`
-  key (SQLite reads an integer there as a column position). `let rec` is never inlined.
+  their expressions. A table alias of the `let` that the query (or one of its subqueries) also
+  declares is renamed first (`"Album" AS "Album_2"`). Not done when the query has right/full joins,
+  a set operation or a correlated subquery reading the `let`. `let rec` is never inlined. Integer
+  literals are never written as bare sort or group keys (SQLite would read them as column
+  positions): `CAST(2 AS INTEGER)`.
   Unused `let`s are never emitted in the first place.
 - Pushdown: in a grouped `let` read once as the main source, the conjuncts of the outer filter that
   only test group keys (no aggregates, windows or subqueries) move into the `let`'s `WHERE`. Not
@@ -950,8 +954,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - A statement that produces neither SQL nor an error triggers E0999, an internal compiler error, rather
   than being dropped silently.
 - Lints: `unused_fn`, `unused_param`, `shadowed_binding`, `missing_doc` (pedantic), and
-  `unguarded_length` (warn), because SQLite cannot reject a `String<N>` parameter that is too long. The limit is in
-  the manifest. (Later narrowed to parameters whose text reaches a result or an unchecked column, §13.3.)
+  a `String<N>` length guard (the `unguarded_length` lint of this milestone was replaced by the runtime guards of §22).
 
 ## 18. Semantics decided during implementation (milestone 3)
 
@@ -1088,7 +1091,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `f64` → `REAL`, `Decimal` → `NUMERIC`, `bool` → `BOOLEAN`, `String<N>` → `VARCHAR(N)`, `String` → `TEXT`,
   `Date`/`Time`/`DateTime` → `DATE`/`TIME`/`DATETIME`, `Bytes` → `BLOB`, `Uuid` → `UUID`, `Json` → `JSON`.
   `i32` columns are E0347 on SQLite (fix: `i64`), because they would read back as `i64`.
-- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>`,
+- **CHECK constraints** enforce what SQLite does not: `CHECK (length(c) <= N)` for `String<N>` and,
+  for every text column, `CHECK (instr(CAST(c AS BLOB), x'00') = 0)` (no NUL, which `length()` stops at;
+  a length CHECK is only trusted on introspection together with this one),
   `CHECK (c IN (0, 1))` for `bool`, and the canonical text format for dates: `CHECK (c IS date(c))`,
   `CHECK (c IS datetime(c) OR c IS strftime('%Y-%m-%d %H:%M:%f', c))` and the same with `time` (§21). Columns are `NOT NULL` unless their type is `T?`.
 - **Keys.** One primary key per table: `@pk` on one column, or `@pk(a, b)` after the columns; key
@@ -1158,20 +1163,14 @@ These rules were not spelled out above and were fixed while implementing the SQL
     (`date"2024-01-31" + months(1)` is `2024-03-02`).
   - SQLite's dates span the years 0000–9999. A constant count larger than that span, or a literal
     date shifted out of it, is E0313. A parameter count (`n` or `-n`) gets `min`/`max` in the
-    manifest (bindings must check them), and any other non-constant count (a column, `n * 7`) makes
-    the result nullable. The range bounds the shift, not its result: a stored date near 0000-01-01
-    or 9999-12-31 can still be shifted out of range and give NULL, like integer overflow (§16).
+    manifest so bindings can check them early. A result outside the range fails the statement
+    (`yqlc: a date shifted outside the years 0000-9999`, §22), so date arithmetic is never NULL.
 - **Checked formats.** Date functions parse the stored text, and SQLite returns NULL for any other
-  format than the canonical one, which a non-null type would hide. So a date function on a column
-  needs a CHECK on the column's format: introspection recognizes `CHECK (c IS date(c))` (or `=`, and
-  `datetime` / `time`), and `create table` writes it for every date column (§20). Without one, the
-  deny-by-default lint `unchecked_date_format` fires; `#allow(unchecked_date_format, "<why>");` states
-  that the stored dates are canonical. Only a constraint that is exactly that comparison counts
-  (one that adds `OR …` does not enforce the format); comments and string literals are ignored.
-  Date-typed fn parameters are not checked in SQL: the manifest's type states the format, and
-  bindings must send canonical text. Columns of `let`s and set operations inherit the property of
-  the columns they come from. Literals, `now()`, `today()`, date-function results and parameters
-  (whose format the manifest's type states) are canonical.
+  format than the canonical one, which a non-null type would hide. A date column is therefore read
+  through a runtime guard (§22) unless its format is enforced: introspection recognizes
+  `CHECK (c IS date(c))` (or `=`, and `datetime` / `time`), and `create table` writes it for every
+  date column (§20). Only a constraint that is exactly that comparison counts (one that adds `OR …`
+  does not enforce the format); comments, string literals and quoted names are ignored.
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
   truncated toward zero, as `i64` (computed on Unix seconds, or milliseconds for `DateTime`, so it is exact).
 - Conversions: `Date(x)` from `DateTime` (`date(x)`), `DateTime(x)` from `Date` (midnight), `Time(x)`
@@ -1208,11 +1207,94 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - A window function written without `.over(...)` and `.over(...)` on anything else are E0352. A windowed
   aggregate does not make a query aggregating (`count().over()` keeps every row).
 
-## 22. Open questions
+## 22. Runtime guards
+
+Every value a statement produces is exactly what its YQL type says, or the statement fails. Where
+the database does not enforce a type, the generated SQL checks the value when it runs:
+```
+CASE WHEN <the value is valid> THEN <value> ELSE json_extract('{}', 'yqlc: <message>') END
+```
+SQLite has no `RAISE` outside triggers, but an invalid JSON path is an error that carries its text
+(`bad JSON path: 'yqlc: parameter n is not a valid String<5>'`), and `CASE` evaluates it only when
+the value is invalid. This needs SQLite 3.38 or later (JSON built in).
+
+- **What "valid" means**: `i64` is an integer; `i32` also within its range; `f64` a real (an integer
+  bound for an `f64` parameter is converted to real); `Decimal` an integer or real; `bool` 0 or 1;
+  `String<N>` text of at most N characters, `String` text, both without NUL (SQLite's `length()`
+  stops at one); `Bytes` a blob; `Date` / `Time` / `DateTime` text in the canonical format, with a
+  year 0000–9999 (SQLite also writes negative years) and no `.000` fraction (a zero fraction is not
+  written, so two spellings of one value would compare unequal); `Uuid` lowercase `8-4-4-4-12` hex
+  without NUL; `Json` a document `json_valid` accepts, without NUL (`GLOB` and `json_valid` stop at
+  one). A JSON number stored as a number (a `JSON` column has numeric affinity) is read as its text;
+  `create table` declares `JSON TEXT`, which keeps it text. NULL is valid for `T?` only.
+- **Parameters** of exported fns are always guarded at every use: the application binds them, and
+  the manifest's type is only a promise. A guarded parameter is a constant expression, so indexes
+  are still used.
+- **Columns** are guarded where they are read, unless their values are enforced: the table is
+  STRICT (for `INTEGER`, `REAL`, `TEXT` with a NUL check, `BLOB`), or CHECK constraints enforce the
+  type and format, exactly in the forms `create table` writes them (§20):
+  `CHECK (typeof(c) = 'integer')` / `IN ('integer', 'null')`, the `String<N>` length and NUL checks,
+  the date format checks, `CHECK (c IN (0, 1))` for `bool`, `CHECK (c GLOB '<uuid>')` and
+  `CHECK (json_valid(c))` with a `typeof` text check, and the NUL check for both. A date check counts
+  only together with `CHECK (c GLOB '[0-9][0-9][0-9][0-9]-*')`. Names are compared exactly, folding
+  ASCII case only, as SQLite does. The rowid alias is always an integer. Columns
+  of views are guarded; columns of `let`s and set operations are not, because their values were
+  checked where they were read. A guarded column in a filter stops SQLite from using an index on it.
+- **Opting out**: `#allow(unenforced_types, "<why>")` (for an item, or file-wide with `;`) states
+  that the data has its declared types and reads columns unguarded. `unenforced_types` is a pedantic
+  lint that otherwise notes each guarded read.
+- **Date arithmetic** is guarded like a `Date` / `DateTime` value: a result outside the years
+  0000–9999 (NULL or a negative year) fails the statement, so it is never NULL.
+- **Arithmetic**: SQLite turns an integer overflow into a real and NaN into NULL. Each chain of
+  `+ - *` and negation on integers is checked once at its top (an overflow anywhere in it makes the
+  result a real), `/` and `//` check their result (`i64::MIN / -1`), and `i32` results are checked
+  against the `i32` range: `yqlc: integer overflow`. Non-null `f64` arithmetic and `sum` are checked
+  not to be NULL (`yqlc: arithmetic gave no number (NaN)`). `i64(x)` of an `f64` / `Decimal` outside
+  the i64 range fails instead of clamping. Integer `sum` already fails on overflow in SQLite.
+- **Collations**: a CASE has no collation, so a guarded column states its own explicitly
+  (`… END COLLATE NOCASE`) exactly where SQLite would use the column's: as a comparison operand, a
+  sort, group or partition key, an output column, `min` / `max`, the left side of `IN` / `BETWEEN`.
+  An explicit collation beats a column's implicit one, so on the right side of a comparison it is
+  only stated when the left side is not a column. Guarded and unguarded reads compare alike.
+- **Indexes**: `guarded column = value` with a row-independent value also emits
+  `bare column = value`, so SQLite can use an index on the column; a value of the wrong type never
+  equals a valid one, and every row it keeps is still checked. Other comparisons on a guarded
+  column cannot use an index.
+- Joins inferred from foreign keys read their columns like any other read (guarded when unenforced).
+- Like every lint attribute, `#allow(unenforced_types, …)` written on an `alias`, `let` or template
+  fn applies to the code of that item wherever it is used.
+- Guards are checked by the optimizer like any other expression; a guard compares equal to another
+  guard of the same check, and grouping keys match through guards.
+- The guarantee assumes writes go through SQLite with its default settings: a program that turns
+  off CHECK constraints (`PRAGMA ignore_check_constraints`) or edits the file directly can store
+  values a table claims to refuse. Reading such values unguarded is then wrong, which is why only
+  enforced columns are read without guards and `unenforced_types` must be allowed explicitly.
+
+## 23. `let` lifetimes
+
+- `let x = q;` is a CTE in each statement that uses it (unchanged). `let view x = q!;` emits
+  `CREATE VIEW "x" AS … ;`, `let temp x = q!;` emits `CREATE TEMP VIEW`. Without `!` it is E0105;
+  `let x = q!;` stays E0102. `view` / `temp` are lifetimes only when a name follows, so `let view = q;`
+  is still a CTE named `view`. `let rec view` is not supported yet (E0110).
+- The `let`s a view reads are emitted inside it (`CREATE VIEW "x" AS WITH "a" AS (…) SELECT …`): a
+  view cannot see a statement's `WITH`.
+- The schema model gains the view in order (§20): later statements read it by its bare name or as
+  `DB.x`; using it before its `let` is E0203; a name that is already a table or view is E0341.
+- An exported fn cannot read a `let temp` (E0349): the application runs exported fns on its own
+  connection, where the temporary view does not exist. A `let view` can be read.
+- SQLite knows no types for a view's computed columns, so the view records its YQL types in its SQL:
+  `CREATE VIEW "x" AS /* yqlc: {"Name":"String<200>"} */ …`. Introspection reads them back. Columns
+  of an introspected view are always checked when read (§22), so a wrong comment can only make a
+  statement fail.
+- Within the file that creates it, a view's columns need no checks unless the file trusts its data:
+  the view's own SQL checks the values.
+- Dropping a view with `.drop()` is not supported yet (E0336).
+
+## 24. Open questions
 
 None currently. Nullable FK joins, the type mapping, and row-type naming were resolved in §7.
 
-## 23. Implementation notes
+## 25. Implementation notes
 
 - The tokenizer handles the full token set of this spec. Two-character operators may be separated by
   spaces on one line (`a = = b`). Note that this makes `String<5> = "x"` lex as `>=`, so the parser must split

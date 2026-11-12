@@ -261,9 +261,36 @@ impl<'a> Parser<'a> {
             T::Let => {
                 self.bump();
                 let rec = self.eat(T::Rec);
+                // `view` / `temp` are lifetimes only before a name: `let view = …` names a CTE `view`
+                let life = match self.peek().value.as_str() {
+                    "view" if self.peek_at(1).token_type == T::Identifier => LetLife::View,
+                    "temp" if self.peek_at(1).token_type == T::Identifier => LetLife::Temp,
+                    _ => LetLife::Cte,
+                };
+                if life != LetLife::Cte {
+                    let t = self.bump();
+                    if rec {
+                        self.unsupported(t.span.clone(), "`let rec` as a view");
+                        return Err(Reported);
+                    }
+                }
                 let name = self.ident("a name for the `let`")?;
                 self.expect(T::Assign, "`=`")?;
                 let value = self.expr(0)?;
+                if life != LetLife::Cte {
+                    // creating a view is a schema change: fired like `create table`
+                    if !self.eat(T::Bang) {
+                        let at = self.prev_end();
+                        self.err(
+                            Diagnostic::error("E0105", format!("`let {} {}` creates a view, so it must be fired", if life == LetLife::View { "view" } else { "temp" }, name.name))
+                                .primary(at..at, "missing `!`")
+                                .suggest("fire it", at..at, "!", Applicability::MachineApplicable),
+                        );
+                        return Err(Reported);
+                    }
+                    self.expect_semi()?;
+                    return Ok(Some(ItemKind::Let { name, value, rec, life }));
+                }
                 if self.at(T::Bang) {
                     let b = self.peek().span.clone();
                     self.err(
@@ -274,7 +301,7 @@ impl<'a> Parser<'a> {
                     return Err(Reported);
                 }
                 self.expect_semi()?;
-                Ok(Some(ItemKind::Let { name, value, rec }))
+                Ok(Some(ItemKind::Let { name, value, rec, life }))
             }
             T::Use | T::Type | T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
