@@ -901,10 +901,10 @@ impl<'p> Checker<'p, '_> {
     /// most one row; SQLite would silently take the first of several. No row gives NULL, so the
     /// value is nullable unless the query aggregates without grouping (always exactly one row).
     fn scalar_subquery(&mut self, q: QState, sp: Span, row: Option<&Row>) -> Option<TExpr> {
-        if let Some(r) = row
-            && r.db != q.db
+        if let Some(db) = row.map(|r| r.db.clone()).or_else(|| self.value_db.clone())
+            && db != q.db
         {
-            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, r.db)).primary(sp, format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(sp, format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return None;
         }
         let correlated = q.correlated;
@@ -998,10 +998,10 @@ impl<'p> Checker<'p, '_> {
             }
         };
         let correlated = self.outer_hits > before || q.correlated;
-        if let Some(r) = row
-            && r.db != q.db
+        if let Some(db) = row.map(|r| r.db.clone()).or_else(|| self.value_db.clone())
+            && db != q.db
         {
-            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, r.db)).primary(arg.span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(arg.span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return None;
         }
         let sel = self.finish_select(q, &arg.span, arg.span.end, false)?;
@@ -1452,10 +1452,22 @@ pub fn like_pattern_error(p: &str) -> Option<String> {
 /// and quotes, and no aggregate, window function or `select`, which would change the shape of
 /// the query around it without the checker knowing.
 pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
-    const SHAPE: &[&str] = &[
-        "count", "sum", "avg", "min", "max", "total", "group_concat", "string_agg", "json_group_array", "json_group_object", "over", "select", "row_number", "rank",
-        "dense_rank", "ntile", "lag", "lead", "first_value", "last_value", "nth_value", "percent_rank", "cume_dist",
+    // words that change the shape of the query, wherever they appear
+    const SHAPE: &[&str] = &["select", "values", "over", "filter", "window", "within", "from", "join", "union"];
+    // the only calls allowed: deterministic scalar functions of SQLite (an aggregate, a window
+    // function or a non-deterministic function such as `random()` would change the query or be
+    // computed once for the whole statement), and keywords that may precede `(`
+    const CALLS: &[&str] = &[
+        "abs", "char", "coalesce", "concat", "concat_ws", "format", "printf", "glob", "hex", "unhex", "ifnull", "iif", "if", "instr", "length", "octet_length", "like",
+        "lower", "upper", "ltrim", "rtrim", "trim", "nullif", "quote", "replace", "round", "sign", "substr", "substring", "typeof", "unicode", "zeroblob",
+        "date", "time", "datetime", "julianday", "unixepoch", "strftime", "timediff", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "ceil", "ceiling",
+        "cos", "cosh", "degrees", "exp", "floor", "ln", "log", "log10", "log2", "mod", "pi", "pow", "power", "radians", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+        "json", "jsonb", "json_array", "jsonb_array", "json_array_length", "json_error_position", "json_extract", "jsonb_extract", "json_insert", "jsonb_insert",
+        "json_object", "jsonb_object", "json_patch", "jsonb_patch", "json_pretty", "json_remove", "jsonb_remove", "json_replace", "jsonb_replace", "json_set",
+        "jsonb_set", "json_type", "json_valid", "json_quote", "cast", "and", "or", "not", "in", "is", "when", "then", "else", "between", "case", "escape",
     ];
+    // the next character that is not white space
+    let next_solid = |it: &std::iter::Peekable<std::str::Chars>| it.clone().find(|c: &char| !c.is_whitespace());
     let mut parts = vec![String::new()];
     let mut depth = 0usize;
     let mut it = text.chars().peekable();
@@ -1467,6 +1479,7 @@ pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
                 cur.push(c);
                 loop {
                     match it.next() {
+                        Some('\0') => return Err("a NUL character".into()),
                         Some(x) if x == close => {
                             cur.push(x);
                             // a doubled quote is an escaped quote
@@ -1479,6 +1492,9 @@ pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
                         Some(x) => cur.push(x),
                         None => return Err(format!("unclosed `{c}`")),
                     }
+                }
+                if c != '\'' && next_solid(&it) == Some('(') {
+                    return Err("a quoted name cannot be called; use a function by its plain name".into());
                 }
             }
             '{' if it.peek() == Some(&'{') => {
@@ -1497,7 +1513,8 @@ pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
             ';' => return Err("`;` would end the statement".into()),
             '-' if it.peek() == Some(&'-') => return Err("comments are not allowed".into()),
             '/' if it.peek() == Some(&'*') => return Err("comments are not allowed".into()),
-            '?' | ':' | '@' | '$' => return Err(format!("`{c}` would be a parameter; pass values through `{{}}` slots")),
+            '?' | ':' | '@' | '$' | '#' => return Err(format!("`{c}` would be a parameter; pass values through `{{}}` slots")),
+            '\0' => return Err("a NUL character".into()),
             '(' => {
                 depth += 1;
                 parts.last_mut().expect("one part").push(c);
@@ -1517,8 +1534,17 @@ pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
                         break;
                     }
                 }
-                if SHAPE.contains(&word.to_ascii_lowercase().as_str()) {
+                let lower = word.to_ascii_lowercase();
+                if SHAPE.contains(&lower.as_str()) {
                     return Err(format!("`{word}` is not allowed in raw SQL; use the YQL form and pass its value through a `{{}}` slot"));
+                }
+                match next_solid(&it) {
+                    Some('(') if !CALLS.contains(&lower.as_str()) => {
+                        return Err(format!("`{word}(…)` is not a deterministic scalar function of SQLite; aggregates, window functions, `random()` and table-valued functions are not allowed"));
+                    }
+                    // `x IN table` / `x IN f(…)` reads rows from somewhere else
+                    Some(n) if lower == "in" && n != '(' => return Err("`IN` must be followed by a list in parentheses".into()),
+                    _ => {}
                 }
                 parts.last_mut().expect("one part").push_str(&word);
             }

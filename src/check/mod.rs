@@ -92,6 +92,9 @@ fn same_columns(cols: &[(String, Ty)], rec: &Table) -> bool {
 
 /// A `let` as a read-only table with the query's output columns.
 fn cte_table(name: &str, sql_name: Option<String>, sel: &Select) -> Rc<Table> {
+    // SQLite gives a CTE column the collation of the column it selects (also through a guard
+    // that states it), and the optimizer must know it
+    let sources: Vec<From> = std::iter::once(sel.from.clone()).chain(sel.joins.iter().map(|j| j.source.clone())).collect();
         Rc::new(Table {
             name: name.to_string(),
             columns: sel
@@ -108,7 +111,7 @@ fn cte_table(name: &str, sql_name: Option<String>, sel: &Select) -> Rc<Table> {
                     format_checked: true,
                     length_checked: true,
                     type_checked: true,
-                    collation: "BINARY".into(),
+                    collation: crate::optimizer::expr_collation(&c.expr, &sources).to_string(),
                 })
                 .collect(),
             fks: Vec::new(),
@@ -256,6 +259,9 @@ pub struct Checker<'p, 'l> {
     local_lets: HashMap<String, usize>,
     /// Record types (`type X = { … };`).
     types: HashMap<String, TypeEntry>,
+    /// The database of the statement whose values are checked without a row (insert records):
+    /// subqueries there must run on it too.
+    value_db: Option<String>,
     /// Rows of the enclosing queries while a subquery is checked (innermost last).
     outer: Vec<Row>,
     /// Exported-fn parameters used as interval counts: index -> largest allowed magnitude.
@@ -385,6 +391,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             outer_hits: 0,
             local_lets: HashMap::new(),
             types: HashMap::new(),
+            value_db: None,
             unresolved: std::collections::HashSet::new(),
             rec_step: None,
             locals: HashMap::new(),
@@ -816,6 +823,16 @@ impl<'p, 'l> Checker<'p, 'l> {
                 return None;
             };
             return self.query_type(inner);
+        }
+        if t.path.len() == 1 && t.args.is_empty() && self.types.get(&head.name).is_some_and(|r| r.index < self.visible) {
+            self.types[&head.name].used.set(true);
+            let n = &head.name;
+            self.emit(
+                Diagnostic::error("E0208", format!("`{n}` is a record type, not a value type"))
+                    .primary(t.span.clone(), "a record describes the rows of a query")
+                    .suggest(format!("a query with these columns is `Query<{n}>`"), t.span.clone(), format!("Query<{n}>"), Applicability::MaybeIncorrect),
+            );
+            return None;
         }
         if t.path.len() != 1 || !SCALAR_TYPES.contains(&head.name.as_str()) {
             let mut d = Diagnostic::error("E0208", format!("unknown type `{}`", t.path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."))).primary(t.span.clone(), "not a type");
@@ -1262,7 +1279,8 @@ impl<'p, 'l> Checker<'p, 'l> {
     fn register_local_cte(&mut self, base: &str, table: Rc<Table>, db: String, sel: Select, deps: Vec<String>, span: &Span) -> String {
         let n = self.local_lets.entry(base.to_string()).or_insert(0);
         *n += 1;
-        let key = if *n == 1 { base.to_string() } else { format!("{base}_{n}") };
+        // `#` cannot appear in a YQL name, so no other key can be the same
+        let key = if *n == 1 { base.to_string() } else { format!("{base}#{n}") };
         let index = usize::MAX / 2 + self.local_lets.values().sum::<usize>();
         let table = Rc::new(Table { sql_name: Some(key.clone()), ..(*table).clone() });
         let entry = CteEntry { db, table, select: sel, index, span: span.clone(), used: Cell::new(true), deps, recursive: false };
@@ -1294,7 +1312,13 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(d);
             return None;
         }
-        let key = self.register_local_cte(&format!("{fn_name}.{}", p.name.name), rec.clone(), db.clone(), sel, deps, &p.name.span);
+        // the record's types, with the collations of the argument's columns
+        let shaped = cte_table(&rec.name, None, &sel);
+        let mut table = (**rec).clone();
+        for c in &mut table.columns {
+            c.collation = shaped.column(&c.name).map_or_else(|| "BINARY".to_string(), |s| s.collation.clone());
+        }
+        let key = self.register_local_cte(&format!("{fn_name}({})", p.name.name), Rc::new(table), db.clone(), sel, deps, &p.name.span);
         let table = self.ctes[&key].table.clone();
         Some(Val::Table { db, table, span: arg.span.clone() })
     }
@@ -1306,6 +1330,16 @@ impl<'p, 'l> Checker<'p, 'l> {
         let sel = self.finish_select(q, span, span.end, false);
         let deps = std::mem::replace(&mut self.used_ctes, saved_used);
         let sel = sel?;
+        if let Some(rec) = self.rec_step.clone()
+            && sel.tables().contains(&rec)
+        {
+            self.emit(
+                Diagnostic::error("E0342", format!("the recursive step must read `{rec}` directly, not in {what}"))
+                    .primary(span.clone(), format!("reads `{rec}`"))
+                    .help(format!("join `{rec}` itself in the step, and filter after the join")),
+            );
+            return None;
+        }
         let probe = texpr(TKind::Exists { select: Box::new(sel.clone()), correlated: false }, Ty::bool(), span.clone());
         if let Some(r) = query::subquery_outer_refs(&probe).first() {
             self.emit(
@@ -1325,7 +1359,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let name = q.sources[0].name.clone();
         let (sel, deps) = self.materialize(q, span, "a joined query")?;
         let table = cte_table(&name, None, &sel);
-        let key = self.register_local_cte(&format!("{name}.join"), table, db.clone(), sel, deps, span);
+        let key = self.register_local_cte(&format!("{name}:join"), table, db.clone(), sel, deps, span);
         Some((db, self.ctes[&key].table.clone()))
     }
 

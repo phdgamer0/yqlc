@@ -808,6 +808,16 @@ impl TExpr {
             || self.subquery_exprs().iter().any(|c| c.has_param_index(index))
     }
 
+    /// Whether the value is known only when the statement runs: it reads a row, a parameter or
+    /// a subquery (otherwise it is a constant the checker has already evaluated).
+    pub fn is_runtime(&self) -> bool {
+        self.has_column() || self.has_param() || self.has_subquery()
+    }
+
+    pub fn has_subquery(&self) -> bool {
+        self.subquery().is_some() || self.children().iter().any(|c| c.has_subquery())
+    }
+
     pub fn has_agg(&self) -> bool {
         matches!(self.kind, TKind::Agg { .. }) || self.children().iter().any(|c| c.has_agg())
     }

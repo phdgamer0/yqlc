@@ -489,10 +489,22 @@ pub fn render(d: &Diagnostic, sm: &SourceMap, color: bool) -> String {
     if !d.labels.is_empty() {
         let _ = writeln!(out, "{pad} {bar}");
         let mut shown: Vec<usize> = d.labels.iter().map(|l| sm.line_index(l.span.start.min(sm.src.len()))).collect();
-        shown.sort();
+        // the lines of the primary label's file first, then those of other files
+        let main_file = d.primary_span().map(|p| sm.file_at(p.start).0);
+        shown.sort_by_key(|l| (Some(sm.file_at(sm.line_starts[*l]).0) != main_file, *l));
         shown.dedup();
         let mut prev: Option<usize> = None;
+        // labels in another file than the one named by `-->` get their own `:::` header
+        let mut file = d.primary_span().map(|p| sm.file_at(p.start).0);
         for &line in &shown {
+            let here = sm.file_at(sm.line_starts[line]).0;
+            if file != Some(here) {
+                let first = d.labels.iter().filter(|l| sm.line_index(l.span.start.min(sm.src.len())) == line).map(|l| l.span.start).min().unwrap_or(sm.line_starts[line]);
+                let (l, c) = sm.line_col(first);
+                let _ = writeln!(out, "{pad}{} {here}:{l}:{c}", st.paint("1;34", ":::"));
+                file = Some(here);
+                prev = None;
+            }
             if let Some(p) = prev
                 && line > p + 1 {
                     let _ = writeln!(out, "{}", st.paint("1;34", "..."));

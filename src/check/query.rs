@@ -279,9 +279,11 @@ fn pinned_by_wheres(sel: &Select) -> Vec<&str> {
     let mut out = Vec::new();
     for c in sel.wheres.iter().flat_map(conjuncts) {
         let TKind::Binary { op: BinOp::Eq, lhs, rhs } = &c.kind else { continue };
+        // raw SQL may read the table by name
+        let opaque = |e: &TExpr| mentions(e, alias) || has_raw(e);
         match (col(lhs, alias), col(rhs, alias)) {
-            (Some(n), None) if !mentions(rhs, alias) => out.push(n),
-            (None, Some(n)) if !mentions(lhs, alias) && (!stored_as_text(&lhs.ty.base) || !carries_collation(lhs)) => out.push(n),
+            (Some(n), None) if !opaque(rhs) => out.push(n),
+            (None, Some(n)) if !opaque(lhs) && (!stored_as_text(&lhs.ty.base) || !carries_collation(lhs)) => out.push(n),
             _ => {}
         }
     }
@@ -291,21 +293,30 @@ fn pinned_by_wheres(sel: &Select) -> Vec<&str> {
 /// Column references inside the subqueries of `e` that point at tables outside those subqueries.
 pub(super) fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
     let Some(select) = e.subquery() else { return Vec::new() };
-    let inner = select_aliases(select);
     let mut out = Vec::new();
-    let mut stack: Vec<&TExpr> = select.exprs();
-    while let Some(x) = stack.pop() {
+    // each expression with the aliases declared by the selects around it (inside `e`)
+    let mut stack: Vec<(&TExpr, std::rc::Rc<Vec<String>>)> = Vec::new();
+    let inner = std::rc::Rc::new(select_aliases(select));
+    stack.extend(select.exprs().into_iter().map(|x| (x, inner.clone())));
+    while let Some((x, scope)) = stack.pop() {
         if let TKind::Column { table, .. } = &x.kind
-            && !inner.iter().any(|a| a == table)
+            && !scope.iter().any(|a| a == table)
         {
             out.push(x);
         }
-        stack.extend(x.children());
+        stack.extend(x.children().into_iter().map(|c| (c, scope.clone())));
         if let Some(select) = x.subquery() {
-            stack.extend(select.exprs());
+            let mut nested = (*scope).clone();
+            nested.extend(select_aliases(select));
+            let nested = std::rc::Rc::new(nested);
+            stack.extend(select.exprs().into_iter().map(|c| (c, nested.clone())));
         }
     }
     out
+}
+
+fn has_raw(e: &TExpr) -> bool {
+    matches!(e.kind, TKind::Raw { .. }) || e.children().iter().any(|c| has_raw(c)) || e.subquery_exprs().iter().any(|c| has_raw(c))
 }
 
 fn select_aliases(s: &Select) -> Vec<String> {
@@ -504,10 +515,10 @@ impl<'p> Checker<'p, '_> {
             return Val::Error;
         }
         let mut q = q;
-        if let Some(outer) = self.outer.last()
-            && outer.db != q.db
+        if let Some(db) = self.outer.last().map(|o| o.db.clone()).or_else(|| self.value_db.clone())
+            && db != q.db
         {
-            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, outer.db)).primary(q.source_span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(q.source_span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return Val::Error;
         }
         if q.select.is_none() && q.all_cols.is_none() && q.compound.is_none() {
@@ -1207,6 +1218,13 @@ impl<'p> Checker<'p, '_> {
     }
 
     fn m_insert(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        let saved = self.value_db.replace(q.db.clone());
+        let ok = self.m_insert_inner(q, name, args, call);
+        self.value_db = saved;
+        ok
+    }
+
+    fn m_insert_inner(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
         if q.has_any_method() || q.all_rows.is_some() || q.via_alias.is_some() {
             self.emit(
                 Diagnostic::error("E0332", "`.insert(...)` must be called directly on a table")

@@ -1,0 +1,30 @@
+-- 42: Raw SQL, computed patterns, `i32()` and computed row counts.
+-- `raw<T>("sql", values…)` is the escape hatch for SQL that YQL has no form for. The SQL is a
+-- string literal holding one expression; values enter only through `{}` slots; the result is
+-- checked at run time to be a `T`; and every use needs `#allow(raw_sql, "reason")`.
+-- `.like()` takes computed patterns too (a parameter needs `#allow(like_param, …)`), `i32(x)`
+-- fails the statement when the value does not fit, and `.limit` / `.offset` take any non-null
+-- `i64` that does not depend on the row.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+
+-- GLOB character classes are not part of YQL's patterns
+#allow(raw_sql, "GLOB character classes have no YQL form")
+Music.Track.where(raw<bool>("{} GLOB '[XYZ]*'", .Name)).order_by(.TrackId).select(.TrackId, .Name)!;
+
+-- slots take any YQL expression, emitted in parentheses
+#allow(raw_sql, "bit operations have no YQL form")
+Music.Track.where(.TrackId <= 5).order_by(.TrackId).select(.TrackId, raw<i64>("{} & {}", .Milliseconds, 1023) as low_bits)!;
+
+--- Tracks whose name matches a pattern typed by a user (`%` and `_` are wildcards).
+#allow(like_param, "the search box documents % and _ to its users")
+fn search(pattern: String<50>) = Music.Track.where(.Name.like(pattern)).order_by(.TrackId).select(.TrackId, .Name).limit(20)!;
+
+-- a pattern computed from the row: title tracks, whose name starts with their album's title
+-- (a `\` in a title not followed by `%`, `_` or `\` would fail the statement)
+Music.Track.join(Music.Album).where(.Track.Name.like(.Album.Title ++ "%")).order_by(.Track.TrackId).select(.Track.Name).limit(5)!;
+
+-- narrowing to i32 is checked when the statement runs
+Music.Track.where(.TrackId <= 3).order_by(.TrackId).select(.TrackId, i32(.Milliseconds) as ms)!;
+
+--- One page of tracks: the offset is computed from the page number.
+fn page(n: i64, size: i64) = Music.Track.all_rows().order_by(.TrackId).select(.TrackId, .Name).limit(size).offset(n * size)!;

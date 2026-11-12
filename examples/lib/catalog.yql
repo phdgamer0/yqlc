@@ -1,0 +1,16 @@
+-- Shared definitions for example 43, imported with `use "./lib/catalog.yql";`.
+-- An imported file may only define things: databases, aliases, `let`s, types and fns.
+-- Paths in it are relative to this file.
+#Music = sqlite("../../test_db/Chinook_Sqlite.sqlite");
+
+alias long = .Milliseconds > 300000;
+
+type TrackLine = { Name: String<200>, album: String<160> };
+
+-- every track with its album, as `TrackLine` rows
+let catalog = Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.Title as album);
+
+fn by_artist(q: Query<Album>, artist: i64) -> Query<Album> = q.where(.ArtistId == artist);
+
+--- Number of tracks of an album.
+fn album_size(album: i64) -> i64 = Music.Track.where((.AlbumId ?? 0) == album).select(count() as n)!;
