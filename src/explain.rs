@@ -105,9 +105,6 @@ pub fn explain_lint(name: &str) -> Option<String> {
         Level::Pedantic => "off; enabled by `#pedantic;` or --pedantic",
     };
     let mut s = format!("Lint `{name}`, default level: {level}.\n\nFires on {}.", lint.description());
-    if lint.planned() {
-        s.push_str("\n\nThis lint is planned: its name is accepted in attributes, but it does not fire yet.");
-    }
     s.push_str(&format!("\n\nChange its level with `#allow({name}, \"<reason>\")` before an item, or file-wide with `#allow({name}, \"<reason>\");`, `#warn({name});` or `#deny({name});`."));
     Some(s)
 }
@@ -117,12 +114,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn planned_lints_are_exactly_the_ones_never_emitted() {
+    fn every_lint_is_emitted() {
         let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("lib.rs")].concat();
         for l in crate::diag::ALL_LINTS {
             // `impact` is reported by the threshold check, not as a lint diagnostic
             let emitted = *l == crate::diag::Lint::Impact || sources.contains(&format!("Lint::{l:?},")) || sources.contains(&format!("Lint::{l:?})"));
-            assert_eq!(l.planned(), !emitted, "lint `{}`: planned() = {}, emitted = {emitted}", l.name(), l.planned());
+            assert!(emitted, "lint `{}` is never emitted", l.name());
             assert!(explain_lint(l.name()).is_some());
         }
     }

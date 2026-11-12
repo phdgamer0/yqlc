@@ -48,7 +48,6 @@ pub enum Lint {
     UnindexedJoin,
     LargeOffset,
     SelectWithoutLimit,
-    NotInNullable,
     FloatEquality,
     FloatMoney,
     DistinctAfterJoin,
@@ -103,7 +102,6 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::UnindexedJoin,
     Lint::LargeOffset,
     Lint::SelectWithoutLimit,
-    Lint::NotInNullable,
     Lint::FloatEquality,
     Lint::FloatMoney,
     Lint::DistinctAfterJoin,
@@ -151,7 +149,6 @@ impl Lint {
             Lint::UnindexedJoin => "unindexed_join",
             Lint::LargeOffset => "large_offset",
             Lint::SelectWithoutLimit => "select_without_limit",
-            Lint::NotInNullable => "not_in_nullable",
             Lint::FloatEquality => "float_equality",
             Lint::FloatMoney => "float_money",
             Lint::DistinctAfterJoin => "distinct_after_join",
@@ -200,7 +197,6 @@ impl Lint {
             Lint::UnindexedJoin => "a join key with no index on either side",
             Lint::LargeOffset => "`.offset(n)` with a literal n > 1000; keyset pagination (`.where(.Id > last)`) is faster",
             Lint::SelectWithoutLimit => "an `.all_rows()` select without `.limit` on a large table",
-            Lint::NotInNullable => "`!x.in(subquery)` where the subquery column is nullable: if any NULL is present, nothing matches",
             Lint::FloatEquality => "`==` / `!=` on `f64` values, which are rarely exactly equal; compare with a tolerance or use `Decimal`",
             Lint::FloatMoney => "`f64` columns or casts named like `price`, `amount`, `total`, `cost` or `balance`; use `Decimal`",
             Lint::DistinctAfterJoin => "`.distinct()` on a joined query, which often hides a wrong join",
@@ -240,19 +236,13 @@ impl Lint {
         }
     }
 
-    /// Lints of the catalogue that are accepted in attributes but do not fire yet.
-    pub fn planned(self) -> bool {
-        // `.in(subquery)` already skips NULLs from the subquery, so the trap it describes cannot happen
-        matches!(self, Lint::NotInNullable)
-    }
-
     pub fn from_name(s: &str) -> Option<Lint> {
         ALL_LINTS.iter().copied().find(|l| l.name() == s)
     }
 
     pub fn default_level(self) -> Level {
         match self {
-            Lint::NotInNullable | Lint::PlaintextSecret | Lint::CrossJoin | Lint::ShadowedBuiltin => Level::Deny,
+            Lint::PlaintextSecret | Lint::CrossJoin | Lint::ShadowedBuiltin => Level::Deny,
             Lint::MagicNumber | Lint::MissingDoc | Lint::LongChain | Lint::MixedLogic | Lint::ImplicitOrder | Lint::UnenforcedTypes => Level::Pedantic,
             _ => Level::Warn,
         }

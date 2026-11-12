@@ -3201,8 +3201,8 @@ a name and a level:
 - `deny`: reported as an error.
 
 Warnings fail the build unless you pass `--allow-warnings`, so a clean build has no warnings at
-all. A few lints are **denied** by default (`plaintext_secret`, `cross_join`, and
-`not_in_nullable`, which never fires because `.in(subquery)` already skips NULLs). Pedantic lints, such as `missing_doc` on exported functions, are off unless you
+all. A few lints are **denied** by default (`plaintext_secret`, `cross_join` and
+`shadowed_builtin`). Pedantic lints, such as `missing_doc` on exported functions, are off unless you
 pass `--pedantic` or write `#pedantic;` in the file. One lint does more than report:
 `#allow(unenforced_types, "…")` also changes the generated SQL, by reading columns without their
 runtime checks (§18.5). Appendix D lists every lint with an example.
@@ -4241,9 +4241,6 @@ Every lint can be set with `#allow(lint, "reason")`, `#warn(lint)` and
 
 The "unused" lints are skipped when the file has syntax errors, or when an expansion limit stopped
 the compiler from looking at every use, and never apply to definitions imported with `use`.
-
-`not_in_nullable` (deny) is accepted in attributes but never fires: `.in(subquery)` already skips
-the NULLs of a nullable subquery column, so `!x.in(q)` cannot silently match nothing.
 
 ---
 

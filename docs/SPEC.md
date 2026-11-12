@@ -639,7 +639,6 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 **Correctness traps**
 | Lint | Default | Fires on |
 |---|---|---|
-| `not_in_nullable` | **deny** | never fires: `x.in(subquery)` already skips the NULLs of a nullable subquery column (§13.1), so `!x.in(q)` cannot silently match nothing. The name is kept so existing attributes stay valid |
 | `float_equality` | warn | `==` / `!=` on `f64` |
 | `float_money` | warn | an `f64` column defined (`create table`, `.add_column`), an `f64(...)` of a column, or an `f64(...)` output named like `price`, `amount`, `total`, `cost`, `balance`; suggests `Decimal` |
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
@@ -1071,7 +1070,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   for every row (E0320 in a filter).
 - `x.in(q)`: `q` must return exactly one column (E0344) of `x`'s type. NULLs in that column are
   ignored (`… IN (SELECT c FROM (q) WHERE c IS NOT NULL)`), so the result is a plain `bool`, and `!x.in(q)`
-  means "none of the values". This avoids SQL's `NOT IN (… NULL …)` trap, which makes `not_in_nullable` moot.
+  means "none of the values". This avoids SQL's `NOT IN (… NULL …)` trap.
 - Scalar subqueries (a query used as a single value) are supported since milestone 7: one column,
   provably at most one row (§26).
 - Subqueries run on the database of the query around them (E0204). An aggregate inside a subquery
