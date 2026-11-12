@@ -172,7 +172,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Column { table, name } if table.is_empty() => quote_ident(name),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
         TKind::Unary { op: UnOp::Neg, .. } | TKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, .. } if chain(e) => arith_root(e),
-        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && (e.has_column() || e.has_param()) => {
+        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && e.is_runtime() => {
             // i64::MIN / -1 overflows
             checked_int(e, &binary(if matches!(e.kind, TKind::Binary { op: BinOp::Div, .. }) { BinOp::Div } else { BinOp::FloorDiv }, lhs, rhs))
         }
@@ -257,7 +257,7 @@ pub fn expr(e: &TExpr) -> String {
 /// it): SQLite turns an integer overflow into a real number and NaN into NULL, and both carry
 /// through the chain, so checking its result checks every step.
 fn chain(e: &TExpr) -> bool {
-    (e.ty.base.is_integer() || (e.ty.base == Base::F64 && !e.ty.nullable)) && (e.has_column() || e.has_param())
+    (e.ty.base.is_integer() || (e.ty.base == Base::F64 && !e.ty.nullable)) && e.is_runtime()
 }
 
 fn in_chain(e: &TExpr) -> bool {

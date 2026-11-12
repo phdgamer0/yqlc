@@ -874,10 +874,10 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.bump();
-                if is_let && self.at(T::Rec) {
-                    let s = self.peek().span.clone();
+                let rec = is_let && self.at(T::Rec);
+                if rec {
+                    let s = self.bump().span.clone();
                     self.unsupported(s, "`let rec` inside a fn body");
-                    return Err(Reported);
                 }
                 if is_let && matches!(self.peek().value.as_str(), "view" | "temp") && self.peek_at(1).token_type == T::Identifier {
                     let s = self.peek().span.clone();
@@ -902,6 +902,8 @@ impl<'a> Parser<'a> {
                     return Err(Reported);
                 }
                 self.expect_semi()?;
+                // an unsupported `let rec` stays defined (as an error), so its uses are quiet
+                let v = if rec { Expr { kind: ExprKind::Error, span: v.span } } else { v };
                 locals.push(LocalDef { name: n, value: v, is_let });
             }
             body = self.expr(0)?;

@@ -51,3 +51,7 @@ of them and runs the SQL they produce on Chinook (programs that write run on a p
 | [37_schema_changes.yql](37_schema_changes.yql) | `create table` with keys, references, defaults and an index; `add_column`, `rename_column`, `drop_column` and `add_index` |
 | [38_dates.yql](38_dates.yql) | `now()`, `today()`, `.year()` and the other parts, intervals (`days(n)`, `months(n)`, …), `.diff_days`, `Date`/`Time`/`DateTime` conversions |
 | [39_window_functions.yql](39_window_functions.yql) | Window functions with `.over(partition_by:, order_by:)`: ranks, `ntile`, `lag`/`lead`, running totals, the top N per group via `let` |
+| [40_scalar_subqueries.yql](40_scalar_subqueries.yql) | Queries used as values (one column, at most one row), and joining a query |
+| [41_records_and_local_lets.yql](41_records_and_local_lets.yql) | Record types (`type X = { … }`) for `Query<X>` parameters and `-> X?` results; `let` inside fn bodies |
+| [42_raw_sql_and_patterns.yql](42_raw_sql_and_patterns.yql) | `raw<T>("… {} …", values)`, `.like()` with computed patterns, `i32()` narrowing, computed `.offset` |
+| [43_modules.yql](43_modules.yql) | `use` to import a database, aliases, a `let`, a type and fns from [lib/catalog.yql](lib/catalog.yql) |

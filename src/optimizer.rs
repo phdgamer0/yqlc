@@ -357,7 +357,7 @@ pub(crate) fn conjuncts(e: &TExpr) -> Vec<&TExpr> {
 }
 
 /// The collation SQLite gives `e`: a column's own (through guards and casts), else BINARY.
-fn expr_collation<'a>(e: &'a TExpr, sources: &'a [From]) -> &'a str {
+pub(crate) fn expr_collation<'a>(e: &'a TExpr, sources: &'a [From]) -> &'a str {
     match &e.kind {
         TKind::Guard { how, .. } if how.collate.is_some() => how.collate.as_deref().unwrap_or("BINARY"),
         TKind::Guard { expr, .. } | TKind::Cast { expr, .. } => expr_collation(expr, sources),

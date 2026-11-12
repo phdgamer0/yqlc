@@ -335,3 +335,98 @@ fn computed_row_counts() {
     assert_eq!(codes("M.Track.all_rows().select(.TrackId).limit(.TrackId)!;"), ["E0320"]);
     assert_eq!(codes("M.Track.where(.TrackId == 1).select(.Name.truncate(.TrackId) as n)!;"), ["E0320"]);
 }
+
+// ----- findings of the milestone-7 reviews --------------------------------------------------------
+
+#[test]
+fn local_cte_names_never_collide() {
+    // the second expansion's `a` must not take the first expansion's `a_2`
+    let rows = run(
+        "fn f(q: Query<M.Album>, k: i64) {
+  let a = q.select(.AlbumId);
+  let a_2 = M.Album.where(.AlbumId == k).select(.AlbumId);
+  M.Album.where(.AlbumId.in(a.all_rows().select(.AlbumId)) || .AlbumId.in(a_2.all_rows().select(.AlbumId))).select(.AlbumId)
+}
+f(M.Album.where(.AlbumId == 1), 2).union_all(f(M.Album.where(.AlbumId == 3), 4)).order_by(.AlbumId)!;",
+        &[],
+    );
+    assert_eq!(rows, [vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]]);
+}
+
+#[test]
+fn subqueries_in_insert_values_stay_on_the_database() {
+    let src = format!("#A = sqlite(\"{CHINOOK}\");\n#B = sqlite(\"{CHINOOK}\");\n#allow(unenforced_types, \"x\");\nA.Genre.insert({{ GenreId: B.Genre.all_rows().select(count() as c) + 1000, Name: \"x\" }})!;\nB.Genre.where(.GenreId == 1).select(.Name)!;");
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    assert_eq!(c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>(), ["E0204"]);
+}
+
+#[test]
+fn raw_does_not_fix_a_key() {
+    assert_eq!(codes("#allow(raw_sql, \"x\")\nM.Album.where(.AlbumId < 3).select((a) => (M.Track.where(.TrackId == raw<i64>(\"\\\"Track\\\".\\\"TrackId\\\"\")).select(.Name) as n))!;"), ["E0355"]);
+}
+
+#[test]
+fn nested_subqueries_are_not_outer_references() {
+    let rows = run(
+        "fn n() {
+  let a = M.Album.where((al) => M.Track.where((.AlbumId ?? 0) == al.AlbumId).select(count() as c) > 25).select(.AlbumId);
+  a.all_rows().order_by(.AlbumId).select(.AlbumId)
+}
+n()!;",
+        &[],
+    );
+    assert_eq!(rows, [vec![int(23)], vec![int(73)], vec![int(141)], vec![int(229)]]);
+}
+
+#[test]
+fn recursive_steps_cannot_read_themselves_through_a_joined_query() {
+    assert_eq!(
+        codes("let rec chain = M.Employee.where(.ReportsTo.is_null()).select(.EmployeeId, 0 as depth)\n  .union_all(M.Employee.all_rows().join(chain.where(.depth < 5).select(.EmployeeId, .depth), (e, c) => e.ReportsTo == c.EmployeeId).select((e, c) => (e.EmployeeId, c.depth + 1 as depth)));\nchain.all_rows().select(.EmployeeId)!;"),
+        ["E0342"]
+    );
+}
+
+#[test]
+fn let_columns_keep_their_collation() {
+    let db = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("m7_nocase_{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE CHECK (typeof(name) = 'text' AND instr(CAST(name AS BLOB), x'00') = 0)) STRICT; INSERT INTO p(name) VALUES ('a'), ('A'), ('b');").unwrap();
+    drop(conn);
+    let db = db.display().to_string();
+    let body = "fn f() {
+  let base = M.p.all_rows().select(.name);
+  let g = base.all_rows().group_by(.name).select(.name, count() as c);
+  g.where(.name.starts_with(\"A\")).select(.name, .c)
+}
+f()!;";
+    let r0 = exec(&db, &comp_in(Path::new("/"), &db, body, 0), &[]).unwrap();
+    for opt in [1, 2] {
+        assert_eq!(exec(&db, &comp_in(Path::new("/"), &db, body, opt), &[]).unwrap(), r0, "-O{opt}");
+    }
+}
+
+#[test]
+fn raw_calls_only_deterministic_scalar_functions() {
+    for sql in ["[max]({})", "`sum`({})", "\\\"count\\\"({})", "median({})", "json(jsonb_group_array({}))", "random() + {}", "(VALUES({}),(2))", "{} IN Album", "{} IN json_each('[1]')", "#a + {}"] {
+        let c = comp(&format!("#allow(raw_sql, \"x\")\nM.Track.all_rows().select(.Name, raw<i64>(\"{sql}\", .TrackId) as x)!;"));
+        assert!(c.diags.iter().any(|d| d.code_str() == "E0357"), "{sql}: {:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+    }
+    let rows = run("#allow(raw_sql, \"x\")\nM.Track.where(.TrackId < 3).order_by(.TrackId).select(raw<i64>(\"abs({}) + length(CAST({} AS TEXT))\", 0 - .TrackId, .TrackId) as x)!;", &[]);
+    assert_eq!(rows, [vec![int(2)], vec![int(3)]]);
+}
+
+#[test]
+fn nested_imports_and_file_ends() {
+    let dir = module_dir(
+        "nested",
+        &[("a/b.yql", "use \"c/d.yql\";\n"), ("a/c/d.yql", "#D = sqlite(\"db.sqlite\");\nfn one() = 1;\n"), ("a/c/db.sqlite", ""), ("e.yql", "fn f() = (1\n")],
+    );
+    std::fs::copy(CHINOOK, dir.join("a/c/db.sqlite")).unwrap();
+    let (c, src) = compile_main(&dir, "use \"a/b.yql\";\nD.Genre.where(.GenreId == one()).select(.GenreId)!;\n");
+    assert!(c.diags.is_empty(), "{}", yqlc::render_human(&c, "main.yql", &src, false, false));
+    // an error at the end of a file is reported in that file, not at the start of the next
+    let (c, src) = compile_main(&dir, "use \"e.yql\";\nuse \"a/b.yql\";\n");
+    let shown = yqlc::render_human(&c, "main.yql", &src, false, false);
+    assert!(shown.contains("--> e.yql:"), "{shown}");
+}
