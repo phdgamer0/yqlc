@@ -1047,7 +1047,7 @@ Music.Track.where(.TrackId == 1).select(.Name ++ "!" as loud)!;
 | `.lower()`, `.upper()` | same type | `lower(x)`, `upper(x)` | ASCII letters only on SQLite (§18.2) |
 | `.trim()` | same type | `trim(x, char(32, 9, 10, 11, 12, 13))` | strips spaces, tabs and line breaks at both ends |
 | `.contains(s)` | `bool` | `instr(x, s) > 0` | `s` is plain text, never a pattern |
-| `.starts_with(s)` | `bool` | `substr(x, 1, n) = s` | the same |
+| `.starts_with(s)` | `bool` | `substr(x, 1, n) = s`; for a literal, `x GLOB 's*'` | the same; the GLOB form can use an index |
 | `.ends_with(s)` | `bool` | `substr(x, -n) = s` | the same |
 | `.like(pattern)` | `bool` | `x GLOB …` | `%` any text, `_` one character (§8.6) |
 | `.truncate(n)` | `String<n>` | `substr(x, 1, n)` | the first `n` characters |
@@ -3201,11 +3201,33 @@ a name and a level:
 - `deny`: reported as an error.
 
 Warnings fail the build unless you pass `--allow-warnings`, so a clean build has no warnings at
-all. A few lints are **denied** by default (`plaintext_secret`, `cross_join` and the planned
-`not_in_nullable`). Pedantic lints, such as `missing_doc` on exported functions, are off unless you
+all. A few lints are **denied** by default (`plaintext_secret`, `cross_join`, and
+`not_in_nullable`, which never fires because `.in(subquery)` already skips NULLs). Pedantic lints, such as `missing_doc` on exported functions, are off unless you
 pass `--pedantic` or write `#pedantic;` in the file. One lint does more than report:
 `#allow(unenforced_types, "…")` also changes the generated SQL, by reading columns without their
 runtime checks (§18.5). Appendix D lists every lint with an example.
+
+Some lints look at the database itself. `unindexed_filter` (no part of a filter can use an index),
+`unindexed_join` (no index on either join key) and `select_without_limit` (a whole table without
+`.limit`) only fire on **large** tables, with more than 10,000 rows, counted like impact counts
+(§14.8): on SQLite by default, never with `#impact off;`, and not for a table the file creates or
+changes. The note says how many rows the table has.
+
+Others catch work that does nothing:
+
+```yql error=useless_outer_join
+#allow(unenforced_types, "Chinook is trusted here")
+Music.InvoiceLine.all_rows().left_join(Music.Invoice).select(.InvoiceLine.InvoiceLineId, .Invoice.Total ?? 0d as total)!;
+```
+
+```
+warning[useless_outer_join]: every `InvoiceLine` row has a matching `Invoice`, so this `.left_join(...)` adds no row
+  = note: `InvoiceLine.InvoiceId` is NOT NULL and references `Invoice.InvoiceId`
+  = help: use `.join(...)`: the columns of `Invoice` are then not nullable
+```
+
+`unused_join` reports a joined table that nothing reads (it only drops or repeats rows), and
+`unused_let_column` the columns of a `let` that no statement reads (`-O2` drops them from the SQL).
 
 The always-on rules of the language (strict types, NULL handling, safety markers, injection safety)
 are errors, not lints, and cannot be allowed.
@@ -3646,12 +3668,16 @@ returned before it reached that invoice may already have reached your applicatio
 fails this way changes nothing.
 
 **What it costs.** The checks on values that are only returned are cheap. A checked column in a
-filter is more expensive, because SQLite cannot use an index for `CASE … END = 5`. For an equality
-with a value that does not depend on the row, yqlc therefore also compares the bare column, so
-`.where(.CustomerId == 5)` on Chinook's `Invoice` becomes
-`"Invoice"."CustomerId" = 5 AND CASE … END COLLATE BINARY = 5` and searches the index on
-`CustomerId`. Every row the index finds is still checked, and a value of the wrong type never
-equals a valid one. Other comparisons (`<`, `like`, …) on a checked column cannot use an index.
+filter would be more expensive, because SQLite cannot use an index for `CASE … END = 5`. So in a
+filter, yqlc also tests the bare column first: `.where(.CustomerId == 5)` on Chinook's `Invoice`
+becomes `"Invoice"."CustomerId" = 5 AND (CASE … END COLLATE BINARY = 5)` and searches the index on
+`CustomerId`. The same goes for `<`, `<=`, `>`, `>=`, `.in([...])`, `.between(…)`, `.is_null()`,
+a literal `.like(…)` or `.starts_with(…)`, and for the NULL idiom `(.AlbumId ?? 0) == 1`, which
+becomes `"Track"."AlbumId" = 1 AND (COALESCE(…, 0) = 1)` (with a parameter instead of `1`:
+`("Track"."AlbumId" = ?1 OR "Track"."AlbumId" IS NULL) AND …`). Every row the index finds is still
+checked; a row the bare test drops is one the check would have rejected anyway. This only happens
+in filters (`where`, join conditions, grouped `where`), never in an output or under `!`, where it
+could hide a bad value. The `non_sargable` lint reports filters that still cannot use an index.
 
 **Turning the column checks off.** When you know that the data has its declared types, because
 only your own application writes it, or because you have checked it, say so with
@@ -4157,7 +4183,7 @@ and E06xx (dialect support); no implemented feature reports them yet.
 
 ## Appendix D. Lints
 
-These lints are implemented. Every one can be set with `#allow(lint, "reason")`, `#warn(lint)` and
+Every lint can be set with `#allow(lint, "reason")`, `#warn(lint)` and
 `#deny(lint)` (§16.4).
 
 | Lint | Default | Fires on | Example |
@@ -4165,7 +4191,20 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `float_equality` | warn | `==`, `!=` or `.in` on `f64` | `f64(.Milliseconds) == 1.5` |
 | `useless_default` | warn | `x ?? d` where `x` is never NULL | `.Name ?? ""` |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL | `.Name.is_null()` |
-| `contradiction` | warn | a `.where` that is never true: it folds to `false`, or its integer conditions leave no value | `.TrackId > 5 && .TrackId < 3` |
+| `contradiction` | warn | a condition, or a part of one, that is never true: it folds to `false`, or its integer conditions leave no value | `.TrackId > 5 && .TrackId < 3` |
+| `tautology` | warn | a part of a condition that is always true (a whole `.where` that is always true is E0321) | `.TrackId > 5 && 1 == 1` |
+| `non_sargable` | warn | a filter comparing a computation on one indexed column | `.TrackId + 1 == 5` |
+| `leading_wildcard` | warn | `.contains`, `.ends_with` or a `.like("%…")` on an indexed column | `.Name.contains("x")` with an index on `Name` |
+| `unindexed_filter` | warn | a filter on a large table that no index helps | §16.3 |
+| `unindexed_join` | warn | a join on a large table with no index on either key | §16.3 |
+| `select_without_limit` | warn | a whole large table without `.limit` | §16.3 |
+| `large_offset` | warn | `.offset(n)` with a literal above 1000 | `.offset(5000)` |
+| `distinct_after_join` | warn | `.distinct()` on a joined query | |
+| `order_by_in_subquery` | warn | `.order_by` without a limit in a `let` or subquery, where the order is not kept | `let l = q.order_by(.Name);` |
+| `float_money` | warn | an `f64` column, cast or output named like money (`price`, `total`, …) | `price: f64` |
+| `useless_outer_join` | warn | an outer join on a NOT NULL foreign key, or one whose optional side a filter requires | §16.3 |
+| `unused_join` | warn | a joined table that nothing reads (not in grouped or aggregate queries) | `.join(Music.Album).select(.Track.Name)` |
+| `unused_let_column` | warn | a `let` column that no statement reads | §16.3 |
 | `count_nullable` | warn | `count(x)` on a nullable `x` | `count(.Composer)` |
 | `inexact_decimal` | warn | `Decimal` arithmetic on columns, `sum`/`avg` of `Decimal`, on SQLite | `.UnitPrice * 2d` |
 | `ascii_case_mapping` | warn | `.lower()` / `.upper()` on SQLite, except on ASCII literals | `.Name.lower()` |
@@ -4185,17 +4224,18 @@ These lints are implemented. Every one can be set with `#allow(lint, "reason")`,
 | `shadowed_binding` | warn | a parameter, local alias or lambda parameter that hides a top-level name | `fn f(Music: i64)` |
 | `shadowed_builtin` | **deny** | an fn named like a built-in function | `fn days(n: i64) = …` (§13.6) |
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment | |
+| `magic_number` | pedantic | a number other than 0 or 1 in a `.where` (name it with an `alias`) | `.Milliseconds > 300000` |
+| `long_chain` | pedantic | more than 8 method calls in one chain | |
+| `mixed_logic` | pedantic | `&&` and `\|\|` mixed without parentheses | `a && b \|\| c` |
+| `implicit_order` | pedantic | `.limit` / `.first()` without `.order_by`, on a query with several rows | `.select(.Name).first()` |
 | `unenforced_types` | pedantic | a read of a column whose type the database does not enforce, which is checked at run time; allowing it reads such columns unchecked | `.InvoiceDate` on Chinook (§18.5) |
 | `impact` | — | not a lint, but `#allow(impact, "reason")` exempts an item from thresholds | §14.8 |
 
 The "unused" lints are skipped when the file has syntax errors, or when an expansion limit stopped
 the compiler from looking at every use, and never apply to definitions imported with `use`.
 
-The full catalogue in `docs/SPEC.md` §13.3 also names lints planned for later milestones:
-`non_sargable`, `leading_wildcard`, `unindexed_filter`, `unindexed_join`, `large_offset`,
-`select_without_limit`, `not_in_nullable` (deny), `float_money`, `distinct_after_join`,
-`order_by_in_subquery`, `tautology`, and the pedantic `magic_number`, `long_chain`, `mixed_logic` and `implicit_order`.
-Their names are already accepted in attributes, but they never fire yet.
+`not_in_nullable` (deny) is accepted in attributes but never fires: `.in(subquery)` already skips
+the NULLs of a nullable subquery column, so `!x.in(q)` cannot silently match nothing.
 
 ---
 
