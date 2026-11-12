@@ -605,7 +605,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // statements in source order (a stable sort keeps a transaction's statements together)
         stmts.sort_by_key(|s| s.item);
         if !syntax_errors && !self.any_expansion_cut {
-            self.lint_let_columns(&stmts);
+            self.lint_let_columns(&stmts, &prog.items);
         }
         self.note_history();
         // unused bindings

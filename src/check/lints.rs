@@ -20,9 +20,21 @@ const LONG_CHAIN: usize = 8;
 /// Words in a name that suggest an amount of money (`float_money`).
 const MONEY_WORDS: &[&str] = &["price", "amount", "total", "cost", "balance"];
 
+/// Whether the last word of `name` (split at `_` and at lower-to-upper case changes) is a money
+/// word: `UnitPrice`, `total`, `shipping_cost`, but not `total_ms` or `costume`.
 pub(super) fn money_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    MONEY_WORDS.iter().any(|w| n.contains(w))
+    let mut last = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c == '_' || (c.is_uppercase() && prev_lower) {
+            last.clear();
+        }
+        if c != '_' {
+            last.push(c.to_ascii_lowercase());
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+    }
+    MONEY_WORDS.contains(&last.as_str())
 }
 
 /// A column of a table in a query: (alias, column name).
@@ -158,8 +170,12 @@ fn constant_parts<'e>(e: &'e TExpr, top: bool, out: &mut Vec<(&'e TExpr, bool)>)
 impl<'p> Checker<'p, '_> {
     /// Lints on a `.where(...)` condition `p` of query `q`.
     pub(super) fn lint_where(&mut self, q: &QState, p: &TExpr) {
+        // when another part of the filter already searches an index, nothing is lost
+        let searched = uses_index(&q.sources, p);
         let mut hidden = Vec::new();
-        Self::hidden_indexes(&q.sources, p, &mut hidden);
+        if !searched {
+            Self::hidden_indexes(&q.sources, p, &mut hidden);
+        }
         for (x, table, col) in hidden {
             self.emit(
                 Diagnostic::lint(Lint::NonSargable, format!("this expression hides the index on `{table}.{col}`"))
@@ -168,7 +184,9 @@ impl<'p> Checker<'p, '_> {
                     .help("compare the bare column, moving the computation to the other side (e.g. `.Id == x - 1` instead of `.Id + 1 == x`)"),
             );
         }
-        self.leading_wildcards(&q.sources, p);
+        if !searched {
+            self.leading_wildcards(&q.sources, p);
+        }
         let mut parts = Vec::new();
         constant_parts(p, false, &mut parts);
         self.report_constant_parts(parts);
@@ -250,7 +268,7 @@ impl<'p> Checker<'p, '_> {
     /// `spans`: each join's call and the joined table's name as written.
     pub(super) fn lint_unused_joins(&mut self, sel: &Select, spans: &[(Span, String)]) {
         // a grouped or aggregating query may join to count the matches (`count()` reads no column)
-        if !sel.compound.is_empty() || !sel.group_by.is_empty() || sel.cols.iter().any(|c| c.expr.has_agg()) || sel.having.iter().any(TExpr::has_agg) {
+        if !sel.compound.is_empty() || !sel.group_by.is_empty() || sel.cols.iter().any(|c| c.expr.has_agg() || c.expr.has_window()) || sel.having.iter().any(TExpr::has_agg) {
             return;
         }
         for (j, join) in sel.joins.iter().enumerate() {
@@ -285,22 +303,31 @@ impl<'p> Checker<'p, '_> {
 
     /// Columns of `let`s that no statement reads (`unused_let_column`). Judged after every
     /// statement is checked, since a `let` can be used by several.
-    pub(super) fn lint_let_columns(&mut self, stmts: &[Stmt]) {
+    pub(super) fn lint_let_columns(&mut self, stmts: &[Stmt], items: &[Item]) {
         // one entry per `let` definition (keyed by where its columns are written)
         let mut lets: Vec<LetColumns> = Vec::new();
         for s in stmts {
-            for (i, c) in s.ctes.iter().enumerate() {
+            // a view's `let`s are inside its definition
+            let (ctes, main) = match &s.kind {
+                crate::ir::StmtKind::Ddl(crate::ir::Ddl::CreateView { ctes, select, .. }) => (ctes, Some(&**select)),
+                _ => (&s.ctes, None),
+            };
+            for (i, c) in ctes.iter().enumerate() {
                 // a record argument's columns are its type's
                 if c.name.contains('(') || c.select.cols.is_empty() {
                     continue;
                 }
-                let unused = crate::optimizer::unused_cte_columns(s, i);
+                let unused = match main {
+                    Some(sel) => crate::optimizer::unused_columns_of(ctes, sel, i),
+                    None => crate::optimizer::unused_cte_columns(s, i),
+                };
                 let key = c.select.cols[0].expr.span.clone();
                 let base = c.name.split('#').next().unwrap_or(&c.name).to_string();
                 let pos = match lets.iter().position(|l| l.0 == key) {
                     Some(p) => p,
                     None => {
-                        let item = self.ctes.get(&base).map_or(s.item, |e| e.index);
+                        // a `let` inside a fn follows the fn's attributes
+                        let item = self.ctes.get(&base).map(|e| e.index).filter(|i| *i < items.len()).unwrap_or(s.item);
                         lets.push((key, base, item, c.select.cols.iter().map(|o| (o.name.clone(), o.expr.span.clone(), false)).collect()));
                         lets.len() - 1
                     }
@@ -311,6 +338,10 @@ impl<'p> Checker<'p, '_> {
             }
         }
         for (_, name, item, cols) in lets {
+            // a `use`d file is a library: the importing file cannot change it
+            if items.get(item).is_some_and(|it| it.imported) {
+                continue;
+            }
             // only its rows are used (a count, `.exists()`): one column must stay
             let unused: Vec<&(String, Span, bool)> = cols.iter().filter(|c| !c.2).collect();
             let unused = if unused.len() == cols.len() { &unused[1..] } else { &unused[..] };
@@ -318,7 +349,11 @@ impl<'p> Checker<'p, '_> {
                 continue;
             }
             let names = unused.iter().map(|c| format!("`{}`", c.0)).collect::<Vec<_>>().join(", ");
-            let mut d = Diagnostic::lint(Lint::UnusedLetColumn, format!("`let {name}` computes columns that nothing reads: {names}"));
+            let what = match name.strip_suffix(":join") {
+                Some(_) => "the joined query".to_string(),
+                None => format!("`let {name}`"),
+            };
+            let mut d = Diagnostic::lint(Lint::UnusedLetColumn, format!("{what} computes columns that nothing reads: {names}"));
             let mut spans: Vec<&Span> = unused.iter().map(|c| &c.1).collect();
             spans.dedup();
             for (k, sp) in spans.into_iter().enumerate() {
@@ -339,6 +374,11 @@ impl<'p> Checker<'p, '_> {
 
     fn report_constant_parts(&mut self, parts: Vec<(&TExpr, bool)>) {
         for (e, b) in parts {
+            // a constant that came from a name (a template parameter, an alias) is right for other
+            // arguments: `fn f(all: bool) = q.where(all || …)` called with `false`
+            if self.built_from_name(e) {
+                continue;
+            }
             let d = if b {
                 Diagnostic::lint(Lint::Tautology, "this condition is always true").primary(e.span.clone(), "true for every row").help("remove it")
             }
@@ -347,6 +387,17 @@ impl<'p> Checker<'p, '_> {
             };
             self.emit(d);
         }
+    }
+
+    /// Whether a value is (built from) a name written in the code: its leaves' source text is an
+    /// identifier other than `true` / `false`.
+    fn built_from_name(&self, e: &TExpr) -> bool {
+        let kids = e.children();
+        if kids.is_empty() {
+            let t = self.text(&e.span);
+            return t.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && t.chars().all(|c| c.is_alphanumeric() || c == '_') && t != "true" && t != "false";
+        }
+        kids.iter().any(|k| self.built_from_name(k))
     }
 
     /// Comparisons (in the positions where a filter can use an index) whose column is wrapped in
@@ -528,8 +579,8 @@ impl<'p> Checker<'p, '_> {
             && q.group.is_none()
             && !q.select_has_agg()
         {
-            let diag = Diagnostic::lint(Lint::SelectWithoutLimit, format!("this returns every row of `{}`", main.table.name))
-                .primary(at, "no limit")
+            let diag = Diagnostic::lint(Lint::SelectWithoutLimit, format!("this reads every row of `{}`, with no limit", main.table.name))
+                .primary(at, "every row")
                 .help("add `.limit(n)`, or page through the rows by key");
             self.pending_size.push(SizeLint { db: q.db.clone(), table: main.table.name.clone(), diag });
         }

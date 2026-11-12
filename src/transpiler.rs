@@ -570,7 +570,12 @@ pub fn default_never_matches(op: BinOp, d: &TExpr, r: &TExpr) -> bool {
 pub fn index_prefilter(op: BinOp, l: &TExpr, r: &TExpr) -> Option<String> {
     // `r` may read other tables (a join, or the outer row of a correlated subquery): for each
     // row of those, it is a constant SQLite can search the column's index for
-    let other = |e: &TExpr, alias: &str| !crate::optimizer::mentions(e, alias) && !e.has_agg() && !e.has_window() && !matches!(e.kind, TKind::Raw { .. });
+    // Text compares under a collation, which SQLite takes from the operands: P has the bare column
+    // on the left, so a column in `r` (or a swapped comparison) could make P compare differently
+    // from the test. Text therefore gets a prefilter only against a value that reads no column;
+    // then both compare under the column's collation (or BINARY, which implies it for `==`).
+    let text = crate::optimizer::stored_as_text(&l.unguarded().ty.base) || matches!(&l.kind, TKind::Binary { op: BinOp::Coalesce, lhs, .. } if crate::optimizer::stored_as_text(&lhs.ty.base));
+    let other = |e: &TExpr, alias: &str| !crate::optimizer::mentions(e, alias) && !e.has_agg() && !e.has_window() && !matches!(e.kind, TKind::Raw { .. }) && !(text && e.has_column());
     if !matches!(op, BinOp::Eq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte) {
         return None;
     }
