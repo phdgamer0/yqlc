@@ -285,6 +285,18 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// Moves every position by `by` bytes (for a file placed after others in one source).
+    pub fn shift(&mut self, by: usize) {
+        for l in &mut self.labels {
+            l.span = l.span.start + by..l.span.end + by;
+        }
+        for h in &mut self.helps {
+            if let Some(s) = &mut h.suggestion {
+                s.span = s.span.start + by..s.span.end + by;
+            }
+        }
+    }
+
     pub fn error(code: &'static str, message: impl Into<String>) -> Self {
         Self { severity: Severity::Error, code: Code::Error(code), message: message.into(), labels: Vec::new(), notes: Vec::new(), helps: Vec::new(), item: None }
     }
@@ -341,6 +353,8 @@ pub struct SourceMap<'a> {
     pub name: &'a str,
     pub src: &'a str,
     line_starts: Vec<usize>,
+    /// Files imported with `use`, appended after the main file: (start offset, name).
+    files: Vec<(usize, String)>,
 }
 
 impl<'a> SourceMap<'a> {
@@ -352,7 +366,25 @@ impl<'a> SourceMap<'a> {
                 line_starts.push(i + 1);
             }
         }
-        Self { name, src, line_starts }
+        Self { name, src, line_starts, files: Vec::new() }
+    }
+
+    /// Marks `src[start..]` (up to the next file) as the text of another file.
+    pub fn add_file(&mut self, start: usize, name: &str) {
+        self.files.push((start, name.to_string()));
+    }
+
+    /// The file containing `offset`: its name and the index of its first line.
+    pub fn file_at(&self, offset: usize) -> (&str, usize) {
+        match self.files.iter().rev().find(|(s, _)| *s <= offset) {
+            Some((s, n)) => (n.as_str(), self.line_index(*s)),
+            None => (self.name, 0),
+        }
+    }
+
+    /// The 1-based number of a 0-based line within its own file.
+    pub fn line_number(&self, line: usize) -> usize {
+        line - self.file_at(self.line_starts[line]).1 + 1
     }
 
     /// 0-based line index containing `offset`.
@@ -375,7 +407,7 @@ impl<'a> SourceMap<'a> {
         let offset = offset.min(self.src.len());
         let line = self.line_index(offset);
         let start = self.line_starts[line];
-        (line + 1, self.src[start..offset.max(start)].chars().count() + 1)
+        (self.line_number(line), self.src[start..offset.max(start)].chars().count() + 1)
     }
 
     fn col0(&self, line: usize, offset: usize) -> usize {
@@ -446,14 +478,14 @@ pub fn render(d: &Diagnostic, sm: &SourceMap, color: bool) -> String {
             lines.push(sm.line_index(s.span.start.min(sm.src.len())));
         }
     }
-    let max_line = lines.iter().copied().max().unwrap_or(0) + 1;
+    let max_line = lines.iter().map(|l| sm.line_number(*l)).max().unwrap_or(1);
     let gw = max_line.to_string().len();
     let pad = " ".repeat(gw);
     let bar = st.paint("1;34", "|");
 
     if let Some(p) = d.primary_span() {
         let (l, c) = sm.line_col(p.start);
-        let _ = writeln!(out, "{pad}{} {}:{l}:{c}", st.paint("1;34", "-->"), sm.name);
+        let _ = writeln!(out, "{pad}{} {}:{l}:{c}", st.paint("1;34", "-->"), sm.file_at(p.start).0);
     }
     if !d.labels.is_empty() {
         let _ = writeln!(out, "{pad} {bar}");
@@ -468,7 +500,7 @@ pub fn render(d: &Diagnostic, sm: &SourceMap, color: bool) -> String {
                 }
             prev = Some(line);
             let text = sm.line_text(line);
-            let _ = writeln!(out, "{} {bar} {}", st.paint("1;34", &format!("{:>gw$}", line + 1)), printable(text));
+            let _ = writeln!(out, "{} {bar} {}", st.paint("1;34", &format!("{:>gw$}", sm.line_number(line))), printable(text));
             // Primary labels first, then secondary, each on its own underline row.
             let mut on_line: Vec<&Label> = d.labels.iter().filter(|l| sm.line_index(l.span.start.min(sm.src.len())) == line).collect();
             on_line.sort_by_key(|l| (!l.primary, l.span.start));
@@ -521,7 +553,7 @@ fn render_suggestion(out: &mut String, s: &Suggestion, sm: &SourceMap, st: &Styl
     let bar = st.paint("1;34", "|");
     let pad = " ".repeat(gw);
     let _ = writeln!(out, "{pad} {bar}");
-    let _ = writeln!(out, "{} {bar} {}", st.paint("1;34", &format!("{:>gw$}", line + 1)), printable(&new_line));
+    let _ = writeln!(out, "{} {bar} {}", st.paint("1;34", &format!("{:>gw$}", sm.line_number(line))), printable(&new_line));
     let col = display_width(&text[..start - line_start]);
     if s.replacement.is_empty() {
         let removed = display_width(&text[start - line_start..end - line_start]).max(1);

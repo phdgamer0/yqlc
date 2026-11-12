@@ -214,7 +214,7 @@ impl<'a> Parser<'a> {
                 Ok(Some(kind)) => {
                     let span = start..self.prev_end();
                     let attrs = std::mem::take(&mut pending);
-                    items.push(Item { attrs, kind, span });
+                    items.push(Item { attrs, kind, span, imported: false });
                     self.last_item_end = self.prev_end();
                 }
                 Ok(None) => {}
@@ -306,23 +306,23 @@ impl<'a> Parser<'a> {
             T::Type => {
                 self.bump();
                 let name = self.ident("a name for the type")?;
-                self.expect(T::Assign, "`=`")?;
-                self.expect(T::LBrace, "`{` starting the record's fields")?;
-                let mut fields = Vec::new();
-                while !self.at(T::RBrace) {
-                    let f = self.ident("a field name")?;
-                    self.expect(T::Colon, "`:`")?;
-                    let ty = self.ty()?;
-                    fields.push((f, ty));
-                    if !self.eat(T::Comma) {
-                        break;
+                match self.record_fields() {
+                    Ok(fields) => Ok(Some(ItemKind::TypeDef { name, fields })),
+                    Err(Reported) => {
+                        // uses of the name are follow-on errors
+                        self.recover();
+                        Ok(Some(ItemKind::Unsupported { name: Some(name) }))
                     }
                 }
-                self.expect(T::RBrace, "`,` or `}`")?;
-                self.expect_semi()?;
-                Ok(Some(ItemKind::TypeDef { name, fields }))
             }
-            T::Use | T::Tx | T::Create | T::Rec => {
+            T::Use => {
+                self.bump();
+                let p = self.expect(T::String, "a file path such as `\"./common.yql\"`")?;
+                let (path, path_span) = (p.value.clone(), p.span.clone());
+                self.expect_semi()?;
+                Ok(Some(ItemKind::Use { path, path_span }))
+            }
+            T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
                 self.unsupported(span, &format!("`{}`", t.value));
                 self.bump();
@@ -743,15 +743,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.lambda(start, vec![p])
             }
-            T::Identifier if v == "raw" && self.peek_at(1).token_type == T::Lt => {
-                let start = t.span.start;
-                self.bump();
-                self.bump();
-                let ty = self.ty()?;
-                self.expect(T::Gt, "`>` closing the type")?;
-                let args = self.args(false)?;
-                Ok(Expr { kind: ExprKind::Raw { ty, args }, span: start..self.prev_end() })
-            }
+            T::Identifier if v == "raw" && self.peek_at(1).token_type == T::Lt => self.raw(),
             T::Identifier => {
                 let name = Ident { name: v, span: t.span.clone() };
                 self.bump();
@@ -926,6 +918,36 @@ impl<'a> Parser<'a> {
             return Err(Reported);
         }
         Ok(ItemKind::Fn(FnDef { name, params, ret, locals, body, bang, doc }))
+    }
+
+    /// `= { field: T, … };` of a `type` item.
+    fn record_fields(&mut self) -> PResult<Vec<(Ident, TypeExpr)>> {
+        self.expect(T::Assign, "`=`")?;
+        self.expect(T::LBrace, "`{` starting the record's fields")?;
+        let mut fields = Vec::new();
+        while !self.at(T::RBrace) {
+            let f = self.ident("a field name")?;
+            self.expect(T::Colon, "`:`")?;
+            let ty = self.ty()?;
+            fields.push((f, ty));
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::RBrace, "`,` or `}`")?;
+        self.expect_semi()?;
+        Ok(fields)
+    }
+
+    /// `raw<T>(args)` (kept out of `primary`, whose stack frame bounds the nesting depth).
+    #[inline(never)]
+    fn raw(&mut self) -> PResult<Expr> {
+        let start = self.bump().span.start;
+        self.bump();
+        let ty = self.ty()?;
+        self.expect(T::Gt, "`>` closing the type")?;
+        let args = self.args(false)?;
+        Ok(Expr { kind: ExprKind::Raw { ty: Box::new(ty), args }, span: start..self.prev_end() })
     }
 
     /// Accepts `=`, including the `=` half of a `>=` that closed a generic type.
@@ -1189,7 +1211,8 @@ mod tests {
 
     #[test]
     fn unsupported_features() {
-        assert_eq!(parse_codes("use \"x.yql\";"), vec!["E0110"]);
+        assert!(parse_codes("use \"x.yql\";").is_empty());
+        assert_eq!(parse_codes("tx;"), vec!["E0110"]);
         assert!(parse_codes("#impact on;").is_empty());
         assert!(parse_codes("#warn rows > 1000;").is_empty());
     }

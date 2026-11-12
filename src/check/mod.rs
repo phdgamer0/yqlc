@@ -27,6 +27,12 @@ use std::rc::Rc;
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
 
+    /// Reads a file imported with `use` (path relative to the main file's directory): a
+    /// canonical identity (the same file twice is imported once) and its text.
+    fn read_module(&self, _path: &str) -> Result<(String, String), String> {
+        Err("`use` cannot read files here".to_string())
+    }
+
     /// Runs a read-only `SELECT COUNT(*) …` for the row-impact report (docs/SPEC.md §11).
     fn count(&self, _dialect: &str, _conn: &str, _sql: &str) -> Result<i64, String> {
         Err("counting rows is not supported for this database".to_string())
@@ -532,6 +538,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
                 ItemKind::Pedantic => self.pedantic = true,
                 ItemKind::Bare { expr } => self.bare(expr),
+                // replaced by the imported definitions before checking
+                ItemKind::Use { .. } => {}
                 ItemKind::Unsupported { name } => {
                     if let Some(n) = name {
                         self.poisoned.insert(n.name.clone());
@@ -579,7 +587,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // after a cut-off expansion, some definitions were never reached, so "unused" would be wrong
         if !syntax_errors && !self.any_expansion_cut {
             for (name, a) in &self.aliases {
-                if !self.unresolved.contains(name) && !a.used.get() {
+                if !self.unresolved.contains(name) && !a.used.get() && !prog.items[a.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedAlias, format!("alias `{name}` is never used"))
                         .primary(a.span.clone(), "defined here")
                         .help("remove it, or use it in a fired statement");
@@ -588,7 +596,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
             }
             for (name, f) in &self.fns {
-                if !self.unresolved.contains(name) && f.def.bang.is_none() && !f.used.get() {
+                if !self.unresolved.contains(name) && f.def.bang.is_none() && !f.used.get() && !prog.items[f.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedFn, format!("function `{name}` is never used"))
                         .primary(f.def.name.span.clone(), "defined here")
                         .help("a fn without `!` is only inlined where it is called; fire its body with `!` to export it as a prepared statement");
@@ -597,21 +605,21 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
             }
             for (name, c) in &self.ctes {
-                if !self.unresolved.contains(name) && !c.used.get() {
+                if !self.unresolved.contains(name) && !c.used.get() && prog.items.get(c.index).is_none_or(|i| !i.imported) {
                     let mut d = Diagnostic::lint(Lint::UnusedLet, format!("`let {name}` is never used")).primary(c.span.clone(), "defined here");
                     d.item = Some(c.index);
                     unused.push((c.span.start, d));
                 }
             }
             for (name, t) in &self.types {
-                if !self.unresolved.contains(name) && !t.used.get() {
+                if !self.unresolved.contains(name) && !t.used.get() && !prog.items[t.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedType, format!("type `{name}` is never used")).primary(t.span.clone(), "defined here");
                     d.item = Some(t.index);
                     unused.push((t.span.start, d));
                 }
             }
             for (name, db) in &self.dbs {
-                if !self.unresolved.contains(name) && !db.used.get() {
+                if !self.unresolved.contains(name) && !db.used.get() && !prog.items[db.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedDb, format!("database `{name}` is declared but never used")).primary(db.span.clone(), "declared here");
                     d.item = Some(db.index);
                     unused.push((db.span.start, d));

@@ -151,7 +151,8 @@ fn fix(args: &cli::FixArgs) -> ExitCode {
     let mut changes = Vec::new();
     let mut compiled = yqlc::compile(&src, &file_name, &loader, &opts);
     for _ in 0..MAX_ROUNDS {
-        let (next, applied) = yqlc::fix::apply(&src, &compiled.diags);
+        // only the main file is rewritten
+        let (next, applied) = yqlc::fix::apply(&src, &compiled.modules.in_main_file(&compiled.diags, src.len()));
         if applied.is_empty() {
             break;
         }
