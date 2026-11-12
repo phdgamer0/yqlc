@@ -1,0 +1,32 @@
+-- 48: Named arguments, `let rec` inside functions, and ordering by output columns.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+-- a template with several parameters of the same type: names keep the call readable
+fn tracks_between(q: Query<Music.Track>, shortest: i64, longest: i64) = q.where(.Milliseconds >= shortest && .Milliseconds <= longest);
+
+-- positional arguments first, then named ones in any order
+tracks_between(Music.Track, longest: 60000, shortest: 30000).order_by(.Milliseconds, .TrackId).select(.Name, .Milliseconds)!;
+
+--- Everyone below a manager, nearest first. The recursive query uses the parameter, and becomes
+--- `WITH RECURSIVE "team.under" AS (…)` in this statement.
+fn team(boss: i64) {
+  let rec under = Music.Employee.where(.EmployeeId == boss).select(.EmployeeId, .LastName, 0 as depth)
+    .union_all(
+      Music.Employee.all_rows()
+        .join(under, (e, u) => (e.ReportsTo ?? 0) == u.EmployeeId)
+        .select((e, u) => (e.EmployeeId, e.LastName, u.depth + 1 as depth))
+    );
+  under.where(.depth > 0).order_by(.depth, .EmployeeId).select(.LastName, .depth)!
+}
+
+-- after `.select`, `.order_by` can name an output column
+Music.Track.where(.TrackId < 10).select(.Name, .Name.len() as chars).order_by(.chars.desc(), .Name)!;
+Music.Track.join(Music.Album).where(.Album.ArtistId == 1).select(.Track.Name, .Album.Title as album).order_by(.album, .Name).limit(5)!;
+
+-- a method of values after a finished query uses the query's value: albums whose first track
+-- (by id) has a composer
+Music.Album
+  .where(a => a.AlbumId < 6 && Music.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId).order_by(.TrackId).select(.Composer).first().is_some())
+  .order_by(.AlbumId)
+  .select(.Title)!;
