@@ -114,7 +114,8 @@ Music.Track.all_rows().where(.TrackId > 1).select(.Name)!; -- ERROR: redundant .
   Details in §23.
 - Inside a fn body, `let name = query;` is a CTE of the statement the fn produces (SQL name
   `fn.name`). It is computed once per statement, so it cannot depend on the caller's row (E0356;
-  use `alias` for that). `let rec` (E0110) and `let view` / `let temp` (E0349) are top-level only.
+  use `alias` for that). `let rec` works there too (§27); `let view` / `let temp` (E0349) are
+  top-level only.
 - All bindings are immutable.
 
 ```
@@ -139,6 +140,8 @@ chain.all_rows().all_cols()!;
   (a local `let` is a CTE of the statement the fn produces, §5, §26).
 - `tx { }` is allowed only at the top level of a script, not inside fns.
 - fns can call other fns. Recursion is an error (inlining must terminate).
+- A call passes arguments by position, by name, or both: `f(1, 2)`, `f(lo: 1, hi: 2)`,
+  `f(1, hi: 2)` (§27).
 
 Two forms:
 
@@ -1388,8 +1391,10 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - Milestone 7 (done): scalar subqueries, `let` inside fn bodies, record types, `raw<T>`, `use`,
   `.like()` with a computed pattern, `i32()` narrowing, joining a query, dropping views,
   `let rec view` / `let rec temp`, and computed row counts (§26).
-- Everything else in this spec currently reports E0110 "not supported yet". In particular: named
-  arguments outside `.over(...)`, `let rec` inside fns, and the other dialects.
+- Milestone 8 (done): every lint of §13.3, the index prefilters of §22, `#guards`.
+- Milestone 9 (done): `let rec` inside fns, named arguments in fn calls, methods of values on a
+  query used as a value, ordering by output columns (§27). The SQLite dialect is complete.
+- E0110 "not supported yet" now only reports the other dialects (`postgres`, `mysql`, `tsql`).
 
 ## 26. Semantics decided during implementation (milestone 7)
 
@@ -1424,7 +1429,7 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - A `let` is computed once per statement, so it cannot depend on the row the fn is called under,
   not even through a `Query<T>` argument that refers to an enclosing row (E0356, with a help to
   use `alias`, which is substituted where it is used).
-- `let rec` inside a fn is E0110; `let view` / `let temp` inside a fn is E0349 (a view is a schema
+- `let rec` inside a fn is a recursive CTE (§27); `let view` / `let temp` inside a fn is E0349 (a view is a schema
   change of the script). A local `let` named like a table of its database is E0341; an unused one
   raises `unused_let`. `let x = q!;` stays E0102.
 
@@ -1521,3 +1526,59 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   be negative (E0313). A non-constant count is emitted as `max(e, 0)`, with the overflow check of §22.
 - `.truncate(n)` still needs an integer literal (E0313 for anything else, E0320 when it reads the
   row): the length is part of the type.
+
+## 27. Semantics decided during implementation (milestone 9)
+
+**`let rec` inside a fn body**
+- `let rec name = base.union_all(step);` (or `.union`) in a fn body is a recursive CTE of the
+  statement the fn produces, named `fn.name` like any local `let` (`fn.name#2` … for further
+  expansions of a template, which may have other arguments). The rules of a top-level `let rec`
+  apply (E0342, E0301), and the rules of a local `let`: it is computed once per statement, so
+  neither the base nor the step may depend on the caller's row (E0356). The fn may be called
+  under a row (in a `.select` lambda, in a subquery) as long as the `let rec` does not read it.
+- The join of the step with the `let rec` itself is the recursion; `unused_join` never reports it.
+
+**Aliases of enclosing rows inside a local `let`**
+- While a local `let` is checked, the tables of the row the fn is called under keep their SQL
+  aliases reserved: a table of the same name inside the `let` gets its own alias (`Employee_2`).
+  A value of the caller's row that reaches the `let` through a parameter (`f(e.EmployeeId)`) is
+  therefore a reference to an enclosing row and is reported (E0356); it can never be read as a
+  column of the `let`'s own table.
+
+**Named arguments**
+- In a call of an fn defined in the file, an argument may be `name: value`, where `name` is a
+  parameter. Positional arguments come first; named ones follow in any order. Every parameter
+  gets exactly one argument. E0308 reports: a positional argument after a named one, an unknown
+  name (with a suggestion), a parameter given twice, a missing parameter (named in a note).
+- Names are only for calls of fns and for `.over(partition_by: …, order_by: …)` (§21). Built-in
+  functions, methods and `raw<T>` take positional arguments (E0308).
+- Exported fns are not called from YQL; the names of their parameters are in the manifest.
+
+**Methods of values on a query**
+- A method that exists for values but not for queries (`.is_null()`, `.is_some()`, `.len()`,
+  `.lower()`, `.contains(…)`, `.in(…)`, `.between(…)`, the date parts, …) written after a finished
+  query uses the query as a value, under the rules of §26: one column (E0344), at most one row
+  (E0355), a nullable result unless it is an aggregate. `q.first().is_some()` is true when the
+  first row exists and its value is not NULL; `q.exists()` tests for a row.
+- A name that is both (`.truncate`) stays the query method.
+
+**Ordering by output columns**
+- In an `.order_by(...)` after `.select(...)`, a bare `.name` may name an output column: the key
+  is that column's expression. Over one table, a name that is also a column of the table is that
+  column when the output is the column itself (`.select(.TrackId).order_by(.TrackId)`); when the
+  output of that name is something else (`.select(.Milliseconds as Bytes).order_by(.Bytes)`) the
+  name is ambiguous (E0324): the reader of the result sees the output, the table's column is
+  another value, and neither is picked silently. To order by the table's column, order before
+  the `.select`. After `.group_by`, a table column that is not a key cannot be a sort key, so
+  there the output column is meant. Over several tables, where a bare name is never a table
+  column, the output column is the only meaning, and E0323 remains for a name that is neither.
+- This makes a template declared `-> Query<X>` over a join orderable by X's fields.
+- After a set operation, keys are output columns already (§18).
+
+**Messages that are no longer "not supported"**
+- An unknown `#directive` is E0101, with the directives listed and a did-you-mean. `tx`, `create`
+  and `rec` at the start of a statement are E0101 with the form to write (`Db.tx { … }`,
+  `Db.create table …`, `let rec …`). `raw(...)` without a type is E0357.
+- Not checked by design: the body of an alias or template that is never used. Both are
+  substituted where they are used and may read the caller's row, so they have no meaning on their
+  own; the `unused_alias` / `unused_fn` warnings already fail the build.

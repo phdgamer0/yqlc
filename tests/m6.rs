@@ -475,7 +475,7 @@ fn window_errors() {
         ("M.Track.all_rows().select(.Name, sum(.Name).over() as s)!;", "E0316"),
         ("M.Track.all_rows().select(.Name, sum(.Milliseconds).over(order_by: .Name) as r, sum(.Milliseconds) as t)!;", "E0307"),
         ("M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, row_number().over(order_by: .Name) as rn)!;", "E0307"),
-        ("M.Track.all_rows().select(.Name, f(x: 1) as s)!;", "E0110"),
+        ("M.Track.all_rows().select(.Name, f(x: 1) as s)!;", "E0308"),
         ("M.Invoice.where(.InvoiceId < 30).group_by(.CustomerId).select(.CustomerId, sum(row_number().over(order_by: .CustomerId)) as s)!;", "E0351"),
         ("M.Invoice.where(.InvoiceId < 5).select(sum(row_number().over(order_by: .InvoiceId)) as s)!;", "E0351"),
         ("M.Invoice.where(.InvoiceId < 5).group_by(.CustomerId).order_by(max(rank().over(order_by: .CustomerId))).select(.CustomerId, count() as n)!;", "E0351"),

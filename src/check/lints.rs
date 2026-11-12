@@ -272,7 +272,8 @@ impl<'p> Checker<'p, '_> {
             return;
         }
         for (j, join) in sel.joins.iter().enumerate() {
-            if join.kind == JoinKind::Cross {
+            // the join with the `let rec` itself is the recursion, whatever reads it
+            if join.kind == JoinKind::Cross || self.rec_step.as_deref() == Some(join.source.table.as_str()) {
                 continue;
             }
             let alias = join.source.alias.as_str();
@@ -606,6 +607,42 @@ impl<'p> Checker<'p, '_> {
         }
     }
 
+    // ----- named arguments --------------------------------------------------------------------
+
+    /// `name: value` arguments are for calls of fns (`fns`: the file's fn names) and `.over(...)`.
+    /// Anywhere else they are an error (E0308), reported on the code as written.
+    pub(super) fn named_args(&mut self, item: &'p Item, fns: &std::collections::HashSet<&str>) {
+        let mut stack: Vec<&'p Expr> = Vec::new();
+        match &item.kind {
+            ItemKind::Fire { expr, .. } | ItemKind::Bare { expr } | ItemKind::Let { value: expr, .. } | ItemKind::Alias { value: expr, .. } => stack.push(expr),
+            ItemKind::Fn(def) => {
+                stack.extend(def.locals.iter().map(|l| &l.value));
+                stack.push(&def.body);
+            }
+            ItemKind::Tx { stmts, .. } => stack.extend(stmts.iter().map(|(e, _)| e)),
+            _ => {}
+        }
+        while let Some(e) = stack.pop() {
+            let (what, args): (Option<String>, &[crate::ast::Arg]) = match &e.kind {
+                ExprKind::Method { name, args, .. } if name.name != "over" => (Some(format!("`.{}(...)`", name.name)), args),
+                ExprKind::Call { name, args } if !fns.contains(name.name.as_str()) => (Some(format!("`{}(...)`", name.name)), args),
+                ExprKind::Raw { args, .. } => (Some("`raw<T>(...)`".to_string()), args),
+                _ => (None, &[]),
+            };
+            if let Some(what) = what {
+                for n in args.iter().filter_map(|a| a.name.as_ref()) {
+                    self.emit(
+                        Diagnostic::error("E0308", format!("{what} takes no named arguments"))
+                            .primary(n.span.clone(), format!("`{}:` here", n.name))
+                            .note("named arguments are for calls of your own fns and for `.over(partition_by: …, order_by: …)`")
+                            .help("pass the value by position"),
+                    );
+                }
+            }
+            stack.extend(expr_children(e));
+        }
+    }
+
     // ----- syntax lints (pedantic) ------------------------------------------------------------
 
     /// `long_chain`, `mixed_logic` and `magic_number`, judged on the code as written.
@@ -702,7 +739,8 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         ExprKind::Record(fields) => fields.iter().map(|(_, v)| v).collect(),
         ExprKind::If { branches, otherwise } => branches.iter().flat_map(|(c, v)| [c, v]).chain(std::iter::once(&**otherwise)).collect(),
         ExprKind::Match { scrutinee, arms } => std::iter::once(&**scrutinee).chain(arms.iter().map(|(_, v)| v)).collect(),
-        ExprKind::AddColumn { recv, .. } => vec![recv],
+        ExprKind::AddColumn { recv, col, .. } => std::iter::once(&**recv).chain(col.default.iter()).chain(col.attrs.iter().flat_map(|a| a.args.iter())).collect(),
+        ExprKind::CreateTable(t) => t.columns.iter().flat_map(|c| c.default.iter().chain(c.attrs.iter().flat_map(|a| a.args.iter()))).chain(t.attrs.iter().flat_map(|a| a.args.iter())).collect(),
         _ => Vec::new(),
     }
 }

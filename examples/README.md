@@ -59,3 +59,4 @@ of them and runs the SQL they produce on Chinook (programs that write run on a p
 | [45_pedantic.yql](45_pedantic.yql) | A file that passes `#pedantic;`: named numbers, parenthesized logic, ordered limits, short chains |
 | [46_lean_joins_and_lets.yql](46_lean_joins_and_lets.yql) | Joins and `let`s without wasted work: `.join` on NOT NULL foreign keys, `.exists()` instead of a join, `let`s that select what is read |
 | [47_loud_guards.yql](47_loud_guards.yql) | `#guards loud;`: invalid stored values always fail the statement, at the cost of index use |
+| [48_named_args_and_local_rec.yql](48_named_args_and_local_rec.yql) | Named arguments in fn calls, `let rec` inside a fn, ordering by output columns, value methods on a query |

@@ -648,7 +648,12 @@ impl<'p> Checker<'p, '_> {
         }
         if !FUNCTIONS.contains(&n) {
             if FUTURE_FUNCTIONS.contains(&n) {
-                self.emit(Diagnostic::error("E0110", format!("`{n}(...)` is not supported yet")).primary(name.span.clone(), "planned for a later milestone"));
+                // `raw(...)`: the result type is missing
+                self.emit(
+                    Diagnostic::error("E0357", "`raw` needs the type of its result")
+                        .primary(name.span.clone(), "`raw<T>(...)`")
+                        .help("write `raw<i64>(\"sql with {} slots\", values…)`, with the type the SQL returns"),
+                );
             }
             else {
                 let mut d = Diagnostic::error("E0203", format!("cannot find function `{n}`")).primary(name.span.clone(), "unknown function");
@@ -901,7 +906,7 @@ impl<'p> Checker<'p, '_> {
     /// A query used as a value: `(SELECT …)`. It must select one column and provably return at
     /// most one row; SQLite would silently take the first of several. No row gives NULL, so the
     /// value is nullable unless the query aggregates without grouping (always exactly one row).
-    fn scalar_subquery(&mut self, q: QState, sp: Span, row: Option<&Row>) -> Option<TExpr> {
+    pub(super) fn scalar_subquery(&mut self, q: QState, sp: Span, row: Option<&Row>) -> Option<TExpr> {
         if let Some(db) = row.map(|r| r.db.clone()).or_else(|| self.value_db.clone())
             && db != q.db
         {
@@ -1152,9 +1157,6 @@ impl<'p> Checker<'p, '_> {
         if !SCALAR_METHODS.contains(&m) {
             if m == "desc" || m == "asc" {
                 self.emit(Diagnostic::error("E0312", format!("`.{m}()` can only be used inside `.order_by(...)`")).primary(name.span.clone(), "not in an ordering"));
-            }
-            else if FUTURE_SCALAR_METHODS.contains(&m) {
-                self.emit(Diagnostic::error("E0110", format!("`.{m}()` is not supported yet")).primary(name.span.clone(), "planned for a later milestone"));
             }
             else if m == "unwrap" || m == "expect" {
                 self.emit(
