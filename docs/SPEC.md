@@ -1313,8 +1313,11 @@ the value is invalid. This needs SQLite 3.38 or later (JSON built in).
   - `(x ?? d) op r` with `x` a column (integers and `bool` for `== < <= > >=`, text types for `==`):
     if `d op r` is false for literals `d` and `r` (text must differ under every collation), P is
     `x op r`; otherwise `(x op r OR x IS NULL)`, which SQLite answers with two index searches.
-  - The value compared with may read other tables of the query, or the outer row of a correlated
-    subquery: for each of their rows it is a constant SQLite can search the index for.
+  - For integers and `bool`, the value compared with may read other tables of the query, or the
+    outer row of a correlated subquery: for each of their rows it is a constant SQLite can search
+    the index for. Text compares under a collation that SQLite takes from the operands, so for text
+    types the value must read no column (a literal, a parameter, a constant); then P and the test
+    compare under the same collation.
   In an output or under `NOT` there are no prefilters: there, P could turn a guard failure into a
   value computed from invalid data. The `non_sargable` lint (§13.3) reports the comparisons that
   still cannot use an index.

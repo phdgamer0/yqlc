@@ -350,3 +350,67 @@ events_3.all_rows().join(clubs_2, (e, c) => e.student_id == c.student_id).select
     let c = comp_on(&school_db(), &format!("#allow(unenforced_types, \"t\");\n#allow(unused_let_column, \"t\")\n{}", two.replace("\ns.all_rows().select(.lastname)!;", "")), 2);
     assert!(!c.outputs[0].sql.contains("\"lastname\""), "{}", c.outputs[0].sql);
 }
+
+// ----- findings of the milestone-8 reviews ------------------------------------------------------
+
+fn temp_db(name: &str, ddl: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("m8_{name}_{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    Connection::open(&p).unwrap().execute_batch(ddl).unwrap();
+    p.display().to_string()
+}
+
+#[test]
+fn text_prefilters_keep_the_comparisons_collation() {
+    // `A.name` is NOCASE and enforced (unguarded); `B.name` and `C.name` are BINARY and guarded
+    let db = temp_db(
+        "coll",
+        "CREATE TABLE A (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE CHECK (typeof(name) = 'text') CHECK (instr(CAST(name AS BLOB), x'00') = 0));
+         CREATE TABLE B (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         CREATE TABLE C (id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO A VALUES (1, 'abc'), (2, 'ABC');
+         INSERT INTO B VALUES (7, 'ABC');
+         INSERT INTO C VALUES (1, 'abc');",
+    );
+    let rows = |body: &str| -> Vec<Rows> { run(&db, &format!("#allow(unused_join, \"t\")\n{body}"), &[]).into_iter().map(|r| r.0).collect() };
+    for r in rows("M.A.all_rows().join(M.B, (a, b) => a.name == b.name).order_by(.A.id).select(.A.id, .B.id as bid)!;") {
+        assert_eq!(r.unwrap(), vec![vec![Value::Integer(1), Value::Integer(7)], vec![Value::Integer(2), Value::Integer(7)]]);
+    }
+    let body = "let aa = M.A.all_rows().select(.id, .name);\naa.all_rows().join(M.C, (x, c) => (c.name ?? \"zz\") == x.name).order_by(.aa.id).select(.aa.id, .C.id as cid)!;";
+    for r in rows(body) {
+        assert_eq!(r.unwrap(), vec![vec![Value::Integer(1), Value::Integer(1)], vec![Value::Integer(2), Value::Integer(1)]]);
+    }
+}
+
+#[test]
+fn lint_review_findings() {
+    // an `#allow` on a fn covers the `let`s inside it
+    quiet("unused_let_column", "#allow(unused_let_column, \"r\")\n--- x\nfn h(a: i64) {\n  let s = M.Artist.where(.ArtistId > a).select(.ArtistId, .Name);\n  s.all_rows().select(.ArtistId)!\n}");
+    // columns read by a view count
+    quiet("unused_let_column", "let a = M.Album.where(.AlbumId > 3).select(.AlbumId, .Title);\nlet view v = a.all_rows().select(.Title)!;\na.all_rows().select(.AlbumId)!;");
+    // a joined query is not called a `let`
+    let c = comp_on(&chinook(), "#allow(unenforced_types, \"t\");\nM.Track.all_rows().left_join(M.Album.where(.ArtistId == 1).all_cols(), (t, a) => (t.AlbumId ?? 0) == a.AlbumId).select((t, a) => (t.Name, a.Title ?? \"\" as title))!;", 1);
+    let d = c.diags.iter().find(|d| d.code_str() == "unused_let_column").expect("fires");
+    assert!(d.message.starts_with("the joined query computes"), "{}", d.message);
+    // another part of the filter already uses an index
+    quiet("leading_wildcard", "--- x\nfn f(a: i64, s: String) = M.Track.where(.TrackId == a && .Name.contains(s)).select(.Name)!;");
+    quiet("non_sargable", "M.Track.where(.TrackId == 3 && (.AlbumId ?? 0) + 1 == 2).select(.Name)!;");
+    // money is the last word of the name; a money column cast and named like money is one warning
+    quiet("float_money", "M.Track.where(.TrackId < 5).select(.Name, f64(.Milliseconds) as total_ms)!;");
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(f64(.UnitPrice) as price)!;").iter().filter(|c| *c == "float_money").count(), 1);
+    // a constant from a template parameter is right for other arguments
+    quiet("contradiction", "fn tracks(all: bool, min: i64) = M.Track.where(all || .Milliseconds > min);\ntracks(false, 300000).select(.Name)!;");
+    quiet("tautology", "fn tracks(all: bool, min: i64) = M.Track.where(.TrackId > 0 && (all || .Milliseconds > min));\ntracks(true, 300000).select(.Name)!;");
+    // a window over the join reads it
+    quiet("unused_join", "M.Album.all_rows().join(M.Track).select(.Album.Title, count().over(partition_by: .Album.AlbumId) as tracks).distinct()!;");
+}
+
+#[test]
+fn imported_lets_are_not_judged_for_columns() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("m8_use_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib/m.yql"), format!("#M = sqlite(\"{}\");\nlet albums = M.Album.where(.AlbumId > 0).select(.AlbumId, .Title, .ArtistId);\n", chinook())).unwrap();
+    let src = "use \"./lib/m.yql\";\n#allow(unenforced_types, \"t\");\nalbums.all_rows().select(.Title)!;\n";
+    let c = compile(src, "main.yql", &FsLoader { base_dir: dir }, &Options::default());
+    assert!(!c.diags.iter().any(|d| d.code_str() == "unused_let_column"), "{:?}", c.diags);
+}

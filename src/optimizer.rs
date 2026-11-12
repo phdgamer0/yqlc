@@ -487,17 +487,21 @@ fn column_names<'a>(e: &'a TExpr, out: &mut Vec<&'a str>) {
 /// filters and values are not collected here), or for a `let` whose columns decide its rows
 /// (recursive, distinct, combined, or limited without an order).
 pub(crate) fn unused_cte_columns(s: &Stmt, i: usize) -> Option<Vec<usize>> {
-    let main: &Select = match &s.kind {
-        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => sel,
-        _ => return None,
-    };
-    let c = &s.ctes[i];
+    match &s.kind {
+        StmtKind::Select(sel) | StmtKind::Insert(Insert { source: InsertSource::Query(sel), .. }) => unused_columns_of(&s.ctes, sel, i),
+        _ => None,
+    }
+}
+
+/// `unused_cte_columns` for the `let`s `ctes` of the query `main` (a statement's, or a view's).
+pub(crate) fn unused_columns_of(ctes: &[crate::ir::Cte], main: &Select, i: usize) -> Option<Vec<usize>> {
+    let c = &ctes[i];
     if c.recursive || c.select.distinct || unordered_limit(&c.select) || !c.select.compound.is_empty() {
         return None;
     }
     let mut names: Vec<&str> = Vec::new();
     let mut exprs: Vec<&TExpr> = Vec::new();
-    let parts: Vec<&Select> = s.ctes.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, o)| &o.select).chain(std::iter::once(main)).collect();
+    let parts: Vec<&Select> = ctes.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, o)| &o.select).chain(std::iter::once(main)).collect();
     for sel in parts {
         exprs.extend(sel.exprs());
         names.extend(sel.cols.iter().map(|c| c.name.as_str()));
