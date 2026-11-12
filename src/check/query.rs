@@ -1517,10 +1517,19 @@ impl<'p> Checker<'p, '_> {
         let (db, table, tspan) = match self.expr(&args[0].expr, None) {
             Val::Table { db, table, span } => (db, table, span),
             Val::Error => return false,
-            Val::Query(_) => {
-                self.emit(Diagnostic::error("E0110", "joining a query (subquery) is not supported yet").primary(args[0].expr.span.clone(), "expected a table such as `Music.Album`"));
+            Val::Query(_) if args.len() == 1 && kind != JoinKind::Cross => {
+                self.emit(
+                    Diagnostic::error("E0503", "joining a query needs a join condition")
+                        .primary(args[0].expr.span.clone(), "a query, not a table")
+                        .note("foreign keys belong to tables; the query's columns may not be the table's")
+                        .help("give the condition, e.g. `.join(q, (t, x) => t.AlbumId == x.AlbumId)`"),
+                );
                 return false;
             }
+            Val::Query(sub) => match self.join_query(*sub, &args[0].expr.span) {
+                Some((db, table)) => (db, table, args[0].expr.span.clone()),
+                None => return false,
+            },
             _ => {
                 self.emit(Diagnostic::error("E0312", "expected a table to join").primary(args[0].expr.span.clone(), "not a table").help("e.g. `.join(Music.Album)`"));
                 return false;
