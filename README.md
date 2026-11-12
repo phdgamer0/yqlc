@@ -35,7 +35,7 @@ Every value is what its type says or the statement fails: parameters, and column
 
 - **[The YQL Programming Language](docs/BOOK.md)**: the book. Start here. It covers the language from the first program to schema changes, the compiler, diagnostics and a cookbook.
 - [Language specification](docs/SPEC.md): the precise rules. It is the source of truth for the syntax.
-- [Examples](examples/README.md): 39 small programs, from beginner to advanced, all compiled and run by the test suite.
+- [Examples](examples/README.md): 43 small programs, from beginner to advanced, all compiled and run by the test suite.
 - [Editor support](editors/README.md): VS Code extension and Neovim plugin (highlighting, plus a language server with diagnostics, quick fixes, completion and hover).
 
 ## Install
@@ -56,8 +56,9 @@ yqlc explain E0301              # explain an error code or lint
 - functions and exported prepared statements
 - inserts, updates, deletes and upserts
 - transactions
-- `if`/`match`, subqueries, set operations and recursive CTEs
-- table changes: `create table`, `add_column`, `drop`, …
+- `if`/`match`, subqueries (also as values and in joins), set operations and recursive CTEs
+- record types, `let` inside functions, modules (`use`) and a checked `raw<T>` escape hatch
+- table changes: `create table`, `add_column`, `drop`, views, …
 
 PostgreSQL, MySQL and T-SQL are designed in the spec but not built yet. The book's [Appendix E](docs/BOOK.md#appendix-e-what-is-not-implemented-yet) lists what is still missing.
 

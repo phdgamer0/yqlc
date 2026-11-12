@@ -193,6 +193,18 @@ impl QState {
         Self::earliest(vec![("limit", self.limit.as_ref().map(|l| l.1.clone())), ("offset", self.offset.as_ref().map(|o| o.1.clone())), ("first", self.first.clone())])
     }
 
+    /// The output columns, when they are known before the query is finished: its `.select(...)`,
+    /// or every column of its single, ungrouped source.
+    pub(super) fn output_columns(&self) -> Option<Vec<(String, Ty)>> {
+        if let Some((cols, _)) = &self.select {
+            return Some(cols.iter().map(|c| (c.name.clone(), c.expr.ty.clone())).collect());
+        }
+        if self.compound.is_some() || self.group.is_some() || self.sources.len() != 1 {
+            return None;
+        }
+        Some(self.sources[0].table.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect())
+    }
+
     pub(super) fn select_has_agg(&self) -> bool {
         self.select.as_ref().is_some_and(|(cols, _)| cols.iter().any(|c| c.expr.has_agg()))
     }
@@ -223,24 +235,88 @@ fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
     e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys))
 }
 
-/// Column references inside the subqueries of `e` that point at tables outside those subqueries.
-fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
-    let (TKind::Exists { select, .. } | TKind::InSubquery { select, .. }) = &e.kind else { return Vec::new() };
-    let inner = select_aliases(select);
-    let mut out = Vec::new();
-    let mut stack: Vec<&TExpr> = select.exprs();
-    while let Some(x) = stack.pop() {
-        if let TKind::Column { table, .. } = &x.kind
-            && !inner.iter().any(|a| a == table)
-        {
-            out.push(x);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValueRows {
+    /// An aggregate without grouping: always one row.
+    One,
+    AtMostOne,
+    Many,
+}
+
+/// How many rows a query used as a value can return.
+pub(super) fn value_rows(sel: &Select) -> ValueRows {
+    let limit = sel.limit.as_ref().map(|l| match l.kind {
+        TKind::Int(n) => Some(n),
+        _ => None,
+    });
+    if sel.compound.is_empty() && sel.group_by.is_empty() && sel.cols.iter().any(|c| c.expr.has_agg()) {
+        return if sel.offset.is_none() && matches!(limit, None | Some(Some(1..))) { ValueRows::One } else { ValueRows::AtMostOne };
+    }
+    if sel.one || matches!(limit, Some(Some(..=1))) {
+        return ValueRows::AtMostOne;
+    }
+    if sel.compound.is_empty() && sel.joins.is_empty() {
+        let pinned = pinned_by_wheres(sel);
+        if sel.from.keys.iter().any(|(cols, _)| cols.iter().all(|c| pinned.contains(&c.as_str()))) {
+            return ValueRows::AtMostOne;
         }
-        stack.extend(x.children());
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &x.kind {
-            stack.extend(select.exprs());
+    }
+    ValueRows::Many
+}
+
+/// Columns of the FROM table that the filters fix to one value each (`c == x`, `x` not reading
+/// the table). Unique keys are BINARY; a text column compared with another column on the left
+/// would use that column's collation, so that form does not count.
+fn pinned_by_wheres(sel: &Select) -> Vec<&str> {
+    use crate::optimizer::{carries_collation, conjuncts, mentions, stored_as_text};
+    let alias = sel.from.alias.as_str();
+    fn col<'a>(e: &'a TExpr, alias: &str) -> Option<&'a str> {
+        match &e.unguarded().kind {
+            TKind::Column { table, name } if table == alias => Some(name.as_str()),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    for c in sel.wheres.iter().flat_map(conjuncts) {
+        let TKind::Binary { op: BinOp::Eq, lhs, rhs } = &c.kind else { continue };
+        // raw SQL may read the table by name
+        let opaque = |e: &TExpr| mentions(e, alias) || has_raw(e);
+        match (col(lhs, alias), col(rhs, alias)) {
+            (Some(n), None) if !opaque(rhs) => out.push(n),
+            (None, Some(n)) if !opaque(lhs) && (!stored_as_text(&lhs.ty.base) || !carries_collation(lhs)) => out.push(n),
+            _ => {}
         }
     }
     out
+}
+
+/// Column references inside the subqueries of `e` that point at tables outside those subqueries.
+pub(super) fn subquery_outer_refs(e: &TExpr) -> Vec<&TExpr> {
+    let Some(select) = e.subquery() else { return Vec::new() };
+    let mut out = Vec::new();
+    // each expression with the aliases declared by the selects around it (inside `e`)
+    let mut stack: Vec<(&TExpr, std::rc::Rc<Vec<String>>)> = Vec::new();
+    let inner = std::rc::Rc::new(select_aliases(select));
+    stack.extend(select.exprs().into_iter().map(|x| (x, inner.clone())));
+    while let Some((x, scope)) = stack.pop() {
+        if let TKind::Column { table, .. } = &x.kind
+            && !scope.iter().any(|a| a == table)
+        {
+            out.push(x);
+        }
+        stack.extend(x.children().into_iter().map(|c| (c, scope.clone())));
+        if let Some(select) = x.subquery() {
+            let mut nested = (*scope).clone();
+            nested.extend(select_aliases(select));
+            let nested = std::rc::Rc::new(nested);
+            stack.extend(select.exprs().into_iter().map(|c| (c, nested.clone())));
+        }
+    }
+    out
+}
+
+fn has_raw(e: &TExpr) -> bool {
+    matches!(e.kind, TKind::Raw { .. }) || e.children().iter().any(|c| has_raw(c)) || e.subquery_exprs().iter().any(|c| has_raw(c))
 }
 
 fn select_aliases(s: &Select) -> Vec<String> {
@@ -439,10 +515,10 @@ impl<'p> Checker<'p, '_> {
             return Val::Error;
         }
         let mut q = q;
-        if let Some(outer) = self.outer.last()
-            && outer.db != q.db
+        if let Some(db) = self.outer.last().map(|o| o.db.clone()).or_else(|| self.value_db.clone())
+            && db != q.db
         {
-            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{}`", q.db, outer.db)).primary(q.source_span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
+            self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(q.source_span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return Val::Error;
         }
         if q.select.is_none() && q.all_cols.is_none() && q.compound.is_none() {
@@ -916,14 +992,16 @@ impl<'p> Checker<'p, '_> {
                 self.not_null(&t, &format!("as a {what}"));
                 None
             }
-            _ => {
-                self.emit(
-                    Diagnostic::error("E0110", format!("a computed {what} is not supported yet"))
-                        .primary(t.span, "expected an integer literal or a parameter")
-                        .note("pass the value as a parameter of an exported fn instead"),
-                );
+            // computed once for the statement (SQLite evaluates it before reading rows)
+            _ if t.has_column() || t.has_agg() || t.has_window() => {
+                self.emit(Diagnostic::error("E0320", format!("a {what} cannot depend on the row")).primary(t.span, "reads the current row").help("use a literal, a parameter, or a value computed from them"));
                 None
             }
+            _ if t.ty.nullable => {
+                self.not_null(&t, &format!("as a {what}"));
+                None
+            }
+            _ => Some(t),
         }
     }
 
@@ -933,7 +1011,7 @@ impl<'p> Checker<'p, '_> {
         match t.kind {
             TKind::Int(n) => Some(n),
             _ => {
-                self.emit(Diagnostic::error("E0110", "only integer literals are supported here for now").primary(t.span, "expected an integer literal").note("the result type `String<N>` needs N at compile time"));
+                self.emit(Diagnostic::error("E0313", "the length must be an integer literal").primary(t.span, "expected an integer literal").note("the result type `String<N>` needs N at compile time"));
                 None
             }
         }
@@ -1140,6 +1218,13 @@ impl<'p> Checker<'p, '_> {
     }
 
     fn m_insert(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        let saved = self.value_db.replace(q.db.clone());
+        let ok = self.m_insert_inner(q, name, args, call);
+        self.value_db = saved;
+        ok
+    }
+
+    fn m_insert_inner(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
         if q.has_any_method() || q.all_rows.is_some() || q.via_alias.is_some() {
             self.emit(
                 Diagnostic::error("E0332", "`.insert(...)` must be called directly on a table")
@@ -1452,10 +1537,19 @@ impl<'p> Checker<'p, '_> {
         let (db, table, tspan) = match self.expr(&args[0].expr, None) {
             Val::Table { db, table, span } => (db, table, span),
             Val::Error => return false,
-            Val::Query(_) => {
-                self.emit(Diagnostic::error("E0110", "joining a query (subquery) is not supported yet").primary(args[0].expr.span.clone(), "expected a table such as `Music.Album`"));
+            Val::Query(_) if args.len() == 1 && kind != JoinKind::Cross => {
+                self.emit(
+                    Diagnostic::error("E0503", "joining a query needs a join condition")
+                        .primary(args[0].expr.span.clone(), "a query, not a table")
+                        .note("foreign keys belong to tables; the query's columns may not be the table's")
+                        .help("give the condition, e.g. `.join(q, (t, x) => t.AlbumId == x.AlbumId)`"),
+                );
                 return false;
             }
+            Val::Query(sub) => match self.join_query(*sub, &args[0].expr.span) {
+                Some((db, table)) => (db, table, args[0].expr.span.clone()),
+                None => return false,
+            },
             _ => {
                 self.emit(Diagnostic::error("E0312", "expected a table to join").primary(args[0].expr.span.clone(), "not a table").help("e.g. `.join(Music.Album)`"));
                 return false;
@@ -1853,5 +1947,5 @@ fn ir_from(s: &Source) -> From {
         .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
         .collect();
     let collations = t.columns.iter().filter(|c| c.collation != "BINARY").map(|c| (c.name.clone(), c.collation.clone())).collect();
-    From { table: t.name.clone(), alias: s.alias.clone(), keys, collations }
+    From { table: t.sql_name.clone().unwrap_or_else(|| t.name.clone()), alias: s.alias.clone(), keys, collations }
 }

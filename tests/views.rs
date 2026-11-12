@@ -83,9 +83,10 @@ fn view_errors() {
         ("let view v = M.Album.where(.ArtistId < 3).select(.AlbumId);", "E0105"),
         ("let x = M.Album.where(.ArtistId < 3).select(.AlbumId)!;", "E0102"),
         ("let view Album = M.Album.where(.ArtistId < 3).select(.AlbumId)!;", "E0341"),
-        ("let rec view r = M.Album.where(.ArtistId < 3).select(.AlbumId)!;", "E0110"),
+        ("let rec view r = M.Album.where(.ArtistId < 3).select(.AlbumId)!;", "E0342"),
         ("v.all_rows().select(.AlbumId)!;\nlet view v = M.Album.where(.ArtistId < 3).select(.AlbumId)!;", "E0203"),
-        ("let view v = M.Album.where(.ArtistId < 3).select(.AlbumId)!;\nM.v.all_rows().drop()!;", "E0336"),
+        ("let view v = M.Album.where(.ArtistId < 3).select(.AlbumId)!;\nM.v.all_rows().drop()!;", "E0306"),
+        ("let view v = M.Album.where(.ArtistId < 3).select(.AlbumId)!;\nM.v.truncate()!;", "E0336"),
     ] {
         let got = codes(&db, &format!("#allow(unenforced_types, \"t\");\n{body}"));
         assert!(got.contains(&code.to_string()), "{body}: {got:?}");

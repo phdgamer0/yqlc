@@ -16,6 +16,8 @@ pub enum StrMatch {
     Contains,
     StartsWith,
     EndsWith,
+    /// `.like(pattern)` with a pattern that is not a literal (converted to GLOB at run time).
+    Like,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +156,10 @@ pub enum TKind {
     /// `x.in(q)`. `skip_nulls`: the subquery's column is nullable, so NULLs are filtered out and
     /// membership is a plain true/false.
     InSubquery { expr: Box<TExpr>, select: Box<Select>, skip_nulls: bool, correlated: bool },
+    /// `raw<T>(...)`: SQL text around the slot values (`parts` has one more element than `args`).
+    Raw { parts: Vec<String>, args: Vec<TExpr> },
+    /// A query used as a value: one column, at most one row (none gives NULL).
+    Subquery { select: Box<Select>, correlated: bool },
     /// A parameter of an exported fn, bound at run time. `index` is 0-based.
     Param { index: usize, name: String },
     /// A window function (boxed: it is large and rare).
@@ -348,6 +354,8 @@ pub struct Export {
     pub name: String,
     pub doc: Option<String>,
     pub params: Vec<ExportParam>,
+    /// The record type named by the return annotation (`-> TrackAlbum`), for the manifest.
+    pub result_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -412,6 +420,8 @@ pub enum Ddl {
     DropColumn { table: String, column: String },
     AddIndex { table: String, name: String, cols: Vec<String> },
     Drop { table: String },
+    /// `.drop()` on a view (`let view`, `let temp` or one the database has).
+    DropView { name: String },
     Truncate { table: String },
     /// `let view` / `let temp`: `CREATE [TEMP] VIEW name AS [WITH …] select`.
     CreateView { name: String, select: Box<Select>, temp: bool, ctes: Vec<Cte> },
@@ -423,7 +433,7 @@ impl Ddl {
         match self {
             Ddl::CreateTable(t) => &t.name,
             Ddl::CreateView { name, .. } => name,
-            Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } => table,
+            Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } | Ddl::DropView { name: table } => table,
         }
     }
 }
@@ -664,7 +674,7 @@ impl TExpr {
             TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => vec![expr],
             TKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
             TKind::StrMatch { expr, pat, .. } => vec![expr, pat],
-            TKind::Func { args, .. } => args.iter().collect(),
+            TKind::Func { args, .. } | TKind::Raw { args, .. } => args.iter().collect(),
             TKind::InList { expr, items } => std::iter::once(&**expr).chain(items.iter()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
@@ -682,7 +692,7 @@ impl TExpr {
             TKind::Unary { expr, .. } | TKind::IsNull { expr, .. } | TKind::Like { expr, .. } | TKind::Cast { expr, .. } | TKind::Truncate { expr, .. } => vec![expr],
             TKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
             TKind::StrMatch { expr, pat, .. } => vec![expr, pat],
-            TKind::Func { args, .. } => args.iter_mut().collect(),
+            TKind::Func { args, .. } | TKind::Raw { args, .. } => args.iter_mut().collect(),
             TKind::InList { expr, items } => std::iter::once(&mut **expr).chain(items.iter_mut()).collect(),
             TKind::Between { expr, lo, hi } => vec![expr, lo, hi],
             TKind::Agg { arg: Some(a), .. } => vec![a],
@@ -694,9 +704,24 @@ impl TExpr {
         }
     }
 
+    /// The query of `.exists()`, `.in(q)` or a scalar subquery.
+    pub fn subquery(&self) -> Option<&Select> {
+        match &self.kind {
+            TKind::Exists { select, .. } | TKind::InSubquery { select, .. } | TKind::Subquery { select, .. } => Some(select),
+            _ => None,
+        }
+    }
+
+    pub fn subquery_mut(&mut self) -> Option<&mut Select> {
+        match &mut self.kind {
+            TKind::Exists { select, .. } | TKind::InSubquery { select, .. } | TKind::Subquery { select, .. } => Some(select),
+            _ => None,
+        }
+    }
+
     /// The tables read by the subqueries in this tree.
     pub fn subquery_tables(&self, out: &mut Vec<String>) {
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &self.kind {
+        if let Some(select) = self.subquery() {
             out.extend(select.tables());
         }
         for c in self.children() {
@@ -707,7 +732,7 @@ impl TExpr {
     /// Every expression inside the subqueries of this tree (for checks such as "uses parameters").
     pub fn subquery_exprs(&self) -> Vec<&TExpr> {
         let mut out = Vec::new();
-        if let TKind::Exists { select, .. } | TKind::InSubquery { select, .. } = &self.kind {
+        if let Some(select) = self.subquery() {
             out.extend(select.exprs());
         }
         for c in self.children() {
@@ -729,7 +754,7 @@ impl TExpr {
                 expr.rename_alias(from, to);
                 pat.rename_alias(from, to);
             }
-            TKind::Func { args, .. } => args.iter_mut().for_each(|a| a.rename_alias(from, to)),
+            TKind::Func { args, .. } | TKind::Raw { args, .. } => args.iter_mut().for_each(|a| a.rename_alias(from, to)),
             TKind::InList { expr, items } => {
                 expr.rename_alias(from, to);
                 items.iter_mut().for_each(|a| a.rename_alias(from, to));
@@ -754,7 +779,7 @@ impl TExpr {
                     o.rename_alias(from, to);
                 }
             }
-            TKind::Exists { select, .. } => select.rename_alias(from, to),
+            TKind::Exists { select, .. } | TKind::Subquery { select, .. } => select.rename_alias(from, to),
             TKind::InSubquery { expr, select, .. } => {
                 expr.rename_alias(from, to);
                 select.rename_alias(from, to);
@@ -783,6 +808,16 @@ impl TExpr {
             || self.subquery_exprs().iter().any(|c| c.has_param_index(index))
     }
 
+    /// Whether the value is known only when the statement runs: it reads a row, a parameter or
+    /// a subquery (otherwise it is a constant the checker has already evaluated).
+    pub fn is_runtime(&self) -> bool {
+        self.has_column() || self.has_param() || self.has_subquery()
+    }
+
+    pub fn has_subquery(&self) -> bool {
+        self.subquery().is_some() || self.children().iter().any(|c| c.has_subquery())
+    }
+
     pub fn has_agg(&self) -> bool {
         matches!(self.kind, TKind::Agg { .. }) || self.children().iter().any(|c| c.has_agg())
     }
@@ -793,7 +828,7 @@ impl TExpr {
 
     /// Whether the value depends on the current row.
     pub fn has_column(&self) -> bool {
-        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. })
+        matches!(self.kind, TKind::Column { .. } | TKind::Window(_) | TKind::Exists { correlated: true, .. } | TKind::InSubquery { correlated: true, .. } | TKind::Subquery { correlated: true, .. } | TKind::Raw { .. })
             || self.children().iter().any(|c| c.has_column())
     }
 
@@ -826,7 +861,9 @@ impl TExpr {
                 a.is_some() == b.is_some() && x.len() == y.len() && o.is_some() == p.is_some()
             }
             // subqueries are never treated as equal (conservative for grouping, de-duplication, tautologies)
-            (TKind::Exists { .. } | TKind::InSubquery { .. }, _) => false,
+            (TKind::Exists { .. } | TKind::InSubquery { .. } | TKind::Subquery { .. }, _) => false,
+            // raw SQL may be nondeterministic (`random()`)
+            (TKind::Raw { .. }, _) => false,
             (a, b) if self.children().is_empty() && other.children().is_empty() => a == b,
             _ => false,
         };

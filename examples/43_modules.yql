@@ -1,0 +1,17 @@
+-- 43: Modules with `use`.
+-- `use "./lib/catalog.yql";` imports the definitions of another file: its database, aliases,
+-- `let`s, types and fns (exported fns stay exported). Paths are relative to the importing file, a
+-- file is read once however often it is imported, and import cycles are errors (E0209).
+-- Imported definitions that this file does not use are not reported as unused.
+use "./lib/catalog.yql";
+
+-- an imported alias and template
+by_artist(Music.Album, 1).order_by(.Title).select(.Title)!;
+Music.Track.where(long && .TrackId < 20).order_by(.TrackId).select(.Name)!;
+
+-- an imported `let` becomes a CTE of the statement that uses it
+catalog.where(.album == "Let There Be Rock").order_by(.Name).select(.Name)!;
+
+-- an imported record type; the argument is a finished query (rows and columns chosen)
+fn first_long(q: Query<TrackLine>) -> Query<TrackLine> = q.where(.Name.len() > 80);
+first_long(catalog.all_rows().all_cols()).order_by(.Name).select(.Name, .album)!;

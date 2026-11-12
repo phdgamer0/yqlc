@@ -214,7 +214,7 @@ impl<'a> Parser<'a> {
                 Ok(Some(kind)) => {
                     let span = start..self.prev_end();
                     let attrs = std::mem::take(&mut pending);
-                    items.push(Item { attrs, kind, span });
+                    items.push(Item { attrs, kind, span, imported: false });
                     self.last_item_end = self.prev_end();
                 }
                 Ok(None) => {}
@@ -268,11 +268,7 @@ impl<'a> Parser<'a> {
                     _ => LetLife::Cte,
                 };
                 if life != LetLife::Cte {
-                    let t = self.bump();
-                    if rec {
-                        self.unsupported(t.span.clone(), "`let rec` as a view");
-                        return Err(Reported);
-                    }
+                    self.bump();
                 }
                 let name = self.ident("a name for the `let`")?;
                 self.expect(T::Assign, "`=`")?;
@@ -286,7 +282,7 @@ impl<'a> Parser<'a> {
                                 .primary(at..at, "missing `!`")
                                 .suggest("fire it", at..at, "!", Applicability::MachineApplicable),
                         );
-                        return Err(Reported);
+                        // keep the view, so its uses are not reported too
                     }
                     self.expect_semi()?;
                     return Ok(Some(ItemKind::Let { name, value, rec, life }));
@@ -303,7 +299,26 @@ impl<'a> Parser<'a> {
                 self.expect_semi()?;
                 Ok(Some(ItemKind::Let { name, value, rec, life }))
             }
-            T::Use | T::Type | T::Tx | T::Create | T::Rec => {
+            T::Type => {
+                self.bump();
+                let name = self.ident("a name for the type")?;
+                match self.record_fields() {
+                    Ok(fields) => Ok(Some(ItemKind::TypeDef { name, fields })),
+                    Err(Reported) => {
+                        // uses of the name are follow-on errors
+                        self.recover();
+                        Ok(Some(ItemKind::Unsupported { name: Some(name) }))
+                    }
+                }
+            }
+            T::Use => {
+                self.bump();
+                let p = self.expect(T::String, "a file path such as `\"./common.yql\"`")?;
+                let (path, path_span) = (p.value.clone(), p.span.clone());
+                self.expect_semi()?;
+                Ok(Some(ItemKind::Use { path, path_span }))
+            }
+            T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();
                 self.unsupported(span, &format!("`{}`", t.value));
                 self.bump();
@@ -724,11 +739,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.lambda(start, vec![p])
             }
-            T::Identifier if v == "raw" && self.peek_at(1).token_type == T::Lt => {
-                let s = t.span.clone();
-                self.unsupported(s, "`raw<T>(...)`");
-                Err(Reported)
-            }
+            T::Identifier if v == "raw" && self.peek_at(1).token_type == T::Lt => self.raw(),
             T::Identifier => {
                 let name = Ident { name: v, span: t.span.clone() };
                 self.bump();
@@ -858,22 +869,42 @@ impl<'a> Parser<'a> {
         }
         else if self.eat(T::LBrace) {
             loop {
-                if self.at(T::Alias) {
-                    self.bump();
-                    let n = self.ident("an alias name")?;
-                    self.expect(T::Assign, "`=`")?;
-                    let v = self.expr(0)?;
-                    self.expect_semi()?;
-                    locals.push((n, v));
-                }
-                else if self.at(T::Let) {
-                    let s = self.peek().span.clone();
-                    self.unsupported(s, "`let` inside a fn body");
-                    return Err(Reported);
-                }
-                else {
+                let is_let = self.at(T::Let);
+                if !is_let && !self.at(T::Alias) {
                     break;
                 }
+                self.bump();
+                let rec = is_let && self.at(T::Rec);
+                if rec {
+                    let s = self.bump().span.clone();
+                    self.unsupported(s, "`let rec` inside a fn body");
+                }
+                if is_let && matches!(self.peek().value.as_str(), "view" | "temp") && self.peek_at(1).token_type == T::Identifier {
+                    let s = self.peek().span.clone();
+                    self.err(
+                        Diagnostic::error("E0349", format!("`let {}` cannot be inside a fn", self.peek().value))
+                            .primary(s, "creating a view is a schema change")
+                            .help("define the view at the top level of the script"),
+                    );
+                    // keep parsing the body as a plain `let`
+                    self.bump();
+                }
+                let n = self.ident(if is_let { "a name for the `let`" } else { "an alias name" })?;
+                self.expect(T::Assign, "`=`")?;
+                let v = self.expr(0)?;
+                if is_let && self.at(T::Bang) {
+                    let b = self.peek().span.clone();
+                    self.err(
+                        Diagnostic::error("E0102", "a `let` cannot be fired")
+                            .primary(b.clone(), "`let` names a query; fire the statement that uses it")
+                            .suggest("remove the `!`", b, "", Applicability::MachineApplicable),
+                    );
+                    return Err(Reported);
+                }
+                self.expect_semi()?;
+                // an unsupported `let rec` stays defined (as an error), so its uses are quiet
+                let v = if rec { Expr { kind: ExprKind::Error, span: v.span } } else { v };
+                locals.push(LocalDef { name: n, value: v, is_let });
             }
             body = self.expr(0)?;
             bang = if self.at(T::Bang) { Some(self.bump().span.clone()) } else { None };
@@ -885,6 +916,36 @@ impl<'a> Parser<'a> {
             return Err(Reported);
         }
         Ok(ItemKind::Fn(FnDef { name, params, ret, locals, body, bang, doc }))
+    }
+
+    /// `= { field: T, … };` of a `type` item.
+    fn record_fields(&mut self) -> PResult<Vec<(Ident, TypeExpr)>> {
+        self.expect(T::Assign, "`=`")?;
+        self.expect(T::LBrace, "`{` starting the record's fields")?;
+        let mut fields = Vec::new();
+        while !self.at(T::RBrace) {
+            let f = self.ident("a field name")?;
+            self.expect(T::Colon, "`:`")?;
+            let ty = self.ty()?;
+            fields.push((f, ty));
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::RBrace, "`,` or `}`")?;
+        self.expect_semi()?;
+        Ok(fields)
+    }
+
+    /// `raw<T>(args)` (kept out of `primary`, whose stack frame bounds the nesting depth).
+    #[inline(never)]
+    fn raw(&mut self) -> PResult<Expr> {
+        let start = self.bump().span.start;
+        self.bump();
+        let ty = self.ty()?;
+        self.expect(T::Gt, "`>` closing the type")?;
+        let args = self.args(false)?;
+        Ok(Expr { kind: ExprKind::Raw { ty: Box::new(ty), args }, span: start..self.prev_end() })
     }
 
     /// Accepts `=`, including the `=` half of a `>=` that closed a generic type.
@@ -1148,7 +1209,8 @@ mod tests {
 
     #[test]
     fn unsupported_features() {
-        assert_eq!(parse_codes("use \"x.yql\";"), vec!["E0110"]);
+        assert!(parse_codes("use \"x.yql\";").is_empty());
+        assert_eq!(parse_codes("tx;"), vec!["E0110"]);
         assert!(parse_codes("#impact on;").is_empty());
         assert!(parse_codes("#warn rows > 1000;").is_empty());
     }

@@ -152,19 +152,14 @@ fn datetime_literals_are_canonical() {
 #[test]
 fn no_follow_on_errors() {
     assert_eq!(codes("M.Track.where(.TrackId == 1).select(String(1e20) as s)!;"), ["E0003"]);
-    assert_eq!(codes("type x = M.Track;\nx.select(.Name)!;"), ["E0110"]);
+    assert_eq!(codes("type x = M.Track;\nx.select(.Name)!;"), ["E0101"]);
     assert_eq!(codes("alias a = b;\nalias b = .TrackId > 1;\nM.Track.where(a).select(.Name)!;"), ["E0203"]);
 }
 
 #[test]
 fn unsupported_syntax_says_so() {
-    for body in [
-        "M.Track.where(.TrackId == 1).select(raw<i64>(\"1\") as x)!;",
-        "M.Track.all_rows().select(row_number(order_by: .Name) as n)!;",
-    ] {
-        assert_eq!(codes(body), ["E0110"], "{body}");
-    }
-    assert_eq!(codes("M.Track.where(.TrackId == 1).select(.Name.truncate(.TrackId) as n)!;"), ["E0110"]);
+    assert_eq!(codes("M.Track.all_rows().select(row_number(order_by: .Name) as n)!;"), ["E0110"]);
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(.Name.truncate(.TrackId) as n)!;"), ["E0320"]);
 }
 
 #[test]

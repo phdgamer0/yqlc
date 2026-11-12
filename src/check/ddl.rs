@@ -29,7 +29,7 @@ impl Dml {
             Ddl::RenameColumn { .. } => "rename_column",
             Ddl::DropColumn { .. } => "drop_column",
             Ddl::AddIndex { .. } => "add_index",
-            Ddl::Drop { .. } => "drop",
+            Ddl::Drop { .. } | Ddl::DropView { .. } => "drop",
             Ddl::Truncate { .. } => "truncate",
             Ddl::CreateView { temp: false, .. } => "let view",
             Ddl::CreateView { .. } => "let temp",
@@ -335,7 +335,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let mut ok = true;
         let ty = match self.resolve_type(&def.ty) {
             Some(PType::Value(t)) => t,
-            Some(PType::Query { .. }) => {
+            Some(PType::Query { .. } | PType::Record(_)) => {
                 self.emit(Diagnostic::error("E0347", "a column holds values, not queries").primary(def.ty.span.clone(), "a query type"));
                 return None;
             }
@@ -729,7 +729,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 t.indexes.push(cols.clone());
                 t.index_names.push(name.clone());
             }),
-            Ddl::Drop { table } => {
+            Ddl::Drop { table } | Ddl::DropView { name: table } => {
                 tables.remove(table);
             }
             Ddl::Truncate { .. } => {}
@@ -762,13 +762,14 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let t = &q.sources[0].table;
-        if t.is_view {
+        // a view can be dropped (it holds no rows of its own)
+        if t.is_view && !(m == "drop" && !t.is_cte) {
             let what = if t.is_cte { "a `let`" } else { "a view" };
             self.emit(Diagnostic::error("E0336", format!("`.{m}()` changes a table, and `{}` is {what}", t.name)).primary(call.clone(), "not a table").note("schema changes apply to tables of the database"));
             return false;
         }
-        if !removes_rows && let Some(ar) = q.all_rows.clone() {
-            self.redundant("all_rows", ar, call.clone(), "a schema change does not read or remove rows");
+        if (!removes_rows || t.is_view) && let Some(ar) = q.all_rows.clone() {
+            self.redundant("all_rows", ar, call.clone(), if t.is_view { "a view holds no rows of its own, so dropping it removes none" } else { "a schema change does not read or remove rows" });
             return false;
         }
         true
@@ -963,6 +964,10 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let table = q.sources[0].table.name.clone();
+        if q.sources[0].table.is_view {
+            q.dml = Some((Dml::Ddl(Ddl::DropView { name: table }), call.clone()));
+            return true;
+        }
         let verb = name.name.as_str();
         // rows of other tables would point at nothing: with foreign keys on, SQLite refuses;
         // with them off, the rows are left dangling. Referring tables truncated earlier are fine.
@@ -1016,7 +1021,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 self.invalidate(&db, table, &dspan, &format!("`{table}.{column}` is dropped here"));
                 self.history.push((db.clone(), column.clone(), dspan.clone(), "dropped here".to_string()));
             }
-            Ddl::Drop { table } => {
+            Ddl::Drop { table } | Ddl::DropView { name: table } => {
                 self.invalidate(&db, table, &dspan, &format!("`{table}` is dropped here"));
                 self.history.push((db.clone(), table.clone(), dspan.clone(), "dropped here".to_string()));
                 self.emptied.retain(|(d, t)| !(*d == db && t == table));

@@ -27,6 +27,12 @@ use std::rc::Rc;
 pub trait SchemaLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<Schema, String>;
 
+    /// Reads a file imported with `use` (path relative to the main file's directory): a
+    /// canonical identity (the same file twice is imported once) and its text.
+    fn read_module(&self, _path: &str) -> Result<(String, String), String> {
+        Err("`use` cannot read files here".to_string())
+    }
+
     /// Runs a read-only `SELECT COUNT(*) …` for the row-impact report (docs/SPEC.md §11).
     fn count(&self, _dialect: &str, _conn: &str, _sql: &str) -> Result<i64, String> {
         Err("counting rows is not supported for this database".to_string())
@@ -78,6 +84,46 @@ struct AliasEntry<'p> {
 }
 
 /// `let name = query;`
+/// Whether columns (by name, in any order) match a record exactly: the same names, and each
+/// value fits the field's type (`String<100>` fits `String<200>`, `T` fits `T?`).
+fn same_columns(cols: &[(String, Ty)], rec: &Table) -> bool {
+    cols.len() == rec.columns.len() && cols.iter().all(|(n, t)| rec.column(n).is_some_and(|c| fits(t, &c.ty)))
+}
+
+/// A `let` as a read-only table with the query's output columns.
+fn cte_table(name: &str, sql_name: Option<String>, sel: &Select) -> Rc<Table> {
+    // SQLite gives a CTE column the collation of the column it selects (also through a guard
+    // that states it), and the optimizer must know it
+    let sources: Vec<From> = std::iter::once(sel.from.clone()).chain(sel.joins.iter().map(|j| j.source.clone())).collect();
+        Rc::new(Table {
+            name: name.to_string(),
+            columns: sel
+                .cols
+                .iter()
+                .map(|c| crate::schema::Column {
+                    name: c.name.clone(),
+                    ty: c.expr.ty.clone(),
+                    decl: String::new(),
+                    pk: false,
+                    has_default: false,
+                    generated: false,
+                    rowid_alias: false,
+                    format_checked: true,
+                    length_checked: true,
+                    type_checked: true,
+                    collation: crate::optimizer::expr_collation(&c.expr, &sources).to_string(),
+                })
+                .collect(),
+            fks: Vec::new(),
+            indexes: Vec::new(),
+            unique_keys: Vec::new(),
+            is_view: true,
+            is_cte: true,
+            sql_name,
+            ..Default::default()
+        })
+}
+
 struct CteEntry {
     db: String,
     select: Select,
@@ -140,6 +186,17 @@ struct Row {
 enum PType {
     Value(Ty),
     Query { db: String, table: Rc<Table> },
+    /// `Query<X>` of a record type `X`: any query with exactly X's columns.
+    Record(Rc<Table>),
+}
+
+/// `type X = { … };`
+struct TypeEntry {
+    /// The record as a table with one column per field.
+    table: Rc<Table>,
+    index: usize,
+    span: Span,
+    used: Cell<bool>,
 }
 
 enum LocalKind<'p> {
@@ -147,6 +204,9 @@ enum LocalKind<'p> {
     Query(Val),
     /// `alias` inside a fn body; `order` is its position, for define-before-use.
     Alias(&'p Expr, usize),
+    /// `let` inside a fn body: checked at its first use in an expansion of the fn, then the
+    /// key of its CTE (None after an error).
+    Let { value: &'p Expr, order: usize, fn_name: &'p str, cte: std::cell::RefCell<Option<Option<String>>> },
 }
 
 struct Local<'p> {
@@ -195,6 +255,13 @@ pub struct Checker<'p, 'l> {
     ctes: HashMap<String, CteEntry>,
     /// `let`s referred to by the statement being checked.
     used_ctes: Vec<String>,
+    /// Instances of each `let` inside a fn so far, to give every expansion its own CTE name.
+    local_lets: HashMap<String, usize>,
+    /// Record types (`type X = { … };`).
+    types: HashMap<String, TypeEntry>,
+    /// The database of the statement whose values are checked without a row (insert records):
+    /// subqueries there must run on it too.
+    value_db: Option<String>,
     /// Rows of the enclosing queries while a subquery is checked (innermost last).
     outer: Vec<Row>,
     /// Exported-fn parameters used as interval counts: index -> largest allowed magnitude.
@@ -322,6 +389,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             pending_view: None,
             outer_visible: 0,
             outer_hits: 0,
+            local_lets: HashMap::new(),
+            types: HashMap::new(),
+            value_db: None,
             unresolved: std::collections::HashSet::new(),
             rec_step: None,
             locals: HashMap::new(),
@@ -451,6 +521,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                     }
                 }
                 ItemKind::Alias { name, value } => self.alias_item(i, name, value),
+                ItemKind::TypeDef { name, fields } => self.type_item(i, name, fields),
                 ItemKind::Fire { expr, bang } => match self.fire(expr, bang) {
                     Some((db, kind, one)) => {
                         let ctes = self.take_ctes();
@@ -474,6 +545,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
                 ItemKind::Pedantic => self.pedantic = true,
                 ItemKind::Bare { expr } => self.bare(expr),
+                // replaced by the imported definitions before checking
+                ItemKind::Use { .. } => {}
                 ItemKind::Unsupported { name } => {
                     if let Some(n) = name {
                         self.poisoned.insert(n.name.clone());
@@ -521,7 +594,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // after a cut-off expansion, some definitions were never reached, so "unused" would be wrong
         if !syntax_errors && !self.any_expansion_cut {
             for (name, a) in &self.aliases {
-                if !self.unresolved.contains(name) && !a.used.get() {
+                if !self.unresolved.contains(name) && !a.used.get() && !prog.items[a.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedAlias, format!("alias `{name}` is never used"))
                         .primary(a.span.clone(), "defined here")
                         .help("remove it, or use it in a fired statement");
@@ -530,7 +603,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
             }
             for (name, f) in &self.fns {
-                if !self.unresolved.contains(name) && f.def.bang.is_none() && !f.used.get() {
+                if !self.unresolved.contains(name) && f.def.bang.is_none() && !f.used.get() && !prog.items[f.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedFn, format!("function `{name}` is never used"))
                         .primary(f.def.name.span.clone(), "defined here")
                         .help("a fn without `!` is only inlined where it is called; fire its body with `!` to export it as a prepared statement");
@@ -539,14 +612,21 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
             }
             for (name, c) in &self.ctes {
-                if !self.unresolved.contains(name) && !c.used.get() {
+                if !self.unresolved.contains(name) && !c.used.get() && prog.items.get(c.index).is_none_or(|i| !i.imported) {
                     let mut d = Diagnostic::lint(Lint::UnusedLet, format!("`let {name}` is never used")).primary(c.span.clone(), "defined here");
                     d.item = Some(c.index);
                     unused.push((c.span.start, d));
                 }
             }
+            for (name, t) in &self.types {
+                if !self.unresolved.contains(name) && !t.used.get() && !prog.items[t.index].imported {
+                    let mut d = Diagnostic::lint(Lint::UnusedType, format!("type `{name}` is never used")).primary(t.span.clone(), "defined here");
+                    d.item = Some(t.index);
+                    unused.push((t.span.start, d));
+                }
+            }
             for (name, db) in &self.dbs {
-                if !self.unresolved.contains(name) && !db.used.get() {
+                if !self.unresolved.contains(name) && !db.used.get() && !prog.items[db.index].imported {
                     let mut d = Diagnostic::lint(Lint::UnusedDb, format!("database `{name}` is declared but never used")).primary(db.span.clone(), "declared here");
                     d.item = Some(db.index);
                     unused.push((db.span.start, d));
@@ -609,6 +689,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             .or_else(|| self.aliases.get(name).map(|a| a.span.clone()))
             .or_else(|| self.fns.get(name).map(|f| f.def.name.span.clone()))
             .or_else(|| self.ctes.get(name).map(|c| c.span.clone()))
+            .or_else(|| self.types.get(name).map(|t| t.span.clone()))
     }
 
     /// Whether an SQL alias is already used by an enclosing query.
@@ -643,7 +724,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         names.sort_by_key(|n| self.ctes.get(n).map(|c| c.index).unwrap_or(usize::MAX));
         names.dedup();
-        names.iter().filter_map(|n| self.ctes.get(n)).map(|c| Cte { name: c.table.name.clone(), select: c.select.clone(), recursive: c.recursive }).collect()
+        names.iter().filter_map(|n| self.ctes.get(n).map(|c| Cte { name: n.clone(), select: c.select.clone(), recursive: c.recursive })).collect()
     }
 
     fn duplicate_name(&mut self, name: &Ident) -> bool {
@@ -743,6 +824,16 @@ impl<'p, 'l> Checker<'p, 'l> {
             };
             return self.query_type(inner);
         }
+        if t.path.len() == 1 && t.args.is_empty() && self.types.get(&head.name).is_some_and(|r| r.index < self.visible) {
+            self.types[&head.name].used.set(true);
+            let n = &head.name;
+            self.emit(
+                Diagnostic::error("E0208", format!("`{n}` is a record type, not a value type"))
+                    .primary(t.span.clone(), "a record describes the rows of a query")
+                    .suggest(format!("a query with these columns is `Query<{n}>`"), t.span.clone(), format!("Query<{n}>"), Applicability::MaybeIncorrect),
+            );
+            return None;
+        }
         if t.path.len() != 1 || !SCALAR_TYPES.contains(&head.name.as_str()) {
             let mut d = Diagnostic::error("E0208", format!("unknown type `{}`", t.path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."))).primary(t.span.clone(), "not a type");
             // a table name where a query type is meant: `-> Track` instead of `-> Query<Track>`
@@ -751,7 +842,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.diags.truncate(n_diags);
             if is_table {
                 let written = self.text(&t.span).trim_end_matches('?').to_string();
-                d = d.note(format!("`{written}` is a table; a value of a whole query has the type `Query<{written}>`")).suggest(
+                let what = if self.types.contains_key(&written) { "a record type" } else { "a table" };
+                d = d.note(format!("`{written}` is {what}; a value of a whole query has the type `Query<{written}>`")).suggest(
                     format!("write `Query<{written}>`"),
                     t.span.clone(),
                     format!("Query<{written}>"),
@@ -791,6 +883,15 @@ impl<'p, 'l> Checker<'p, 'l> {
 
     /// `Track` (searched in every database declared so far) or `Music.Track`.
     fn query_type(&mut self, t: &TypeExpr) -> Option<PType> {
+        if t.path.len() == 1
+            && t.args.is_empty()
+            && !t.nullable
+            && let Some(r) = self.types.get(&t.path[0].name)
+            && r.index < self.visible
+        {
+            r.used.set(true);
+            return Some(PType::Record(r.table.clone()));
+        }
         if !t.args.is_empty() || t.nullable || t.path.len() > 2 {
             self.emit(Diagnostic::error("E0208", "expected a table name").primary(t.span.clone(), "e.g. `Query<Track>` or `Query<Music.Track>`"));
             return None;
@@ -955,7 +1056,8 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         let span = def.body.span.clone();
         let ctes = self.take_ctes();
-        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params }), tx: None, one, ctes })
+        let result_type = def.ret.as_ref().filter(|r| r.path.len() == 1 && self.types.contains_key(&r.path[0].name)).map(|r| r.path[0].name.clone());
+        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params, result_type }), tx: None, one, ctes })
     }
 
     /// `let name = query;` and `let rec name = base.union_all(step);`: a named query (CTE), usable
@@ -1001,7 +1103,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return;
         }
-        if life != LetLife::Cte {
+        if life != LetLife::Cte && step.is_none() {
             // a view: a schema change, run by the script; later statements read it like a table
             self.used_ctes = deps;
             let ctes = self.take_ctes();
@@ -1011,34 +1113,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.pending_view = Some(Stmt { db, kind: StmtKind::Ddl(ddl), item: index, span: name.span.start..value.span.end, export: None, tx: None, one: false, ctes: Vec::new() });
             return;
         }
-        let table = |sel: &Select| {
-            Rc::new(Table {
-                name: name.name.clone(),
-                columns: sel
-                    .cols
-                    .iter()
-                    .map(|c| crate::schema::Column {
-                        name: c.name.clone(),
-                        ty: c.expr.ty.clone(),
-                        decl: String::new(),
-                        pk: false,
-                        has_default: false,
-                        generated: false,
-                        rowid_alias: false,
-                        format_checked: true,
-                        length_checked: true,
-                        type_checked: true,
-                        collation: "BINARY".into(),
-                    })
-                    .collect(),
-                fks: Vec::new(),
-                indexes: Vec::new(),
-                unique_keys: Vec::new(),
-                is_view: true,
-                is_cte: true,
-                ..Default::default()
-            })
-        };
+        let table = |sel: &Select| cte_table(&name.name, None, sel);
         let entry = CteEntry { db: db.clone(), table: table(&base), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
         let Some((op_name, step_expr)) = step else {
             self.ctes.insert(name.name.clone(), CteEntry { deps, ..entry });
@@ -1096,6 +1171,34 @@ impl<'p, 'l> Checker<'p, 'l> {
         let e = self.ctes.get_mut(&name.name).expect("inserted above");
         e.select.compound.push((op, step_sel));
         e.deps = deps;
+        if life != LetLife::Cte {
+            // `let rec view`: a view over the recursive query, which keeps the view's name inside
+            // it (`CREATE VIEW x AS WITH RECURSIVE x AS (…) SELECT … FROM x`)
+            let e = self.ctes.remove(&name.name).expect("inserted above");
+            let n = &name.name;
+            let cols = e.select.cols.iter().map(|c| OutCol { expr: texpr(TKind::Column { table: n.clone(), name: c.name.clone() }, c.expr.ty.clone(), name.span.clone()), name: c.name.clone() }).collect();
+            let select = Select {
+                compound: Vec::new(),
+                from: From { table: n.clone(), alias: n.clone(), keys: Vec::new(), collations: Vec::new() },
+                joins: Vec::new(),
+                distinct: false,
+                cols,
+                wheres: Vec::new(),
+                group_by: Vec::new(),
+                having: Vec::new(),
+                order: Vec::new(),
+                limit: None,
+                offset: None,
+                one: false,
+            };
+            self.used_ctes = e.deps.clone();
+            let mut ctes = self.take_ctes();
+            ctes.push(Cte { name: n.clone(), select: e.select, recursive: true });
+            let ddl = Ddl::CreateView { name: n.clone(), select: Box::new(select), temp: life == LetLife::Temp, ctes };
+            self.apply_ddl(&db, &ddl);
+            self.views.insert(n.clone(), (db.clone(), index, name.span.clone()));
+            self.pending_view = Some(Stmt { db, kind: StmtKind::Ddl(ddl), item: index, span: name.span.start..value.span.end, export: None, tx: None, one: false, ctes: Vec::new() });
+        }
     }
 
     /// The query of a `let`: rows must be chosen explicitly (`.where` / `.all_rows()`); all
@@ -1131,6 +1234,193 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         let db = q.db.clone();
         self.finish_select(q, &e.span, e.span.end, true).map(|s| (db, s))
+    }
+
+    /// The first use of a `let` inside a fn body in one expansion of the fn: checks its query and
+    /// registers it as a CTE named `fn.name` (`fn.name_2`, … for later expansions, which may
+    /// get other arguments). The name cannot clash: YQL names never contain a dot.
+    fn local_let(&mut self, id: &Ident, value: &'p Expr, order: usize, fn_name: &str) -> Option<String> {
+        let saved_limit = std::mem::replace(&mut self.local_alias_limit, order);
+        // the query is the same for every row, so it cannot see the rows it is used under
+        let saved_outer = std::mem::replace(&mut self.outer_visible, self.outer.len());
+        let saved_used = std::mem::take(&mut self.used_ctes);
+        let body = self.cte_body(value);
+        let deps = std::mem::replace(&mut self.used_ctes, saved_used);
+        self.local_alias_limit = saved_limit;
+        self.outer_visible = saved_outer;
+        let (db, sel) = body?;
+        // a query argument built under the caller's rows may still refer to them
+        let probe = texpr(TKind::Exists { select: Box::new(sel.clone()), correlated: false }, Ty::bool(), value.span.clone());
+        if let Some(r) = query::subquery_outer_refs(&probe).first() {
+            self.emit(
+                Diagnostic::error("E0356", format!("`let {}` cannot depend on the row it is used under", id.name))
+                    .primary(value.span.clone(), "a `let` is computed once for the whole statement")
+                    .secondary(r.span.clone(), "this refers to an enclosing row")
+                    .help("use `alias` to substitute the query where it is used instead"),
+            );
+            return None;
+        }
+        if let Some(t) = self.dbs.get(&db).and_then(|d| d.tables.as_ref()).and_then(|ts| ts.keys().find(|t| t.eq_ignore_ascii_case(&id.name)).cloned()) {
+            self.emit(
+                Diagnostic::error("E0341", format!("`let {}` has the same name as the table `{db}.{t}`", id.name))
+                    .primary(id.span.clone(), "`.{}.Col` would be ambiguous")
+                    .help("choose a different name"),
+            );
+            return None;
+        }
+        let table = cte_table(&id.name, None, &sel);
+        Some(self.register_local_cte(&format!("{fn_name}.{}", id.name), table, db, sel, deps, &id.span))
+    }
+
+    /// Registers the CTE of a `let` inside a fn or of a record argument, under the SQL name
+    /// `base` (`base_2`, … for later expansions). It is ordered after every top-level `let`
+    /// (they cannot depend on it) and after the local CTEs its query uses, which were
+    /// registered while that query was checked.
+    fn register_local_cte(&mut self, base: &str, table: Rc<Table>, db: String, sel: Select, deps: Vec<String>, span: &Span) -> String {
+        let n = self.local_lets.entry(base.to_string()).or_insert(0);
+        *n += 1;
+        // `#` cannot appear in a YQL name, so no other key can be the same
+        let key = if *n == 1 { base.to_string() } else { format!("{base}#{n}") };
+        let index = usize::MAX / 2 + self.local_lets.values().sum::<usize>();
+        let table = Rc::new(Table { sql_name: Some(key.clone()), ..(*table).clone() });
+        let entry = CteEntry { db, table, select: sel, index, span: span.clone(), used: Cell::new(true), deps, recursive: false };
+        self.ctes.insert(key.clone(), entry);
+        self.used_ctes.push(key.clone());
+        key
+    }
+
+    /// The argument of a `Query<X>` parameter of record type `X`: a finished query with exactly
+    /// X's columns. It becomes a CTE, and the parameter a query over it with X's column types.
+    fn record_arg(&mut self, q: QState, arg: &'p Expr, p: &Param, fn_name: &str, rec: &Rc<Table>) -> Option<Val> {
+        let db = q.db.clone();
+        let (sel, deps) = self.materialize(q, &arg.span, &format!("the argument of `{}: Query<{}>`", p.name.name, rec.name))?;
+        let cols: Vec<(String, Ty)> = sel.cols.iter().map(|c| (c.name.clone(), c.expr.ty.clone())).collect();
+        if !same_columns(&cols, rec) {
+            let missing: Vec<&str> = rec.columns.iter().filter(|c| !cols.iter().any(|(n, _)| *n == c.name)).map(|c| c.name.as_str()).collect();
+            let extra: Vec<&str> = cols.iter().filter(|(n, _)| rec.column(n).is_none()).map(|(n, _)| n.as_str()).collect();
+            let wrong: Vec<String> = cols.iter().filter_map(|(n, t)| rec.column(n).filter(|c| !fits(t, &c.ty)).map(|c| format!("`{n}` is `{t}`, not `{}`", c.ty))).collect();
+            let mut d = Diagnostic::error("E0301", format!("argument `{}` of `{fn_name}` must have the columns of `{}`", p.name.name, rec.name)).primary(arg.span.clone(), "different columns").secondary(p.ty.span.clone(), "parameter declared here");
+            if !missing.is_empty() {
+                d = d.note(format!("missing: {}", missing.join(", ")));
+            }
+            if !extra.is_empty() {
+                d = d.note(format!("not in `{}`: {}", rec.name, extra.join(", ")));
+            }
+            for w in wrong {
+                d = d.note(w);
+            }
+            self.emit(d);
+            return None;
+        }
+        // the record's types, with the collations of the argument's columns
+        let shaped = cte_table(&rec.name, None, &sel);
+        let mut table = (**rec).clone();
+        for c in &mut table.columns {
+            c.collation = shaped.column(&c.name).map_or_else(|| "BINARY".to_string(), |s| s.collation.clone());
+        }
+        let key = self.register_local_cte(&format!("{fn_name}({})", p.name.name), Rc::new(table), db.clone(), sel, deps, &p.name.span);
+        let table = self.ctes[&key].table.clone();
+        Some(Val::Table { db, table, span: arg.span.clone() })
+    }
+
+    /// A finished query that becomes a CTE: it is computed once for the whole statement, so it
+    /// cannot refer to the rows of enclosing queries. Returns it with the CTEs it uses.
+    fn materialize(&mut self, q: QState, span: &Span, what: &str) -> Option<(Select, Vec<String>)> {
+        let saved_used = std::mem::take(&mut self.used_ctes);
+        let sel = self.finish_select(q, span, span.end, false);
+        let deps = std::mem::replace(&mut self.used_ctes, saved_used);
+        let sel = sel?;
+        if let Some(rec) = self.rec_step.clone()
+            && sel.tables().contains(&rec)
+        {
+            self.emit(
+                Diagnostic::error("E0342", format!("the recursive step must read `{rec}` directly, not in {what}"))
+                    .primary(span.clone(), format!("reads `{rec}`"))
+                    .help(format!("join `{rec}` itself in the step, and filter after the join")),
+            );
+            return None;
+        }
+        let probe = texpr(TKind::Exists { select: Box::new(sel.clone()), correlated: false }, Ty::bool(), span.clone());
+        if let Some(r) = query::subquery_outer_refs(&probe).first() {
+            self.emit(
+                Diagnostic::error("E0356", format!("{what} cannot depend on the row it is used under"))
+                    .primary(span.clone(), "it is computed once for the whole statement")
+                    .secondary(r.span.clone(), "this refers to an enclosing row"),
+            );
+            return None;
+        }
+        Some((sel, deps))
+    }
+
+    /// `.join(query, …)`: the query becomes a CTE named after its first table (`Album` for
+    /// `M.Album.where(…).select(…)`), joined like a table with the query's output columns.
+    fn join_query(&mut self, q: QState, span: &Span) -> Option<(String, Rc<Table>)> {
+        let db = q.db.clone();
+        let name = q.sources[0].name.clone();
+        let (sel, deps) = self.materialize(q, span, "a joined query")?;
+        let table = cte_table(&name, None, &sel);
+        let key = self.register_local_cte(&format!("{name}:join"), table, db.clone(), sel, deps, span);
+        Some((db, self.ctes[&key].table.clone()))
+    }
+
+    /// `type X = { field: T, … };`
+    fn type_item(&mut self, index: usize, name: &Ident, fields: &'p [(Ident, TypeExpr)]) {
+        if self.duplicate_name(name) {
+            return;
+        }
+        let tables: Vec<String> = self.db_order.iter().filter(|d| self.dbs[*d].index < index).filter_map(|d| self.dbs[d].tables.as_ref()?.keys().find(|t| **t == name.name).map(|t| format!("{d}.{t}"))).collect();
+        if let Some(t) = tables.first() {
+            self.emit(
+                Diagnostic::error("E0346", format!("type `{}` has the same name as the table `{t}`", name.name))
+                    .primary(name.span.clone(), "already the row type of that table")
+                    .help("choose a different name"),
+            );
+            self.poisoned.insert(name.name.clone());
+            return;
+        }
+        if fields.is_empty() {
+            self.emit(Diagnostic::error("E0208", "a record type needs at least one field").primary(name.span.clone(), "no fields"));
+            self.poisoned.insert(name.name.clone());
+            return;
+        }
+        let mut cols: Vec<OutCol> = Vec::new();
+        let mut ok = true;
+        for (f, t) in fields {
+            if let Some(prev) = cols.iter().find(|c| c.name == f.name) {
+                let prev = prev.expr.span.clone();
+                self.emit(Diagnostic::error("E0205", format!("field `{}` is defined more than once", f.name)).primary(f.span.clone(), "redefined here").secondary(prev, "first defined here"));
+                ok = false;
+                continue;
+            }
+            match self.resolve_type(t) {
+                Some(PType::Value(ty)) => cols.push(OutCol { expr: texpr(TKind::Null, ty, f.span.clone()), name: f.name.clone() }),
+                Some(_) => {
+                    self.emit(Diagnostic::error("E0208", "a record field holds a value, not a query").primary(t.span.clone(), "a query type"));
+                    ok = false;
+                }
+                None => ok = false,
+            }
+        }
+        if !ok {
+            self.poisoned.insert(name.name.clone());
+            return;
+        }
+        let shape = Select {
+            compound: Vec::new(),
+            from: From { table: String::new(), alias: String::new(), keys: Vec::new(), collations: Vec::new() },
+            joins: Vec::new(),
+            distinct: false,
+            cols,
+            wheres: Vec::new(),
+            group_by: Vec::new(),
+            having: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+            one: false,
+        };
+        let table = cte_table(&name.name, None, &shape);
+        self.types.insert(name.name.clone(), TypeEntry { table, index, span: name.span.clone(), used: Cell::new(false) });
     }
 
     /// `DB.tx { s1!; s2!; }`: statements that run in one transaction on one database.
@@ -1215,14 +1505,15 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     fn add_local_aliases(&mut self, frame: &mut HashMap<String, Local<'p>>, def: &'p FnDef) {
-        for (order, (name, value)) in def.locals.iter().enumerate() {
+        for (order, LocalDef { name, value, is_let }) in def.locals.iter().enumerate() {
             if let Some(prev) = frame.get(&name.name) {
                 let prev = prev.span.clone();
                 self.emit(Diagnostic::error("E0205", format!("`{}` is defined more than once", name.name)).primary(name.span.clone(), "redefined here").secondary(prev, "first defined here"));
                 continue;
             }
             self.check_shadow(name);
-            frame.insert(name.name.clone(), Local { kind: LocalKind::Alias(value, order), span: name.span.clone(), used: Cell::new(false) });
+            let kind = if *is_let { LocalKind::Let { value, order, fn_name: &def.name.name, cte: Default::default() } } else { LocalKind::Alias(value, order) };
+            frame.insert(name.name.clone(), Local { kind, span: name.span.clone(), used: Cell::new(false) });
         }
     }
 
@@ -1247,7 +1538,11 @@ impl<'p, 'l> Checker<'p, 'l> {
         let mut unused: Vec<(&String, &Local)> = frame.iter().filter(|(_, l)| !l.used.get()).collect();
         unused.sort_by_key(|(_, l)| l.span.start);
         for (name, l) in unused {
-            let (lint, what) = if matches!(l.kind, LocalKind::Alias(..)) { (Lint::UnusedAlias, "alias") } else { (Lint::UnusedParam, "parameter") };
+            let (lint, what) = match l.kind {
+                LocalKind::Alias(..) => (Lint::UnusedAlias, "alias"),
+                LocalKind::Let { .. } => (Lint::UnusedLet, "`let`"),
+                _ => (Lint::UnusedParam, "parameter"),
+            };
             self.emit(Diagnostic::lint(lint, format!("{what} `{name}` of `{}` is never used", def.name.name)).primary(l.span.clone(), "defined here"));
         }
     }
@@ -1289,7 +1584,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                     wrong(self, format!("the query returns {rows} of ({got}){want}"));
                 }
             }
-            Some(PType::Query { table, .. }) => {
+            Some(PType::Query { table, .. } | PType::Record(table)) => {
                 if r.nullable != select.one {
                     let msg = if select.one {
                         "the query returns at most one row, so the type must end in `?`"
@@ -1424,6 +1719,18 @@ impl<'p, 'l> Checker<'p, 'l> {
                         None
                     }
                 },
+                PType::Record(rec) => match self.expr(&a.expr, row) {
+                    Val::Error => None,
+                    Val::Table { db, table, span } => {
+                        let q = self.new_query(db, table, span);
+                        self.record_arg(q, &a.expr, p, &name.name, &rec).map(LocalKind::Query)
+                    }
+                    Val::Query(q) => self.record_arg(*q, &a.expr, p, &name.name, &rec).map(LocalKind::Query),
+                    _ => {
+                        self.emit(Diagnostic::error("E0301", format!("argument `{}` of `{}` must be a query", p.name.name, name.name)).primary(a.expr.span.clone(), "not a query"));
+                        None
+                    }
+                },
             };
             match kind {
                 Some(k) => {
@@ -1462,6 +1769,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                 (PType::Value(ty), Val::Scalar(s)) => fits(&s.ty, ty),
                 (PType::Query { db, table }, Val::Query(q)) => &q.db == db && q.sources.len() == 1 && q.sources[0].table.name == table.name,
                 (PType::Query { db, table: t1 }, Val::Table { db: d2, table: t2, .. }) => db == d2 && t1.name == t2.name,
+                (PType::Record(r), Val::Query(q)) => q.output_columns().is_some_and(|cols| same_columns(&cols, r)),
+                (PType::Record(r), Val::Table { table, .. }) => same_columns(&table.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect::<Vec<_>>(), r),
                 (_, Val::Error) => true,
                 _ => false,
             };
@@ -1637,6 +1946,32 @@ impl<'p, 'l> Checker<'p, 'l> {
                         }
                     }
                     return Self::at_use_site(v, &id.name, &id.span);
+                }
+                LocalKind::Let { value, order, fn_name, cte } => {
+                    let known = cte.borrow().clone();
+                    let key = match known {
+                        Some(k) => k,
+                        None => {
+                            let (value, order, fn_name) = (*value, *order, *fn_name);
+                            if order >= self.local_alias_limit {
+                                self.emit(Diagnostic::error("E0203", format!("`{}` is used before it is defined", id.name)).primary(id.span.clone(), "used here").help("a `let` must be defined above its first use"));
+                                return Val::Error;
+                            }
+                            let k = self.local_let(id, value, order, fn_name);
+                            if let Some(LocalKind::Let { cte, .. }) = self.locals.get(&id.name).map(|l| &l.kind) {
+                                *cte.borrow_mut() = Some(k.clone());
+                            }
+                            k
+                        }
+                    };
+                    let Some(key) = key else {
+                        self.poisoned_use = true;
+                        return Val::Error;
+                    };
+                    let c = &self.ctes[&key];
+                    let (db, table) = (c.db.clone(), c.table.clone());
+                    self.used_ctes.push(key);
+                    return Val::Table { db, table, span: id.span.clone() };
                 }
                 LocalKind::Alias(value, order) => {
                     let (value, order) = (*value, *order);

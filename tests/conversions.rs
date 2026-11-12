@@ -69,7 +69,7 @@ fn conversions() {
         ("Json(1)", "E0316"),
         ("String(b\"x\")", "E0316"),
         ("String(true)", "E0316"),
-        ("i32(true)", "E0316"),
+        ("i32(\"1\")", "E0316"),
         ("Uuid(uuid\"0f8fad5b-d9cb-469f-a165-70867728950e\")", "E0319"),
     ] {
         let got = codes(&format!("{ONE}.select({body} as x)!;"));

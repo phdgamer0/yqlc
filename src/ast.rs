@@ -35,6 +35,8 @@ pub struct Item {
     pub attrs: Vec<LintAttr>,
     pub kind: ItemKind,
     pub span: Span,
+    /// Defined in a file imported with `use` (it is not reported as unused).
+    pub imported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +67,10 @@ pub enum ItemKind {
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
     /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`
     Let { name: Ident, value: Expr, rec: bool, life: LetLife },
+    /// `use "./common.yql";`: replaced by the definitions of that file before checking.
+    Use { path: String, path_span: Span },
+    /// `type Name = { field: T, … };`: a named record type.
+    TypeDef { name: Ident, fields: Vec<(Ident, TypeExpr)> },
 }
 
 /// A `match` arm pattern: a literal, or `_`.
@@ -100,13 +106,22 @@ pub struct FnDef {
     pub name: Ident,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
-    /// `alias` statements inside a block body, in order.
-    pub locals: Vec<(Ident, Expr)>,
+    /// `alias` and `let` statements inside a block body, in order.
+    pub locals: Vec<LocalDef>,
     pub body: Expr,
     /// The `!` that fires the body: a fired fn is an exported statement.
     pub bang: Option<Span>,
     /// Text of the `---` doc comments directly above the fn.
     pub doc: Option<String>,
+}
+
+/// `alias name = expr;` or `let name = query;` inside a fn body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalDef {
+    pub name: Ident,
+    pub value: Expr,
+    /// `let`: a named query, emitted as a CTE of the statement the fn produces.
+    pub is_let: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +233,8 @@ pub enum ExprKind {
     CreateTable(Box<CreateTable>),
     /// `table.add_column(name: T @attr = default)`
     AddColumn { recv: Box<Expr>, col: Box<ColumnDef>, call_span: Span },
+    /// `raw<T>("sql with {} slots", args…)`: the first argument must be a string literal.
+    Raw { ty: Box<TypeExpr>, args: Vec<Arg> },
     /// Placeholder after a syntax error.
     Error,
 }
