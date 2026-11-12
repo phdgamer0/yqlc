@@ -889,6 +889,7 @@ fn ddl(d: &Ddl) -> String {
         Ddl::DropColumn { table, column } => format!("ALTER TABLE {} DROP COLUMN {};", quote_ident(table), quote_ident(column)),
         Ddl::AddIndex { table, name, cols } => create_index(name, table, cols),
         Ddl::Drop { table } => format!("DROP TABLE {};", quote_ident(table)),
+        Ddl::DropView { name } => format!("DROP VIEW {};", quote_ident(name)),
         // the `let`s the view reads go inside it: a view cannot see the statement's WITH
         // SQLite keeps the text of a view, comments included, but knows no types for computed
         // columns: the YQL types are recorded in a comment that introspection reads back

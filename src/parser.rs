@@ -268,11 +268,7 @@ impl<'a> Parser<'a> {
                     _ => LetLife::Cte,
                 };
                 if life != LetLife::Cte {
-                    let t = self.bump();
-                    if rec {
-                        self.unsupported(t.span.clone(), "`let rec` as a view");
-                        return Err(Reported);
-                    }
+                    self.bump();
                 }
                 let name = self.ident("a name for the `let`")?;
                 self.expect(T::Assign, "`=`")?;
@@ -286,7 +282,7 @@ impl<'a> Parser<'a> {
                                 .primary(at..at, "missing `!`")
                                 .suggest("fire it", at..at, "!", Applicability::MachineApplicable),
                         );
-                        return Err(Reported);
+                        // keep the view, so its uses are not reported too
                     }
                     self.expect_semi()?;
                     return Ok(Some(ItemKind::Let { name, value, rec, life }));

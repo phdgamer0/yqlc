@@ -981,14 +981,16 @@ impl<'p> Checker<'p, '_> {
                 self.not_null(&t, &format!("as a {what}"));
                 None
             }
-            _ => {
-                self.emit(
-                    Diagnostic::error("E0110", format!("a computed {what} is not supported yet"))
-                        .primary(t.span, "expected an integer literal or a parameter")
-                        .note("pass the value as a parameter of an exported fn instead"),
-                );
+            // computed once for the statement (SQLite evaluates it before reading rows)
+            _ if t.has_column() || t.has_agg() || t.has_window() => {
+                self.emit(Diagnostic::error("E0320", format!("a {what} cannot depend on the row")).primary(t.span, "reads the current row").help("use a literal, a parameter, or a value computed from them"));
                 None
             }
+            _ if t.ty.nullable => {
+                self.not_null(&t, &format!("as a {what}"));
+                None
+            }
+            _ => Some(t),
         }
     }
 
@@ -998,7 +1000,7 @@ impl<'p> Checker<'p, '_> {
         match t.kind {
             TKind::Int(n) => Some(n),
             _ => {
-                self.emit(Diagnostic::error("E0110", "only integer literals are supported here for now").primary(t.span, "expected an integer literal").note("the result type `String<N>` needs N at compile time"));
+                self.emit(Diagnostic::error("E0313", "the length must be an integer literal").primary(t.span, "expected an integer literal").note("the result type `String<N>` needs N at compile time"));
                 None
             }
         }

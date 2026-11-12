@@ -164,7 +164,8 @@ fn diff_days_truncates_toward_zero() {
 #[test]
 fn now_and_today_are_utc_and_consistent() {
     let body = format!("{ONE}.select(now() as n, today() as t, now().date() as nd, now().diff_days(datetime\"2000-01-01T00:00:00\") as age)!;");
-    let r = &run(&body, &[])[0];
+    // one level only: the clock may tick between runs at different levels
+    let r = &query(&sql(&body, 1), &[])[0];
     let (n, t, nd) = (text(&r[0]), text(&r[1]), text(&r[2]));
     assert_eq!(n.len(), 19, "{n}");
     assert_eq!(t, nd);
