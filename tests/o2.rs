@@ -13,7 +13,7 @@ fn chinook() -> String {
 
 /// The SQL of the last statement, and the `--explain-opt` notes, at `opt`.
 fn comp(db: &str, body: &str, opt: u8) -> (String, Vec<String>) {
-    let src = format!("#M = sqlite(\"{db}\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n{body}\n");
+    let src = format!("#M = sqlite(\"{db}\"); #allow(unused_join, \"not what these tests are about\"); #allow(unused_let_column, \"not what these tests are about\"); #allow(useless_outer_join, \"not what these tests are about\");\n#allow(unenforced_types, \"Chinook's data is trusted in these tests\");\n#allow(distinct_after_join, \"these tests are about the optimizer\");\n#allow(large_offset, \"these tests are about the optimizer\");\n{body}\n");
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { opt_level: opt, explain_opt: true, ..Options::default() });
     let bad: Vec<_> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).collect();
     assert!(bad.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
@@ -251,7 +251,7 @@ fn filters_on_group_keys_move_into_grouped_lets() {
     let db = chinook();
     let (sql, notes) = o2(&db, "let per = M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n);\nper.where((.AlbumId ?? 0) < 10 && .n > 5).order_by(.n).select(.AlbumId, .n)!;");
     assert!(has(&notes, "moved a filter"), "{notes:?}");
-    assert!(sql.contains("WHERE COALESCE(\"Track\".\"AlbumId\", 0) < 10 GROUP BY"), "{sql}");
+    assert!(sql.contains("WHERE (\"Track\".\"AlbumId\" < 10 OR \"Track\".\"AlbumId\" IS NULL) AND (COALESCE(\"Track\".\"AlbumId\", 0) < 10) GROUP BY"), "{sql}");
     assert!(sql.contains("WHERE \"per\".\"n\" > 5"), "{sql}");
     for body in [
         // on an aggregate, or a column that is not a key

@@ -181,6 +181,17 @@ impl BinOp {
     pub fn is_comparison(self) -> bool {
         matches!(self, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte)
     }
+
+    /// The comparison with its operands swapped (`a < b` is `b > a`); other operators unchanged.
+    pub fn flipped(self) -> BinOp {
+        match self {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Lte => BinOp::Gte,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Gte => BinOp::Lte,
+            o => o,
+        }
+    }
 }
 
 /// A call argument, optionally aliased with `as` (only meaningful in `select`).

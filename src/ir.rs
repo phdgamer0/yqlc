@@ -948,7 +948,7 @@ impl TExpr {
     }
 }
 
-fn compare(op: BinOp, a: i128, b: i128) -> bool {
+pub(crate) fn compare(op: BinOp, a: i128, b: i128) -> bool {
     match op {
         BinOp::Eq => a == b,
         BinOp::Neq => a != b,

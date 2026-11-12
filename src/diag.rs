@@ -59,6 +59,9 @@ pub enum Lint {
     LikeParam,
     UselessDefault,
     UselessNullCheck,
+    UselessOuterJoin,
+    UnusedJoin,
+    UnusedLetColumn,
     InexactDecimal,
     AsciiCaseMapping,
     PlaintextSecret,
@@ -111,6 +114,9 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::LikeParam,
     Lint::UselessDefault,
     Lint::UselessNullCheck,
+    Lint::UselessOuterJoin,
+    Lint::UnusedJoin,
+    Lint::UnusedLetColumn,
     Lint::InexactDecimal,
     Lint::AsciiCaseMapping,
     Lint::PlaintextSecret,
@@ -156,6 +162,9 @@ impl Lint {
             Lint::LikeParam => "like_param",
             Lint::UselessDefault => "useless_default",
             Lint::UselessNullCheck => "useless_null_check",
+            Lint::UselessOuterJoin => "useless_outer_join",
+            Lint::UnusedJoin => "unused_join",
+            Lint::UnusedLetColumn => "unused_let_column",
             Lint::InexactDecimal => "inexact_decimal",
             Lint::AsciiCaseMapping => "ascii_case_mapping",
             Lint::PlaintextSecret => "plaintext_secret",
@@ -202,6 +211,9 @@ impl Lint {
             Lint::LikeParam => "`.like(param)`, where the caller controls the wildcards",
             Lint::UselessDefault => "`x ?? d` where `x` is never NULL",
             Lint::UselessNullCheck => "`.is_null()` / `.is_some()` on a value that is never NULL",
+            Lint::UselessOuterJoin => "an outer join that keeps no row without a match: a NOT NULL foreign key guarantees one, or a filter drops the others",
+            Lint::UnusedJoin => "a joined table that nothing reads outside its join condition",
+            Lint::UnusedLetColumn => "a column of a `let` that no statement reads",
             Lint::InexactDecimal => "`Decimal` arithmetic involving a column on SQLite, which computes it in floating point (0.1 + 0.2 = 0.30000000000000004); constant arithmetic is computed exactly by yqlc",
             Lint::AsciiCaseMapping => "`.lower()` / `.upper()` on SQLite, which only change ASCII letters (`\"É\".lower()` stays `É`)",
             Lint::PlaintextSecret => "writing a literal or parameter into a column named like `password`, `secret`, `token` or `api_key`; store a hash instead",
@@ -230,24 +242,8 @@ impl Lint {
 
     /// Lints of the catalogue that are accepted in attributes but do not fire yet.
     pub fn planned(self) -> bool {
-        matches!(
-            self,
-            Lint::NonSargable
-                | Lint::LeadingWildcard
-                | Lint::UnindexedFilter
-                | Lint::UnindexedJoin
-                | Lint::LargeOffset
-                | Lint::SelectWithoutLimit
-                | Lint::NotInNullable
-                | Lint::FloatMoney
-                | Lint::DistinctAfterJoin
-                | Lint::OrderByInSubquery
-                | Lint::Tautology
-                | Lint::MagicNumber
-                | Lint::LongChain
-                | Lint::MixedLogic
-                | Lint::ImplicitOrder
-        )
+        // `.in(subquery)` already skips NULLs from the subquery, so the trap it describes cannot happen
+        matches!(self, Lint::NotInNullable)
     }
 
     pub fn from_name(s: &str) -> Option<Lint> {

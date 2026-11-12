@@ -731,6 +731,7 @@ impl<'p> Checker<'p, '_> {
         let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
         let narrow = to == Base::I32 && t.ty.base != Base::Bool;
         let cast = texpr(TKind::Cast { expr: Box::new(t), to }, ty.clone(), sp.clone());
+        self.lint_money_cast(&cast);
         if narrow {
             // SQLite has only 64-bit integers: a value outside the range of i32 fails the statement
             return Some(texpr(TKind::guard(cast, Check::I32, "a number outside the range of i32".to_string(), None), ty, sp));
@@ -908,6 +909,7 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         let correlated = q.correlated;
+        self.lint_ignored_order(&q, "a query used as a value");
         let sel = self.finish_select(q, &sp, sp.end, false)?;
         if sel.cols.len() != 1 {
             self.emit(
@@ -1004,6 +1006,7 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(arg.span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return None;
         }
+        self.lint_ignored_order(&q, "the subquery of `.in(...)`");
         let sel = self.finish_select(q, &arg.span, arg.span.end, false)?;
         if sel.cols.len() != 1 {
             self.emit(

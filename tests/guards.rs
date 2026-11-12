@@ -15,7 +15,7 @@ fn temp_db(name: &str, ddl: &str) -> String {
 }
 
 fn comp_on(db: &str, body: &str) -> Compiled {
-    let src = format!("#M = sqlite(\"{db}\");\n{body}\n");
+    let src = format!("#M = sqlite(\"{db}\"); #allow(unused_join, \"not what these tests are about\"); #allow(unused_let_column, \"not what these tests are about\"); #allow(useless_outer_join, \"not what these tests are about\");\n{body}\n");
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     let bad: Vec<_> = c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).collect();
     assert!(bad.is_empty(), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
@@ -253,7 +253,7 @@ fn arithmetic_never_changes_type() {
     fails(run(&db, "fn f(x: f64) = M.T.where(.id == 1).select(i64(x) as v)!;", &[Value::Real(1e300)]), "a number outside the range of i64");
     assert_eq!(run(&db, "fn f(x: f64) = M.T.where(.id == 1).select(i64(x) as v)!;", &[Value::Real(-2.5)]).unwrap()[0][0], Value::Integer(-2));
     // overflow inside a filter fails instead of silently comparing a real
-    fails(run(&db, "fn f(a: i64) = M.T.where(.id + a > 0).select(.id)!;", &[max]), "integer overflow");
+    fails(run(&db, "#allow(non_sargable, \"the test needs the sum\")\nfn f(a: i64) = M.T.where(.id + a > 0).select(.id)!;", &[max]), "integer overflow");
 }
 
 #[test]
