@@ -313,3 +313,137 @@ fn whole_table_aggregate_is_one_row() {
     assert_eq!(codes("fn s(c: i64) -> i64? = M.Invoice.where(.CustomerId == c).select(count() as n)!;"), vec!["E0327"]);
     assert_eq!(label("fn s(c: i64) = M.Invoice.where(.CustomerId == c).group_by(.BillingCity).select(count() as n)!;"), "-- name: s :many");
 }
+
+// ----- M10 review: CHECK constraints, enums and ranges -------------------------------------------
+
+/// A database with only the given schema, and the SQL of `body` compiled against it.
+fn on_custom(schema: &str, body: &str) -> (PathBuf, Compiled, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reg10_{}_{}.sqlite", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_file(&p);
+    Connection::open(&p).unwrap().execute_batch(schema).unwrap();
+    let src = format!("#Db = sqlite(\"{}\");\n#allow(unenforced_types, \"trusted\");\n{body}\n", p.display());
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    (p, c, src)
+}
+
+fn custom_codes(schema: &str, body: &str) -> Vec<String> {
+    let (p, c, _) = on_custom(schema, body);
+    let _ = std::fs::remove_file(p);
+    c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).map(|d| d.code_str()).collect()
+}
+
+/// Statements of a compiled file (a statement may span lines).
+fn stmts_of(c: &Compiled) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for l in c.outputs[0].sql.lines() {
+        if l.starts_with("--") || l.is_empty() {
+            continue;
+        }
+        cur.push_str(l);
+        cur.push('\n');
+        if l.ends_with(';') {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    out
+}
+
+#[test]
+fn before_triggers_trust_no_check_on_new() {
+    // SQLite has not checked `new` before the row is stored: no range, and its values are guarded
+    let schema = "CREATE TABLE T (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL CHECK (typeof(qty) = 'integer') CHECK (qty BETWEEN 0 AND 1000));
+                  CREATE TABLE Log (v INTEGER NOT NULL CHECK (typeof(v) = 'integer'));";
+    let (p, c, src) = on_custom(schema, "Db.create trigger tr before insert on T { Db.Log.insert({ v: new.qty * 1000000000000000 })!; }!;");
+    assert!(c.diags.iter().all(|d| d.severity == yqlc::diag::Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
+    let conn = Connection::open(&p).unwrap();
+    for s in stmts_of(&c) {
+        conn.execute_batch(&s).unwrap();
+    }
+    let e = conn.execute_batch("INSERT OR IGNORE INTO T (qty) VALUES (100000)").unwrap_err();
+    assert!(e.to_string().contains("yqlc: integer overflow"), "{e}");
+    assert_eq!(conn.query_row("SELECT count(*) FROM Log", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // after the row is stored, the checks have passed and the range holds
+    let (p2, c2, _) = on_custom(schema, "Db.create trigger tr after insert on T { Db.Log.insert({ v: new.qty * 1000 })!; }!;");
+    assert!(!c2.outputs[0].sql.contains("integer overflow"));
+    let _ = (std::fs::remove_file(p), std::fs::remove_file(p2));
+}
+
+#[test]
+fn abs_of_an_i32_is_checked_to_stay_an_i32() {
+    let (p, c, _) = on_custom("CREATE TABLE I (id INTEGER PRIMARY KEY);", "fn f(a: i32, b: i32) = Db.I.all_rows().select(abs(a) - abs(b) as d, abs(a) as x)!;");
+    let q = stmts_of(&c).pop().unwrap();
+    let conn = Connection::open(&p).unwrap();
+    conn.execute_batch("INSERT INTO I VALUES (1)").unwrap();
+    let r = conn.query_row(&q, [-2147483648i64, 0], |r| r.get::<_, i64>(0));
+    assert!(r.unwrap_err().to_string().contains("yqlc: integer overflow (i32)"));
+    let _ = std::fs::remove_file(p);
+}
+
+#[test]
+fn enum_conversion_compares_as_binary() {
+    let schema = "CREATE TABLE U (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE CHECK (typeof(name) = 'text'));";
+    let (p, c, src) = on_custom(schema, "type S = enum(\"open\", \"closed\");\nDb.U.all_rows().select(S(.name) as s, match (S(.name) ?? \"closed\") { \"open\" => 1, \"closed\" => 2 } as k)!;");
+    assert!(c.diags.iter().all(|d| d.severity == yqlc::diag::Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
+    let conn = Connection::open(&p).unwrap();
+    conn.execute_batch("INSERT INTO U VALUES (1, 'OPEN'), (2, 'open')").unwrap();
+    let q = stmts_of(&c).pop().unwrap();
+    let got: Vec<(Option<String>, i64)> = conn.prepare(&q).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(got, [(None, 2), (Some("open".into()), 1)]);
+    let _ = std::fs::remove_file(p);
+}
+
+#[test]
+fn merged_text_types_keep_enums_honest() {
+    let schema = "CREATE TABLE V (id INTEGER PRIMARY KEY, st TEXT NOT NULL CHECK (st IN ('open', 'closed')), name TEXT NOT NULL CHECK (typeof(name) = 'text'));
+                  CREATE TABLE W (id INTEGER PRIMARY KEY, st TEXT NOT NULL CHECK (st IN ('open', 'closed')));";
+    // the default of lag, the arguments of greatest / least, and the parts of a union are all values
+    for body in [
+        "Db.W.insert(Db.V.all_rows().select(.id, lag(.st, 1, \"bogus\").over(order_by: .id) as st))!;",
+        "Db.W.insert(Db.V.all_rows().select(.id + 10 as id, greatest(.st, \"zzz\") as st))!;",
+        "Db.W.insert(Db.V.all_rows().select(.id + 10 as id, least(\"aaa\", .st) as st))!;",
+        "Db.W.insert(Db.V.all_rows().select(.id, .st).union(Db.V.all_rows().select(.id + 100 as id, .name as st)))!;",
+    ] {
+        assert_eq!(custom_codes(schema, body), ["E0301"], "{body}");
+    }
+    assert!(custom_codes(schema, "Db.W.insert(Db.V.all_rows().select(.id + 10 as id, greatest(.st, \"closed\") as st))!;").is_empty());
+}
+
+#[test]
+fn keys_with_their_own_conflict_clause_may_repeat_in_an_insert() {
+    let schema = "CREATE TABLE K (id INTEGER PRIMARY KEY, code INTEGER NOT NULL UNIQUE ON CONFLICT REPLACE CHECK (typeof(code) = 'integer'), v INTEGER NOT NULL CHECK (typeof(v) = 'integer'));";
+    assert!(custom_codes(schema, "Db.K.insert([{ code: 1, v: 1 }, { code: 1, v: 2 }])!;").is_empty());
+    // a trigger may skip a row (RAISE(IGNORE)) or change it: the database decides
+    let trig = "CREATE TABLE C (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n >= 0));
+                CREATE TRIGGER fix BEFORE INSERT ON C WHEN new.n < 0 BEGIN SELECT RAISE(IGNORE); END;";
+    assert!(custom_codes(trig, "Db.C.insert({ n: -1 })!;").is_empty());
+    assert!(custom_codes(trig, "Db.C.insert([{ id: 1, n: 1 }, { id: 1, n: 2 }])!;").is_empty());
+}
+
+#[test]
+fn a_function_named_like_a_column_is_not_a_use_of_it() {
+    assert_eq!(codes("M.create table Ev { id: i64 @pk @auto, date: Date?, other: Date? }!;\nM.Ev.drop_column(.date)!;"), ["drop_in_script"]);
+}
+
+#[test]
+fn an_enum_column_narrowed_by_a_check_reads_back_the_same() {
+    // `@check(.st == "open")` leaves one value, in the model and in the database
+    let (c, _) = comp("type S = enum(\"open\", \"closed\");\nM.create table Nar { id: i64 @pk @auto, st: S @check(.st == \"open\") }!;\nM.Nar.all_rows().select(match .st { \"open\" => 1, \"closed\" => 2 } as k)!;");
+    assert!(c.diags.iter().any(|d| d.code_str() == "E0359"), "{:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+}
+
+#[test]
+fn non_ascii_text_is_not_ordered_by_its_utf8_bytes() {
+    // a UTF-16 database orders it differently: leave the decision to the database
+    assert!(custom_codes("PRAGMA encoding = 'UTF-16le'; CREATE TABLE S (id INTEGER PRIMARY KEY, s TEXT NOT NULL CHECK (s < 'b'));", "Db.S.insert({ s: \"Ā\" })!;").is_empty());
+    assert_eq!(custom_codes("CREATE TABLE S (id INTEGER PRIMARY KEY, s TEXT NOT NULL CHECK (s < 'b'));", "Db.S.insert({ s: \"c\" })!;"), ["E0360"]);
+}
+
+#[test]
+fn arithmetic_in_a_check_keeps_its_overflow_check() {
+    // `(a * b) % 2` of an overflow would be a real turned back into an integer; the check fails instead
+    let s = sql("M.create table Ov { id: i64 @pk @auto, a: i64, b: i64, @check((.a * .b) % 2 == 0) }!;");
+    assert!(s.contains("yqlc: integer overflow"), "{s}");
+}

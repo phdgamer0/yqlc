@@ -1,6 +1,6 @@
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Base {
     I32,
     I64,
@@ -15,13 +15,17 @@ pub enum Base {
     Bytes,
     Uuid,
     Json,
+    /// Text that is one of a fixed set of values (sorted, without duplicates): `type Status =
+    /// enum("open", "closed");`, or a text column whose CHECK constraint lists its values.
+    Enum(Vec<String>),
     /// A DB column whose declared type has no YQL equivalent; using it is an error (E0502).
     Unmappable(String),
     /// Poisoned type after an earlier error; suppresses follow-on diagnostics.
+    #[default]
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ty {
     pub base: Base,
     pub nullable: bool,
@@ -56,17 +60,41 @@ impl Base {
         matches!(self, Base::I32 | Base::I64)
     }
     pub fn is_orderable(&self) -> bool {
-        matches!(self, Base::I32 | Base::I64 | Base::F64 | Base::Decimal | Base::Str(_) | Base::Date | Base::Time | Base::DateTime)
+        matches!(self, Base::I32 | Base::I64 | Base::F64 | Base::Decimal | Base::Str(_) | Base::Enum(_) | Base::Date | Base::Time | Base::DateTime)
     }
+    /// Text: a string or an enum (whose values are strings).
     pub fn is_str(&self) -> bool {
-        matches!(self, Base::Str(_))
+        matches!(self, Base::Str(_) | Base::Enum(_))
+    }
+
+    /// The string type of a text value: an enum's values are strings as long as its longest member.
+    pub fn as_str(&self) -> Base {
+        match self {
+            Base::Enum(m) => Base::Str(Some(m.iter().map(|s| s.chars().count() as u64).max().unwrap_or(0))),
+            b => b.clone(),
+        }
+    }
+
+    /// The members of an enum.
+    pub fn members(&self) -> Option<&[String]> {
+        match self {
+            Base::Enum(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// An enum of these values (sorted, without duplicates).
+    pub fn enum_of(mut members: Vec<String>) -> Base {
+        members.sort();
+        members.dedup();
+        Base::Enum(members)
     }
 
     /// Same type for operators: everything must match exactly, except that string lengths are
-    /// irrelevant (`String<10> == String<200>` is fine).
+    /// irrelevant (`String<10> == String<200>` is fine), and enums are text.
     pub fn same_kind(&self, other: &Base) -> bool {
         match (self, other) {
-            (Base::Str(_), Base::Str(_)) => true,
+            (a, b) if a.is_str() && b.is_str() => true,
             (a, b) => a == b,
         }
     }
@@ -88,6 +116,7 @@ impl fmt::Display for Base {
             Base::Bytes => write!(f, "Bytes"),
             Base::Uuid => write!(f, "Uuid"),
             Base::Json => write!(f, "Json"),
+            Base::Enum(m) => write!(f, "enum({})", m.iter().map(|s| serde_json::Value::String(s.clone()).to_string()).collect::<Vec<_>>().join(", ")),
             Base::Unmappable(d) => write!(f, "<unmappable `{d}`>"),
             Base::Error => write!(f, "{{error}}"),
         }
@@ -114,6 +143,11 @@ impl Ty {
             "Bytes" => Base::Bytes,
             "Uuid" => Base::Uuid,
             "Json" => Base::Json,
+            _ if s.starts_with("enum(") => {
+                let v: serde_json::Value = serde_json::from_str(&format!("[{}]", s.strip_prefix("enum(")?.strip_suffix(')')?)).ok()?;
+                let members: Option<Vec<String>> = v.as_array()?.iter().map(|m| m.as_str().map(str::to_string)).collect();
+                Base::enum_of(members?)
+            }
             _ => Base::Str(Some(s.strip_prefix("String<")?.strip_suffix('>')?.parse().ok()?)),
         };
         Some(Ty { base, nullable })
@@ -168,7 +202,7 @@ pub fn sqlite_decl(base: &Base, rowid: bool, pk: bool) -> Option<String> {
         Base::Decimal => "NUMERIC".to_string(),
         Base::Bool => "BOOLEAN".to_string(),
         Base::Str(Some(n)) => format!("VARCHAR({n})"),
-        Base::Str(None) => "TEXT".to_string(),
+        Base::Str(None) | Base::Enum(_) => "TEXT".to_string(),
         Base::Date => "DATE".to_string(),
         Base::Time => "TIME".to_string(),
         Base::DateTime => "DATETIME".to_string(),
@@ -214,5 +248,8 @@ mod tests {
     fn display() {
         assert_eq!(Ty::nullable(Base::Str(Some(5))).to_string(), "String<5>?");
         assert_eq!(Ty::new(Base::I64).to_string(), "i64");
+        let e = Ty::nullable(Base::enum_of(vec!["b".into(), "a \"q\"".into(), "b".into()]));
+        assert_eq!(e.to_string(), "enum(\"a \\\"q\\\"\", \"b\")?");
+        assert_eq!(Ty::parse(&e.to_string()), Some(e));
     }
 }

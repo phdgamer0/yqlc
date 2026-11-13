@@ -289,7 +289,7 @@ fn in_to_exists(e: &mut TExpr, log: &mut Log) {
     }
     let mut sel = (**select).clone();
     let col = sel.cols[0].expr.clone();
-    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone() };
+    let eq = TExpr { kind: TKind::Binary { op: BinOp::Eq, lhs: expr.clone(), rhs: Box::new(col) }, ty: crate::types::Ty::bool(), span: e.span.clone(), fits: false };
     sel.wheres.push(eq);
     sel.distinct = false;
     log.push((e.span.clone(), "rewrote `.in(subquery)` as EXISTS: the column is never NULL, and EXISTS stops at the first match".to_string()));
@@ -665,17 +665,17 @@ mod tests {
     use crate::types::{Base, Ty};
 
     fn int(v: i64) -> TExpr {
-        TExpr { kind: TKind::Int(v), ty: Ty::new(Base::I64), span: 0..0 }
+        TExpr { kind: TKind::Int(v), ty: Ty::new(Base::I64), span: 0..0, fits: false }
     }
     fn b(v: bool) -> TExpr {
-        TExpr { kind: TKind::Bool(v), ty: Ty::bool(), span: 0..0 }
+        TExpr { kind: TKind::Bool(v), ty: Ty::bool(), span: 0..0, fits: false }
     }
     fn col() -> TExpr {
-        TExpr { kind: TKind::Column { table: "T".into(), name: "c".into() }, ty: Ty::bool(), span: 0..0 }
+        TExpr { kind: TKind::Column { table: "T".into(), name: "c".into() }, ty: Ty::bool(), span: 0..0, fits: false }
     }
     fn bin(op: BinOp, l: TExpr, r: TExpr) -> TExpr {
         let ty = l.ty.clone();
-        TExpr { kind: TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, span: 0..0 }
+        TExpr { kind: TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, span: 0..0, fits: false }
     }
 
     #[test]
@@ -703,7 +703,7 @@ mod tests {
         let mut e = bin(BinOp::Or, col(), b(true));
         expr(&mut e);
         assert_eq!(e.kind, TKind::Bool(true));
-        let mut e = TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(col()) }, ty: Ty::bool(), span: 0..0 }) }, ty: Ty::bool(), span: 0..0 };
+        let mut e = TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(TExpr { kind: TKind::Unary { op: UnOp::Not, expr: Box::new(col()) }, ty: Ty::bool(), span: 0..0, fits: false }) }, ty: Ty::bool(), span: 0..0, fits: false };
         expr(&mut e);
         assert_eq!(e.kind, col().kind);
     }
