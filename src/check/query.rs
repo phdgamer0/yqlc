@@ -838,7 +838,7 @@ impl<'p> Checker<'p, '_> {
             }
             // `f64(x) as price` (a cast of a column named like money is also reported at the cast)
             if matches!(&t.kind, TKind::Cast { to: Base::F64, expr } if !matches!(&expr.unguarded().kind, TKind::Column { name, .. } if super::lints::money_name(name))) {
-                self.lint_float_money(&n, nspan.clone(), "it is computed as");
+                self.lint_float_money(&n, nspan.clone(), "it is computed as", None);
             }
             cols.push(OutCol { expr: t, name: n });
         }
