@@ -33,8 +33,8 @@ impl Dml {
             Ddl::Truncate { .. } => "truncate",
             Ddl::CreateView { temp: false, .. } => "let view",
             Ddl::CreateView { .. } => "let temp",
-            Ddl::CreateTrigger(_) => "create trigger",
-            Ddl::DropTrigger { .. } => "drop trigger",
+            Ddl::CreateTrigger(_) => "let trigger",
+            Ddl::DropTrigger { .. } => "drop",
         }
     }
 }

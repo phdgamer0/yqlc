@@ -1,4 +1,4 @@
-//! `Db.create trigger …` and `Db.drop trigger …` (docs/SPEC.md §28).
+//! `let trigger name = Db.T.after_insert().when(…).run(…)!;` and `name.drop()!;` (docs/SPEC.md §28).
 use super::{AggCtx, Checker, Row, Source, Val};
 use crate::ast::{CreateTrigger, Expr, ExprKind, Ident, TriggerEvent, TriggerTiming};
 use crate::diag::{Diagnostic, Span, did_you_mean};
@@ -11,12 +11,35 @@ const OLD: &str = "OLD";
 const NEW: &str = "NEW";
 
 impl<'p> Checker<'p, '_> {
-    fn trigger_db(&mut self, db: &'p Expr, what: &str) -> Option<String> {
-        match self.expr(db, None) {
-            Val::Db(db) => Some(db),
-            Val::Error => None,
+    /// The database of a trigger: `Music` in `Music.Track.after_insert()`, or the database whose
+    /// view a bare name is (`live_tracks.instead_of_delete()`).
+    fn trigger_db(&mut self, db: Option<&'p Expr>, target: &Ident) -> Option<String> {
+        if let Some(db) = db {
+            return match self.expr(db, None) {
+                Val::Db(db) => Some(db),
+                Val::Error => None,
+                _ => {
+                    self.emit(Diagnostic::error("E0312", "a trigger is on a table of a database").primary(db.span.clone(), "not a database").help(format!("write `Music.{}.after_insert()`", target.name)));
+                    None
+                }
+            };
+        }
+        let dbs: Vec<String> = self.db_order.iter().filter(|d| self.dbs[*d].index < self.visible && self.dbs[*d].tables.as_ref().is_some_and(|m| m.get(&target.name).is_some_and(|t| t.is_view))).cloned().collect();
+        match dbs.as_slice() {
+            [d] => {
+                self.dbs[d].used.set(true);
+                Some(d.clone())
+            }
+            [] => {
+                self.emit(
+                    Diagnostic::error("E0201", format!("there is no view `{}`", target.name))
+                        .primary(target.span.clone(), "not a view")
+                        .help(format!("a trigger on a table names its database: `Music.{}.after_insert()`", target.name)),
+                );
+                None
+            }
             _ => {
-                self.emit(Diagnostic::error("E0312", format!("`{what}` needs a database")).primary(db.span.clone(), "not a database").help(format!("write `Music.{what} …`")));
+                self.emit(Diagnostic::error("E0203", format!("`{}` is a view of several databases", target.name)).primary(target.span.clone(), "ambiguous").help(format!("write `{}.{}`", dbs[0], target.name)));
                 None
             }
         }
@@ -30,9 +53,9 @@ impl<'p> Checker<'p, '_> {
         out
     }
 
-    /// `Db.create trigger name <timing> <event> on Target [when cond] { stmt!; … }`, fired.
+    /// `let trigger name = Target.<timing>_<event>(cols).when(rows => cond).run(rows => { … })!;`
     pub(super) fn create_trigger(&mut self, ct: &'p CreateTrigger) -> Option<(String, StmtKind, bool)> {
-        let db = self.trigger_db(&ct.db, "create trigger")?;
+        let db = self.trigger_db(ct.db.as_ref(), &ct.target)?;
         if !self.ddl_allowed(&ct.head_span) {
             return None;
         }
@@ -44,7 +67,7 @@ impl<'p> Checker<'p, '_> {
                 Diagnostic::error("E0346", format!("`{db}` already has a trigger named `{existing}`"))
                     .primary(ct.name.span.clone(), "this name is taken")
                     .note(format!("it is on `{on}`; trigger names ignore letter case"))
-                    .help(format!("choose another name, or remove the other one first: `{db}.drop trigger {existing}!;`")),
+                    .help(format!("choose another name, or remove the other one first: `{existing}.drop()!;`")),
             );
             ok = false;
         }
@@ -68,12 +91,12 @@ impl<'p> Checker<'p, '_> {
                 Diagnostic::error("E0358", format!("`{}` is a view: only `instead of` triggers can be on a view", target.name))
                     .primary(ct.target.span.clone(), "a view")
                     .note("a view holds no rows, so nothing happens before or after a write to it; an `instead of` trigger says what the write does")
-                    .help(format!("write `instead of {}`, or put the trigger on the table", ct.event.text()))
+                    .help(format!("write `.instead_of_{}(…)`, or put the trigger on the table", ct.event.text()))
             }
             else {
                 Diagnostic::error("E0358", format!("`{}` is a table: `instead of` triggers are for views", target.name))
                     .primary(ct.target.span.clone(), "a table")
-                    .help(format!("write `before {0}` or `after {0}`; to stop the write, use `before {0}` with `fail(\"…\")`", ct.event.text()))
+                    .help(format!("write `.before_{0}(…)` or `.after_{0}(…)`; to stop the write, use `.before_{0}(…)` with `fail(\"…\")`", ct.event.text()))
             };
             self.emit(d);
             return None;
@@ -96,6 +119,25 @@ impl<'p> Checker<'p, '_> {
                 }
             }
         }
+        // the lambdas name the rows: the one being inserted, the one being deleted, or the one
+        // before and the one after an update
+        let want = if ct.event == TriggerEvent::Update { 2 } else { 1 };
+        let rows_help = match ct.event {
+            TriggerEvent::Insert => "`new => …`: the row being inserted",
+            TriggerEvent::Delete => "`old => …`: the row being deleted",
+            TriggerEvent::Update => "`(old, new) => …`: the row before and after the update",
+        };
+        for params in ct.when.iter().map(|(p, _)| p).chain(std::iter::once(&ct.params)) {
+            if params.len() != want {
+                let at = params.first().map_or(ct.head_span.clone(), |f| f.span.start..params[params.len() - 1].span.end);
+                self.emit(Diagnostic::error("E0329", format!("an `{}` trigger gives {} row{}, not {}", ct.event.text(), want, if want == 1 { "" } else { "s" }, params.len())).primary(at, "the rows").help(format!("write {rows_help}")));
+                return None;
+            }
+            if want == 2 && params[0].name == params[1].name {
+                self.emit(Diagnostic::error("E0205", format!("`{}` names both rows", params[0].name)).primary(params[1].span.clone(), "again").help("name them apart, e.g. `(old, new) =>`"));
+                return None;
+            }
+        }
         // the body and the condition see the row before (`old`) and after (`new`) the write
         let mut row = Row { sources: Vec::new(), sqlite: self.is_sqlite(&db), lambda: Vec::new(), on_cond: false, agg: AggCtx::Forbidden("in a trigger"), no_window: Some("window functions are not allowed in a trigger"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: db.clone() };
         let visible: &[(&str, &str)] = match ct.event {
@@ -107,7 +149,6 @@ impl<'p> Checker<'p, '_> {
         // table's constraints on `new`: its values are checked at run time, and no CHECK range applies
         let unchecked_new = ct.timing != TriggerTiming::After;
         for (name, alias) in visible {
-            row.lambda.push((name.to_string(), row.sources.len()));
             let table = if *name == "new" && unchecked_new {
                 let mut t = (*target).clone();
                 for c in &mut t.columns {
@@ -124,11 +165,16 @@ impl<'p> Checker<'p, '_> {
             row.sources.push(Source { name: name.to_string(), alias: alias.to_string(), table, nullable: false });
         }
         let saved_visible = std::mem::replace(&mut self.outer_visible, self.outer.len());
+        // each lambda names the rows its own way
+        let names = |params: &[Ident]| params.iter().enumerate().map(|(i, p)| (p.name.clone(), i)).collect::<Vec<_>>();
+        if let Some((params, _)) = &ct.when {
+            row.lambda = names(params);
+        }
         self.outer.push(row);
         let saved_event = self.trigger_event.replace(ct.event);
         self.used_ctes.clear();
         let when = match &ct.when {
-            Some(w) => match self.scalar(w, None) {
+            Some((_, w)) => match self.scalar(w, None) {
                 Some(t) if self.expect_bool(&t, "a trigger's `when` condition") => {
                     let mut tables = Vec::new();
                     t.subquery_tables(&mut tables);
@@ -140,6 +186,9 @@ impl<'p> Checker<'p, '_> {
             None => None,
         };
         ok &= when.is_some() == ct.when.is_some();
+        if let Some(r) = self.outer.last_mut() {
+            r.lambda = names(&ct.params);
+        }
         let mut body = Vec::new();
         for (stmt, bang) in &ct.body {
             match self.trigger_stmt(&db, stmt, bang) {
@@ -227,7 +276,7 @@ impl<'p> Checker<'p, '_> {
                 }
             };
         }
-        if matches!(stmt.kind, ExprKind::CreateTable(_) | ExprKind::CreateTrigger(_) | ExprKind::DropTrigger { .. }) {
+        if matches!(stmt.kind, ExprKind::CreateTable(_) | ExprKind::CreateTrigger(_)) || self.trigger_drop(stmt).is_some() {
             self.emit(Diagnostic::error("E0349", "a trigger cannot change the schema").primary(stmt.span.clone(), "a schema change").note("the statements of a trigger insert, update or delete rows"));
             return None;
         }
@@ -333,26 +382,43 @@ impl<'p> Checker<'p, '_> {
         true
     }
 
-    /// `Db.drop trigger name`, fired.
-    pub(super) fn drop_trigger(&mut self, db: &'p Expr, name: &Ident, span: &Span) -> Option<(String, StmtKind, bool)> {
-        let db = self.trigger_db(db, "drop trigger")?;
+    /// `name.drop()` where `name` is a trigger (of the file or of the database) and nothing else
+    /// of the file: the trigger's name.
+    pub(super) fn trigger_drop(&self, e: &'p Expr) -> Option<&'p Ident> {
+        let ExprKind::Method { recv, name, args, .. } = &e.kind else { return None };
+        let ExprKind::Name(id) = &recv.kind else { return None };
+        if name.name != "drop" || !args.is_empty() || self.aliases.contains_key(&id.name) || self.ctes.contains_key(&id.name) || self.locals.contains_key(&id.name) || self.dbs.contains_key(&id.name) {
+            return None;
+        }
+        let views = self.db_order.iter().any(|d| self.dbs[d].tables.as_ref().is_some_and(|m| m.get(&id.name).is_some()));
+        let trigger = self.db_order.iter().any(|d| self.model_triggers(d).iter().any(|(_, g)| g.eq_ignore_ascii_case(&id.name)));
+        (trigger && !views).then_some(id)
+    }
+
+    /// `name.drop()` of a trigger, fired.
+    pub(super) fn drop_trigger(&mut self, name: &Ident, span: &Span) -> Option<(String, StmtKind, bool)> {
         if !self.ddl_allowed(span) {
             return None;
         }
-        let all = self.model_triggers(&db);
-        let Some((table, trigger)) = all.iter().find(|(_, g)| g.eq_ignore_ascii_case(&name.name)).cloned() else {
-            let mut d = Diagnostic::error("E0201", format!("`{db}` has no trigger `{}`", name.name)).primary(name.span.clone(), "not found");
-            match did_you_mean(&name.name, all.iter().map(|(_, g)| g.as_str())) {
-                Some(s) => {
-                    let s = s.to_string();
-                    d = d.suggest(format!("did you mean `{s}`?"), name.span.clone(), s, crate::diag::Applicability::MaybeIncorrect);
-                }
-                None if all.is_empty() => d = d.note(format!("`{db}` has no triggers")),
-                None => d = d.note(format!("its triggers: {}", all.iter().map(|(_, g)| format!("`{g}`")).collect::<Vec<_>>().join(", "))),
+        let found: Vec<(String, String, String)> = self
+            .db_order
+            .iter()
+            .filter(|d| self.dbs[*d].index < self.visible)
+            .flat_map(|d| self.model_triggers(d).into_iter().filter(|(_, g)| g.eq_ignore_ascii_case(&name.name)).map(move |(t, g)| (d.clone(), t, g)))
+            .collect();
+        let (db, table, trigger) = match found.as_slice() {
+            [one] => one.clone(),
+            [] => {
+                self.emit(Diagnostic::error("E0203", format!("cannot find `{}`", name.name)).primary(name.span.clone(), "not found in this scope"));
+                return None;
             }
-            self.emit(d);
-            return None;
+            _ => {
+                let dbs: Vec<String> = found.iter().map(|(d, _, _)| format!("`{d}`")).collect();
+                self.emit(Diagnostic::error("E0203", format!("several databases have a trigger `{}`", name.name)).primary(name.span.clone(), "ambiguous").note(format!("in {}", dbs.join(" and "))));
+                return None;
+            }
         };
+        self.dbs[&db].used.set(true);
         let ddl = Ddl::DropTrigger { name: trigger, table };
         self.apply_ddl(&db, &ddl);
         Some((db, StmtKind::Ddl(ddl), false))
