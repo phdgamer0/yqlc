@@ -1757,3 +1757,48 @@ uses (E0348, as SQLite does).
 **Trust.** Like type CHECKs (§22), a constraint is trusted to hold for every stored row. SQLite
 enforces CHECK constraints on every write, unless a connection sets `PRAGMA
 ignore_check_constraints`, which the data must not have been written with.
+
+## 30. Formatting (`yqlc fmt`)
+
+`yqlc fmt [--check] [--max-width N] [--indent N] [--lang yql|sql] PATH…` formats `.yql` and `.sql`
+files in place (by extension; directories are searched recursively, skipping hidden directories,
+`target` and `node_modules`). `-` reads standard input and prints the result; its language is
+`--lang` (default `yql`). With `--check` nothing is written: unformatted files are listed and the exit
+code is 1. Errors (an unreadable file, an invalid setting, code that cannot be formatted) exit 2;
+other files are still formatted.
+
+**Settings** come from `yqlfmt.toml`, in the file's directory or the nearest one above it (for
+standard input, the current directory): `max_width` (20–1000, default 100), `indent_width` (1–16,
+default 4), `sql_keyword_case` (`"upper"` default, `"lower"`, `"preserve"`). Lines are `key = value`;
+`#` starts a comment; an unknown key or a bad value is an error. `--max-width` / `--indent` override
+the file. The language server's "Format Document" uses the same settings (the editor's tab size when
+there is no `yqlfmt.toml`).
+
+**Guarantee.** Formatting changes only whitespace, trailing commas before a closing bracket, and
+(in SQL) the letter case of keywords. The result is read again and compared with the source:
+tokens, and comments in order; if they differ, nothing is written (an internal error). Code that
+does not compile is formatted as long as it tokenizes and its brackets balance. Formatting is
+idempotent.
+
+**YQL layout** (token based; widths in display columns):
+- Spacing: one space around binary operators, `=`, `=>`, `->`, after `,` and `:`; none inside
+  `( )` / `[ ]`, before `(` of a call, around `.`, after `.` of a column, after `#` / `@`, inside
+  type arguments (`String<20>`, `Query<T>`), before `?` and a firing `!`, after a unary `-` / `!`.
+  Records and one-line braces have a space inside: `{ a: 1 }`.
+- A method chain with two calls or more that does not fit gets one call per line, indented one
+  level from the receiver. When its last call ends with a block of statements, that block may span
+  lines while the chain stays on one.
+- Brackets that do not fit get one element per line, indented, and a trailing comma (in braces,
+  lists and call arguments; not in lambda parameters or tuples). A sole argument that ends with a
+  bracket hugs it (`.insert({` … `})`). `create table` columns are always one per line.
+- Blocks of statements (`fn` bodies, `.run(…)`, `tx`) are one statement per line; the branches of
+  `if … else …` break together.
+- Items are separated by one line break; one empty line in the source is kept, more become one.
+  Comments stay on their line: after code, or on lines of their own.
+
+**SQL layout**: a statement that does not fit gets one clause per line (`WITH`, `SELECT`, `FROM`,
+the joins, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, set operations, `INSERT`,
+`VALUES`, `UPDATE`, `SET`, `DELETE`, `ON CONFLICT`, `RETURNING`), indenting the content of a broken
+clause; lists of one item per line; a line before each `AND` / `OR` of a broken condition (not the
+`AND` of `BETWEEN`); subqueries and `CASE … END` indented. `CREATE TRIGGER` stays on one line.
+Keyword case applies to SQLite's keywords only, never to quoted names, strings or other words.

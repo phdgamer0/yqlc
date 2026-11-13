@@ -34,6 +34,7 @@ fn run() -> ExitCode {
         }
         Command::Explain(code) => return explain(&code),
         Command::Fix(f) => return fix(&f),
+        Command::Fmt(f) => return fmt(&f),
         Command::Connect(c) => return connect(&c),
         Command::Lsp => return lsp(),
         Command::Compile(a) => a,
@@ -134,6 +135,120 @@ fn explain(code: &str) -> ExitCode {
 
 /// `yqlc fix FILE`: applies machine-applicable suggestions, re-checking after each round, until
 /// none are left. The diagnostics that remain are printed as usual.
+/// The `.yql` and `.sql` files of a directory, recursively (hidden directories and `target` are
+/// skipped).
+fn source_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.path());
+    for e in entries {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                source_files(&p, out)?;
+            }
+        }
+        else if yqlc::fmt::Lang::of(&p).is_some() {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// `yqlc fmt`: exit 0 when every file is formatted (or was formatted now), 1 when `--check`
+/// found files to format, 2 on errors.
+fn fmt(args: &cli::FmtArgs) -> ExitCode {
+    use yqlc::fmt::{Config, Lang};
+    let config_for = |anchor: &std::path::Path| -> Result<Config, String> {
+        let mut c = match Config::find(anchor) {
+            Some(p) => Config::parse(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))?,
+            None => Config::default(),
+        };
+        if let Some(w) = args.max_width {
+            c.max_width = w;
+        }
+        if let Some(i) = args.indent {
+            c.indent_width = i;
+        }
+        Ok(c)
+    };
+    let mut errors = false;
+    let mut unformatted = false;
+    for path in &args.paths {
+        if path.as_os_str() == "-" {
+            let mut src = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut src) {
+                eprintln!("error: cannot read standard input: {e}");
+                return ExitCode::from(2);
+            }
+            // settings from the current directory
+            let result = config_for(std::path::Path::new("./-")).and_then(|c| yqlc::fmt::format(&src, args.lang.unwrap_or(Lang::Yql), &c));
+            match result {
+                Ok(out) if args.check => unformatted |= out != src,
+                Ok(out) => print!("{out}"),
+                Err(e) => {
+                    eprintln!("error: <stdin>: {e}");
+                    errors = true;
+                }
+            }
+            continue;
+        }
+        let mut files = Vec::new();
+        if path.is_dir() {
+            if let Err(e) = source_files(path, &mut files) {
+                eprintln!("error: {}: {e}", path.display());
+                errors = true;
+            }
+        }
+        else {
+            files.push(path.clone());
+        }
+        for file in files {
+            let Some(lang) = Lang::of(&file) else {
+                eprintln!("error: {}: not a .yql or .sql file", file.display());
+                errors = true;
+                continue;
+            };
+            let src = match read_source(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    errors = true;
+                    continue;
+                }
+            };
+            let out = match config_for(&file).and_then(|c| yqlc::fmt::format(&src, lang, &c)) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("error: {}: {e}", file.display());
+                    errors = true;
+                    continue;
+                }
+            };
+            if out == src {
+                continue;
+            }
+            if args.check {
+                println!("would reformat {}", file.display());
+                unformatted = true;
+            }
+            else if let Err(e) = std::fs::write(&file, out) {
+                eprintln!("error: cannot write `{}`: {e}", file.display());
+                errors = true;
+            }
+        }
+    }
+    if errors {
+        ExitCode::from(2)
+    }
+    else if unformatted {
+        ExitCode::from(1)
+    }
+    else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn fix(args: &cli::FixArgs) -> ExitCode {
     const MAX_ROUNDS: usize = 10;
     let file_name = args.in_path.display().to_string();
