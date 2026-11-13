@@ -1437,6 +1437,16 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0308", "`.returning()` needs at least one column").primary(call.clone(), "nothing returned"));
             return false;
         }
+        if q.sources[0].table.is_view {
+            // SQLite would return the values given to the view, not what its trigger stored
+            self.emit(
+                Diagnostic::error("E0336", format!("a write through the view `{}` cannot have `.returning(...)`", q.table_name()))
+                    .primary(call.clone(), "these would not be the rows the trigger wrote")
+                    .note("the view's `instead of` trigger does the write; the database returns the values given to the view, whatever the trigger did with them")
+                    .help("read the rows with a query after the write"),
+            );
+            return false;
+        }
         let row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut cols: Vec<OutCol> = Vec::new();

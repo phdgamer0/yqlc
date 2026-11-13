@@ -3186,7 +3186,10 @@ The parts, in order:
 Inside the body and the condition, **`old`** is the row before the write and **`new`** the row
 after it. An insert has only `new`, a delete only `old`, an update both (E0358 otherwise). They
 have the target's columns, with their types, and their values are checked at run time like any
-other read (§18.5), so a trigger never copies a value that is not what its column claims.
+other read (§18.5), so a trigger never copies a value that is not what its column claims. One
+value does not exist yet in a `before insert` trigger: the new row's id (an `@pk @auto` column),
+which the database chooses when it stores the row. Reading it there is E0358; an `after insert`
+trigger sees it.
 
 The body is one or more fired statements. Each is an ordinary insert, update or delete on the
 same database, checked by every rule of this book (a `.delete()` still needs its `.where` or
@@ -3205,7 +3208,7 @@ Music.create trigger keep_invoices before delete on Invoice when old.Total > 0d 
 Any `DELETE` of a paid invoice now fails with `yqlc: paid invoices are kept`, whoever runs it.
 
 `Music.drop trigger keep_invoices!;` removes a trigger. Dropping a table or view removes its
-triggers with it. Trigger names share their namespace with tables, views and indexes (E0346).
+triggers with it. Two triggers of a database cannot have the same name (E0346).
 
 Two things to keep in mind. The row counts yqlc reports for a write (§14.8) count that
 statement's own rows, not what triggers do because of it. And a trigger runs for every writer of
@@ -3245,6 +3248,8 @@ The rules for writing through a view:
   without `of (…)` handles every column.
 - An insert into a view cannot have `.on_conflict(...)`; decide in the trigger what a conflict
   does.
+- A write through a view cannot have `.returning(...)`: the database would return the values
+  given to the view, not what the trigger stored. Read the rows with a query afterwards.
 - The database reports 0 changed rows for such a write, because the view itself has none.
 
 ---

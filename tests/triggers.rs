@@ -135,14 +135,13 @@ fn triggers_of_the_database_are_read_back() {
     let body = "--- Hides a track.
 fn hide(id: i64) = M.live_tracks.where(.TrackId == id).delete()!;
 --- Renames a track.
-fn rename(id: i64, name: String<200>) = M.live_tracks.where(.TrackId == id).update({ Name: name }).returning(.TrackId, .Name)!;";
+fn rename(id: i64, name: String<200>) = M.live_tracks.where(.TrackId == id).update({ Name: name })!;";
     let (c, src) = comp_at(&db, body, 1);
     assert!(c.diags.iter().all(|d| d.severity == Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
     let conn = Connection::open(&db).unwrap();
     let stmts = statements(&c);
     conn.execute(&stmts[0], [7]).unwrap();
-    let renamed: (i64, String) = conn.query_row(&stmts[1], rusqlite::params![8, "eight"], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!(renamed, (8, "eight".to_string()));
+    conn.execute(&stmts[1], rusqlite::params![8, "eight"]).unwrap();
     assert_eq!(conn.query_row("SELECT count(*) FROM live_tracks WHERE TrackId IN (7, 8)", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(conn.query_row("SELECT Name FROM Track WHERE TrackId = 8", [], |r| r.get::<_, String>(0)).unwrap(), "eight");
     drop(conn);
@@ -152,7 +151,9 @@ fn rename(id: i64, name: String<200>) = M.live_tracks.where(.TrackId == id).upda
         ("M.live_tracks.where(.TrackId == 1).update({ AlbumId: 2 })!;", "E0336"),
         ("M.live_tracks.where(.TrackId == 1).update({ Name: \"x\", AlbumId: 2 })!;", "E0336"),
         ("M.create trigger hide_track instead of delete on live_tracks { fail(\"x\")!; }!;", "E0346"),
-        ("M.create trigger Audit after delete on Track { fail(\"x\")!; }!;", "E0346"),
+        ("M.create trigger HIDE_TRACK after delete on Track { fail(\"x\")!; }!;", "E0346"),
+        // SQLite would return the values given to the view, not what the trigger stored
+        ("M.live_tracks.where(.TrackId == 1).update({ Name: \"x\" }).returning(.Name)!;", "E0336"),
         ("M.drop trigger nope!;", "E0201"),
     ] {
         let got: Vec<String> = comp_at(&db, stmt, 1).0.diags.iter().filter(|d| d.severity != Severity::Info).map(|d| d.code_str()).collect();
@@ -245,4 +246,65 @@ M.Book.all_rows().order_by(.id).select(.shelf)!;";
     // it needs a default to set
     assert_eq!(codes("M.create table B3 { id: i64 @pk, g: i64 @ref(M.Genre.GenreId) @on_delete(set_default) }!;"), ["E0347"]);
     let _ = std::fs::remove_file(db);
+}
+
+// ----- findings of the review ---------------------------------------------------------------------
+
+#[test]
+fn the_new_rows_id_is_not_known_before_the_insert() {
+    let tables = "M.create table Item { id: i64 @pk @auto, name: String<20> }!;\nM.create table Lg { id: i64 @pk @auto, n: i64 }!;\n";
+    // SQLite reads `NEW.id` as -1 here
+    assert_eq!(codes(&format!("{tables}M.create trigger t before insert on Item {{ M.Lg.insert({{ n: new.id }})!; }}!;")), ["E0358"]);
+    assert_eq!(codes(&format!("{tables}M.create trigger t before insert on Item when new.id > 0 {{ fail(\"x\")!; }}!;")), ["E0358"]);
+    assert_eq!(codes(&format!("{tables}M.create trigger t before insert on Item {{ M.Lg.where(l => M.Lg.where(.n == new.id).exists() && l.n > 0).delete()!; }}!;")), ["E0358"]);
+    // other columns of the new row are known, and after the insert the id is
+    let db = fresh_db();
+    let body = format!(
+        "{tables}M.create trigger t before insert on Item {{ M.Lg.insert({{ n: new.name.len() }})!; }}!;
+M.create trigger u after insert on Item {{ M.Lg.insert({{ n: new.id }})!; }}!;
+M.Item.insert({{ name: \"abc\" }})!;
+M.Lg.all_rows().order_by(.id).select(.n)!;"
+    );
+    let rows = run_on(&db, &body, 1);
+    assert_eq!(rows.last().unwrap().iter().map(|r| int(&r[0])).collect::<Vec<_>>(), [3, 1]);
+    let _ = std::fs::remove_file(db);
+}
+
+#[test]
+fn triggers_written_by_hand_are_read_exactly() {
+    let db = fresh_db();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE VIEW v AS SELECT GenreId, Name FROM Genre;
+         CREATE VIEW w AS SELECT GenreId AS Gen, GenreId AS \"Gen Id\", Name FROM Genre;
+         CREATE TRIGGER \"x instead insert\" INSTEAD OF DELETE ON V BEGIN SELECT 1; END;
+         CREATE TRIGGER t2 /* instead of update */ INSTEAD OF DELETE ON v BEGIN SELECT 1; END;
+         CREATE TRIGGER t3 INSTEAD OF UPDATE OF \"Gen Id\" ON w BEGIN SELECT 1; END;",
+    )
+    .unwrap();
+    drop(conn);
+    let got = |stmt: &str| -> Vec<String> { comp_at(&db, stmt, 1).0.diags.iter().filter(|d| d.severity != Severity::Info).map(|d| d.code_str()).collect() };
+    // the view has delete triggers only (one of them written `ON V`)
+    assert_eq!(got("M.v.where((.GenreId ?? 0) == 1).delete()!;"), Vec::<String>::new());
+    assert_eq!(got("M.v.insert({ GenreId: 99, Name: \"x\" })!;"), ["E0336"]);
+    assert_eq!(got("M.v.where((.GenreId ?? 0) == 1).update({ Name: \"b\" })!;"), ["E0336"]);
+    // `UPDATE OF "Gen Id"` is one column, not `Gen` and `Id`
+    assert_eq!(got("M.w.where((.Gen ?? 0) == 1).update({ Gen: 7 })!;"), ["E0336"]);
+    // their names are taken, whatever the case of the table in their SQL
+    assert_eq!(got("M.create trigger T2 instead of insert on v { M.Genre.insert({ GenreId: new.GenreId ?? 0, Name: new.Name })!; }!;"), ["E0346"]);
+    assert_eq!(got("M.drop trigger t2!;"), Vec::<String>::new());
+    let _ = std::fs::remove_file(db);
+}
+
+#[test]
+fn what_a_trigger_reads_exists_inside_a_trigger() {
+    // a `let` in the condition, like in the body
+    assert_eq!(codes("let small = M.Genre.where(.GenreId < 3).select(.GenreId);\nM.create trigger t after delete on Album when old.AlbumId.in(small.all_rows().select(.GenreId)) { fail(\"x\")!; }!;"), ["E0358"]);
+    // a `let temp` view lives on one connection
+    assert_eq!(codes("let temp tv = M.Genre.where(.GenreId < 3).select(.GenreId)!;\nM.create trigger t after delete on Album { M.Artist.where(.ArtistId.in(tv.all_rows().select(.GenreId))).delete()!; }!;"), ["E0358"]);
+    // inside a trigger, `OLD` and `NEW` are the rows, so tables of that name cannot be used
+    let got = codes("M.create table OLD { id: i64 @pk }!;\nM.create trigger t after delete on Genre { M.OLD.where(.id == old.GenreId).delete()!; }!;");
+    assert_eq!(got, ["E0358"]);
+    // a trigger may have the name of a table or an index: SQLite keeps those names apart
+    assert_eq!(codes("M.create trigger Genre after delete on Album { fail(\"x\")!; }!;"), Vec::<String>::new());
 }

@@ -1604,19 +1604,26 @@ stay usable as names elsewhere.
 - **Target and timing.** `before` and `after` triggers are on tables; `instead of` triggers are on
   views (E0358 otherwise). A `let temp` view cannot have triggers (E0358): they would be temporary
   too. An unknown target is E0201, an unknown `of` column E0202.
-- **Name.** Tables, views, indexes and triggers share one namespace, ignoring letter case (E0346);
-  names starting with `sqlite_` are reserved (E0347).
+- **Name.** Unique among the triggers of the database, ignoring letter case (E0346). A trigger
+  may have the name of a table or an index: SQLite keeps those names apart. Names starting with
+  `sqlite_` are reserved (E0347).
 - **Rows.** The body and the `when` condition see `old`, the row before the write (update, delete),
   and `new`, the row after it (insert, update), with the target's columns: `old.TrackId`. Using
   the one that does not exist for the event is E0358. Their values are read like any column: when
   nothing in the database enforces a column's type, the value is checked at run time (§22), so a
-  trigger never copies an invalid value. In SQL they are the tables `"OLD"` and `"NEW"`.
-- **`when`** is a `bool` condition; the trigger runs for the rows where it is true.
+  trigger never copies an invalid value. In SQL they are the tables `"OLD"` and `"NEW"`, so a real
+  table named `old` or `new` (in any case) cannot be read or written in a trigger (E0358).
+- **The id of a new row.** In a `before insert` trigger, a rowid column of `new` (an
+  `INTEGER PRIMARY KEY`) is E0358: the database chooses it when the row is stored, and SQLite reads
+  it as -1 before that. An `after insert` trigger sees it.
+- **`when`** is a `bool` condition; the trigger runs for the rows where it is true. What applies
+  to the body's reads applies to it: no `let`, no `let temp` view.
 - **Body.** One or more fired statements, each an insert, update or delete on the trigger's
   database (E0204), under all the usual rules (`.all_rows()`, types, lints). Not allowed (E0358):
   an empty body, a query (its rows would go nowhere), `.returning(...)`, and a statement that uses
-  a `let` (SQLite has no CTEs inside triggers; an `alias` is substituted and works). A schema
-  change in a body is E0349. Fns and aliases can be used as anywhere.
+  a `let` (SQLite has no CTEs inside triggers; an `alias` is substituted and works) or reads a
+  `let temp` view (it exists on one connection, the trigger on all). A schema change in a body is
+  E0349. Fns and aliases can be used as anywhere.
 - **`fail("message")!;`** as a statement makes the write that fired the trigger fail with
   `yqlc: message` (`SELECT RAISE(ABORT, …)`). The message is a string literal. A fn of the file
   named `fail` takes the name instead.
@@ -1632,12 +1639,15 @@ for that event; the write then does what the trigger's statements do:
   ignores the other columns it sets. So every column an update sets must be named by an
   `instead of update` trigger of the view, or the view must have one without `of` (E0336).
 - An insert into a view cannot have `.on_conflict(...)` (E0336; SQLite cannot upsert a view).
-- `.returning(...)` works and returns the view's rows.
+- A write through a view cannot have `.returning(...)` (E0336): SQLite would return the values
+  given to the view, whatever the trigger stored.
 - The database reports 0 changed rows for a write through an `instead of` trigger, so an exported
   `:execrows` statement on a view returns 0.
 
 **The schema model** records each trigger (name, timing, event, `of` columns) on its table or view,
-in order, and reads the triggers the database already has from their SQL. Exported fns are checked
+in order, and reads the triggers the database already has from their SQL (tokenized: quoted
+  names, comments and schema prefixes are not keywords; a trigger whose SQL is not of the expected
+  shape is ignored, so it never makes a view look writable). Exported fns are checked
 against the model the script leaves (§20), so a fn that writes through a view needs the trigger to
 exist then. Dropping a table or view drops its triggers. Every schema change is still validated by
 SQLite (§20), which also compiles each trigger's body.
