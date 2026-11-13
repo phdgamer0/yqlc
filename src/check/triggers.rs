@@ -2,7 +2,7 @@
 use super::{AggCtx, Checker, Row, Source, Val};
 use crate::ast::{CreateTrigger, Expr, ExprKind, Ident, TriggerEvent, TriggerTiming};
 use crate::diag::{Diagnostic, Span, did_you_mean};
-use crate::ir::{Ddl, StmtKind, TriggerSpec, TriggerStmt};
+use crate::ir::{Ddl, InsertSource, StmtKind, TExpr, TKind, TriggerSpec, TriggerStmt};
 use crate::schema::Table;
 use std::rc::Rc;
 
@@ -38,29 +38,13 @@ impl<'p> Checker<'p, '_> {
         }
         let mut ok = true;
         let name = &ct.name.name;
-        // tables, views, indexes and triggers share one namespace
-        let model = self.dbs.get(&db).and_then(|e| e.tables.as_ref());
-        let taken = model.and_then(|tables| {
-            tables.values().find_map(|t| {
-                if t.name.eq_ignore_ascii_case(name) {
-                    Some(if t.is_view { "a view" } else { "a table" })
-                }
-                else if t.index_names.iter().any(|i| i.eq_ignore_ascii_case(name)) {
-                    Some("an index")
-                }
-                else if t.triggers.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
-                    Some("a trigger")
-                }
-                else {
-                    None
-                }
-            })
-        });
-        if let Some(what) = taken {
+        // trigger names are unique among the triggers of the database, ignoring letter case
+        if let Some((on, existing)) = self.model_triggers(&db).into_iter().find(|(_, g)| g.eq_ignore_ascii_case(name)) {
             self.emit(
-                Diagnostic::error("E0346", format!("`{db}` already has {what} named `{name}`"))
+                Diagnostic::error("E0346", format!("`{db}` already has a trigger named `{existing}`"))
                     .primary(ct.name.span.clone(), "this name is taken")
-                    .note("tables, views, indexes and triggers share their names, ignoring letter case"),
+                    .note(format!("it is on `{on}`; trigger names ignore letter case"))
+                    .help(format!("choose another name, or remove the other one first: `{db}.drop trigger {existing}!;`")),
             );
             ok = false;
         }
@@ -126,16 +110,20 @@ impl<'p> Checker<'p, '_> {
         let saved_visible = std::mem::replace(&mut self.outer_visible, self.outer.len());
         self.outer.push(row);
         let saved_event = self.trigger_event.replace(ct.event);
+        self.used_ctes.clear();
         let when = match &ct.when {
             Some(w) => match self.scalar(w, None) {
-                Some(t) if self.expect_bool(&t, "a trigger's `when` condition") => Some(t),
-                _ => {
-                    ok = false;
-                    None
+                Some(t) if self.expect_bool(&t, "a trigger's `when` condition") => {
+                    let mut tables = Vec::new();
+                    t.subquery_tables(&mut tables);
+                    let ctes = self.take_ctes();
+                    if self.trigger_reads_ok(&db, &ctes.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), &tables, &w.span) { Some(t) } else { None }
                 }
+                _ => None,
             },
             None => None,
         };
+        ok &= when.is_some() == ct.when.is_some();
         let mut body = Vec::new();
         for (stmt, bang) in &ct.body {
             match self.trigger_stmt(&db, stmt, bang) {
@@ -153,6 +141,32 @@ impl<'p> Checker<'p, '_> {
                     .help("e.g. `{ fail(\"not allowed\")!; }`, or a write such as `{ Db.Log.insert({ … })!; }`"),
             );
             ok = false;
+        }
+        // SQLite gives `NEW.<rowid column>` the value -1 before an insert that does not state it
+        if ct.timing == TriggerTiming::Before && ct.event == TriggerEvent::Insert {
+            let rowid: Vec<&str> = target.columns.iter().filter(|c| c.rowid_alias).map(|c| c.name.as_str()).collect();
+            let mut found: Vec<Span> = Vec::new();
+            if let Some(w) = &when {
+                new_columns(w, &rowid, &mut found);
+            }
+            for s in &mut body {
+                if let TriggerStmt::Write(k) = s {
+                    for e in k.exprs_mut() {
+                        new_columns(e, &rowid, &mut found);
+                    }
+                }
+            }
+            found.sort_by_key(|s| (s.start, s.end));
+            found.dedup();
+            for sp in found {
+                self.emit(
+                    Diagnostic::error("E0358", format!("`{}` is not known before the insert", self.text(&sp)))
+                        .primary(sp.clone(), "the row's id")
+                        .note("the database chooses the id when the row is stored; before that, SQLite reads it as -1")
+                        .help("use an `after insert` trigger to read the new row's id"),
+                );
+                ok = false;
+            }
         }
         if !ok {
             return None;
@@ -208,13 +222,24 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0204", format!("a trigger on `{db}` cannot write to `{stmt_db}`")).primary(stmt.span.clone(), format!("this runs on `{stmt_db}`")).note("a trigger runs inside its own database"));
             return None;
         }
-        if let Some(c) = ctes.first() {
-            self.emit(
-                Diagnostic::error("E0358", format!("`let {}` cannot be used in a trigger", c.name))
-                    .primary(stmt.span.clone(), "this statement needs a `WITH` clause")
-                    .note("SQLite has no common table expressions inside triggers")
-                    .help("write the query where it is used, or name it with `alias`, which is substituted"),
-            );
+        let mut tables: Vec<String> = Vec::new();
+        match &kind {
+            StmtKind::Insert(i) => {
+                tables.push(i.table.clone());
+                if let InsertSource::Query(q) = &i.source {
+                    tables.extend(q.tables());
+                }
+            }
+            StmtKind::Update(u) => tables.push(u.table.clone()),
+            StmtKind::Delete(d) => tables.push(d.table.clone()),
+            StmtKind::Select(s) => tables.extend(s.tables()),
+            StmtKind::Ddl(_) => {}
+        }
+        let mut probe = kind.clone();
+        for e in probe.exprs_mut() {
+            e.subquery_tables(&mut tables);
+        }
+        if !self.trigger_reads_ok(db, &ctes.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), &tables, &stmt.span) {
             return None;
         }
         let returning = match &kind {
@@ -239,6 +264,40 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         Some(TriggerStmt::Write(Box::new(kind)))
+    }
+
+    /// What a trigger's statement or condition reads must exist inside a trigger of the database:
+    /// no `let` (SQLite has no CTEs there), no `let temp` view (it lives on one connection), and
+    /// no table named `old` / `new`, which inside a trigger are the rows.
+    fn trigger_reads_ok(&mut self, db: &str, ctes: &[String], tables: &[String], span: &Span) -> bool {
+        if let Some(c) = ctes.first() {
+            self.emit(
+                Diagnostic::error("E0358", format!("`let {c}` cannot be used in a trigger"))
+                    .primary(span.clone(), "this needs a `WITH` clause")
+                    .note("SQLite has no common table expressions inside triggers")
+                    .help("write the query where it is used, or name it with `alias`, which is substituted"),
+            );
+            return false;
+        }
+        if let Some(t) = tables.iter().find(|t| t.eq_ignore_ascii_case(OLD) || t.eq_ignore_ascii_case(NEW)) {
+            self.emit(
+                Diagnostic::error("E0358", format!("the table `{t}` cannot be used in a trigger"))
+                    .primary(span.clone(), format!("reads or writes `{t}`"))
+                    .note("inside a trigger, SQLite's names `OLD` and `NEW` are the rows before and after the write"),
+            );
+            return false;
+        }
+        let temp = tables.iter().find(|t| self.dbs.get(db).and_then(|e| e.tables.as_ref()).and_then(|m| m.get(*t)).is_some_and(|x| x.temp_view));
+        if let Some(t) = temp.cloned() {
+            self.emit(
+                Diagnostic::error("E0358", format!("a trigger cannot read `let temp {t}`"))
+                    .primary(span.clone(), format!("reads `{t}`"))
+                    .note("a `let temp` view exists only on the connection that runs the script; the trigger runs on every connection")
+                    .help("use `let view` for a view that triggers read"),
+            );
+            return false;
+        }
+        true
     }
 
     /// `old` / `new` used where the trigger's event has no such row.
@@ -283,3 +342,20 @@ impl<'p> Checker<'p, '_> {
         Some((db, StmtKind::Ddl(ddl), false))
     }
 }
+
+/// The places in `e` (and its subqueries) that read one of `cols` of the `new` row.
+fn new_columns(e: &TExpr, cols: &[&str], out: &mut Vec<Span>) {
+    if let TKind::Column { table, name } = &e.kind
+        && table == NEW
+        && cols.contains(&name.as_str())
+    {
+        out.push(e.span.clone());
+    }
+    for c in e.children() {
+        new_columns(c, cols, out);
+    }
+    for c in e.subquery_exprs() {
+        new_columns(c, cols, out);
+    }
+}
+
