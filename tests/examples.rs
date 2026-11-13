@@ -55,7 +55,7 @@ fn statements(sql: &str) -> Vec<Stmt> {
 /// A plausible argument for a parameter of type `ty` (nullable parameters get a non-null value).
 fn arg(ty: &str) -> Value {
     let base = ty.trim_end_matches('?');
-    let base = base.split('<').next().unwrap();
+    let base = if base.starts_with("enum:") { base } else { base.split('<').next().unwrap() };
     match base {
         "i32" | "i64" => Value::Integer(1),
         "bool" => Value::Integer(0),
@@ -67,6 +67,7 @@ fn arg(ty: &str) -> Value {
         "DateTime" => Value::Text("2024-01-01 00:00:00".into()),
         "Uuid" => Value::Text("0f8fad5b-d9cb-469f-a165-70867728950e".into()),
         "Bytes" => Value::Blob(b"x".to_vec()),
+        other if other.starts_with("enum:") => Value::Text(other["enum:".len()..].to_string()),
         other => panic!("no test value for parameter type `{other}`"),
     }
 }
@@ -94,7 +95,18 @@ fn compile_example(path: &Path, opt_level: u8) -> Result<Vec<Stmt>, String> {
         return Err(render_human(&c, &name, &src, false, false));
     }
     assert_eq!(c.outputs.len(), 1, "{name}: expected exactly one database");
-    let stmts = statements(&c.outputs[0].sql);
+    let mut stmts = statements(&c.outputs[0].sql);
+    // an enum parameter gets its first value, from the manifest
+    let manifest: serde_json::Value = serde_json::from_str(&c.outputs[0].manifest).unwrap();
+    let enum_values: Vec<String> = manifest["queries"].as_array().unwrap().iter().flat_map(|q| q["params"].as_array().unwrap().iter()).filter_map(|p| p["values"].as_array().map(|v| v[0].as_str().unwrap().to_string())).collect();
+    let mut next = enum_values.into_iter();
+    for s in &mut stmts {
+        for p in &mut s.params {
+            if p.trim_end_matches('?') == "enum" {
+                *p = format!("enum:{}", next.next().expect("an enum parameter is in the manifest"));
+            }
+        }
+    }
     assert!(!stmts.is_empty(), "{name}: produced no SQL");
     Ok(stmts)
 }

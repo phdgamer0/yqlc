@@ -187,6 +187,7 @@ gmail(Music.Customer).select(.Email)!;
 | `Query<T>` | an unfired query producing rows of `T` |
 | `Track`, `Album`, … | the row type of a table (all its columns) |
 | `type X = { … }` | a named record type (see below) |
+| `type X = enum("a", "b")` | text that is one of these values (§29) |
 
 ### Record types (`type`)
 Named row types for joined or projected queries:
@@ -515,6 +516,7 @@ Music.create table Playlist2 {
 - Column attributes: `@pk`, `@auto`, `@unique`, `@ref(DB.Table.Col)`, `@on_delete(cascade|restrict|set_null|set_default|no_action)`,
   `@on_update(...)`. Defaults use `= expr` (a constant, or `now()` / `today()`). Details in §20.
 - Table-level attributes: `@index(cols…)`, `@unique(cols…)`, `@pk(cols…)` (composite).
+- `@check(cond)` on a column or after the columns adds a CHECK constraint (§29).
 
 ### Alter / drop
 ```
@@ -782,7 +784,7 @@ Rules:
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
 | E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type, E0209 unreadable or cyclic `use`, E0210 a statement in an imported file |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse, E0355 a query used as a value may return several rows, E0356 a `let`, `Query<X>` argument or joined query that depends on an enclosing row, E0357 invalid `raw<T>` SQL (not a literal, or not one expression), E0358 invalid trigger |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse, E0355 a query used as a value may return several rows, E0356 a `let`, `Query<X>` argument or joined query that depends on an enclosing row, E0357 invalid `raw<T>` SQL (not a literal, or not one expression), E0358 invalid trigger, E0359 a text that is not (or may not be) a value of an enum, E0360 constant values that a CHECK constraint rejects, E0361 two inserted rows with the same key |
 | E04xx | injection rules | reserved (E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier); the implementation reports `raw` errors as E0357 and E0308 |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
@@ -1659,3 +1661,82 @@ its table unavailable. `drop trigger` loses no data and has no lint.
 **SQL.** `CREATE TRIGGER "name" BEFORE DELETE ON "T" FOR EACH ROW [WHEN …] BEGIN stmt; stmt; END;`
 on one line, so tools that split a script at `;` + line break keep it whole.
 
+
+## 29. CHECK constraints, enums and ranges
+
+What the database enforces is a fact the compiler uses: it rejects writes that the database would
+reject, and drops run-time checks that cannot fail.
+
+**`@check(cond)`.** A column attribute, or a table attribute after the columns, that adds a CHECK
+constraint. `cond` is a `bool` over the table's columns (`.qty >= 0`, `.lo <= .hi`).
+- On a column it may only use that column (E0347, with the table form in the help), which is not
+  NULL there: a nullable column's check applies to its values, and NULL always passes
+  (`CHECK ("c" IS NULL OR cond)`). A column may have several.
+- On the table, columns have their declared types, nullable ones included (the null rules apply).
+- A check is one row by itself, the same way every time (E0347): no subqueries or other tables, no
+  `raw`, no `now()` / `today()`, no `.like(...)` with a pattern that is not a literal, nothing whose
+  SQL needs a subquery (`//` or `ceil` / `floor` of a computed value). It must depend on the row
+  (E0320), and one that is always true or always false is E0347. Integer arithmetic in a check is
+  checked for overflow like anywhere else (an overflow fails the write), unless ranges prove it fits.
+- Allowed in `create table` and `.add_column(...)`.
+
+**Enums.** `type Status = enum("open", "closed");` declares text that is one of the listed values
+(at least one, no repeats: E0208 / E0205). Enums are structural: two enum types with the same values
+are the same type, written `enum("closed", "open")` (values sorted) in messages and view comments.
+- A column of an enum type is declared `TEXT` with `CHECK ("c" IN ('closed', 'open'))`. Only text
+  equals a listed text, so the check enforces the type, and no run-time guard is needed.
+- **Introspection** gives a text column (BINARY collation) the enum type when its CHECK constraints
+  allow exactly a list of texts (`c IN ('a', 'b')`, `c = 'a' OR c = 'b'`, with or without
+  `OR c IS NULL`).
+- An enum value is text: it works with string methods (whose results are strings), compares with
+  strings, and fits a string type long enough for every value (`String<N>`, `String`) and a larger
+  enum.
+- Where an enum is expected (a write, a default, an argument, a return value), a value fits if it
+  is an enum within it, or built only from string literals that are all values (a literal, or
+  `if` / `match` branches of such literals). Any other string is E0359, with
+  `Status(x)` as the fix: the conversion is NULL for a text that is not a value (compared as
+  BINARY, whatever the collation of `x`). A literal that is
+  not a value is E0359 with a did-you-mean, and so is comparing an enum with one (`==`, `!=`,
+  `.in([...])`, `match` patterns). `Status("open")` of a literal is E0319 (write the literal).
+- `x ?? "open"`, branches mixing an enum with literals, `greatest` / `least`, the default of
+  `lag` / `lead`, and the columns of a set operation give the enum of all their values; mixed with
+  any other string, a string.
+- `match` on an enum is exhaustive when its arms list every value: no `_` is needed (and one
+  is then E0339). Otherwise E0340 names the values not covered. The last arm becomes the `ELSE`.
+- Exported fn parameters of an enum type are checked at run time to be one of the values; the
+  manifest gives `"type": "enum"` and `"values"` (the `-- params:` line says only `enum`).
+
+**Reading CHECK constraints.** The compiler reads the CHECK constraints of every table from its SQL,
+whoever wrote it. It understands comparisons of a column with a literal or another column, `IN`
+lists of literals, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR` and `NOT`, and only where SQLite compares
+the values as numbers, or as text under the BINARY collation. Anything else (function calls,
+arithmetic, `COLLATE`, `LIKE`, `GLOB`, a comparison that depends on type affinity) is unknown and
+never proves anything. The model keeps each constraint with the column it belongs to, follows
+renames, drops a column's own constraints with it, and refuses to drop a column another constraint
+uses (E0348, as SQLite does).
+
+**What the constraints prove.**
+- **Constant writes.** An insert or update whose constant values a constraint certainly rejects is
+  E0360, with the constraint, even when its filter might match no rows. For an insert, a column left out is NULL unless it has a default; for
+  an update, a column not set is unknown. A value known only at run time (a parameter, a column) is
+  left to the database. A constant default that a constraint rejects is E0360 too (in
+  `.add_column(...)` too: every existing row would get it, so it is refused even on an empty table).
+  Not judged when the table has a `before` or `instead of` trigger for the write, which may skip
+  or change the row first.
+- **Duplicate keys.** Two rows of one insert with the same constant values for a primary key or
+  unique key (no NULLs) are E0361, unless the insert has `.on_conflict(...)`, the table has an insert
+  trigger, or a constraint of the table has its own `ON CONFLICT` clause.
+- **Ranges.** An integer column whose constraints bound it (`qty BETWEEN 0 AND 1000`,
+  `qty IN (1, 2, 3)`, `n > 0` …) has that range. Integer `+ - *`, negation, `/` and `//` whose
+  result is in its type's range at every step, judged from the ranges of the operands (literals,
+  bounded columns, `i32` values, `.len()`, `count()`, date parts, `% k`, …), get no overflow check
+  (§22), and `i32(x)` of a value in the `i32` range gets no range check. (`abs` of an `i32` that
+  may be the smallest one is checked: its result would not be an `i32`.)
+- **Text** compares as SQLite's BINARY collation does in the database's encoding: equality is
+  certain, ordering only for ASCII text (UTF-8 and UTF-16 order other text differently).
+- **Triggers.** In a `before` or `instead of` trigger, SQLite has checked nothing about `new` yet:
+  its columns have no ranges, and their values are checked at run time like unenforced columns.
+
+**Trust.** Like type CHECKs (§22), a constraint is trusted to hold for every stored row. SQLite
+enforces CHECK constraints on every write, unless a connection sets `PRAGMA
+ignore_check_constraints`, which the data must not have been written with.

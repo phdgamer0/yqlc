@@ -171,8 +171,10 @@ pub fn expr(e: &TExpr) -> String {
         }
         TKind::Column { table, name } if table.is_empty() => quote_ident(name),
         TKind::Column { table, name } => format!("{}.{}", quote_ident(table), quote_ident(name)),
+        // proven to stay in range: no check, and inner links need none either
+        TKind::Unary { op: UnOp::Neg, .. } | TKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, .. } if e.fits && e.ty.base.is_integer() => arith_raw(e),
         TKind::Unary { op: UnOp::Neg, .. } | TKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, .. } if chain(e) => arith_root(e),
-        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && e.is_runtime() => {
+        TKind::Binary { op: BinOp::Div | BinOp::FloorDiv, lhs, rhs } if e.ty.base.is_integer() && e.is_runtime() && !e.fits => {
             // i64::MIN / -1 overflows
             checked_int(e, &binary(if matches!(e.kind, TKind::Binary { op: BinOp::Div, .. }) { BinOp::Div } else { BinOp::FloorDiv }, lhs, rhs))
         }
@@ -219,7 +221,7 @@ pub fn expr(e: &TExpr) -> String {
         }
         // numbered placeholders, so a parameter used twice is bound once
         TKind::Param { index, .. } => format!("?{}", index + 1),
-        TKind::Guard { expr: x, how } => guard(x, how.check, &how.msg),
+        TKind::Guard { expr: x, how } => guard(x, &how.check, &how.msg),
         TKind::Window(w) => {
             let Window { func, args, partition, order } = &**w;
             let list = |xs: &[TExpr]| xs.iter().map(expr).collect::<Vec<_>>().join(", ");
@@ -293,7 +295,7 @@ fn arith_root(e: &TExpr) -> String {
 fn checked_int(e: &TExpr, sql: &str) -> String {
     let (check, msg) = if e.ty.base == Base::I32 { (Check::I32, "integer overflow (i32)") } else { (Check::Integer, "integer overflow") };
     let null = if e.ty.nullable { "v IS NULL OR " } else { "" };
-    let case = |v: &str| format!("CASE WHEN {}({}) THEN {v} ELSE {} END", null.replace('v', v), check_sql(check, v), guard_error(msg));
+    let case = |v: &str| format!("CASE WHEN {}({}) THEN {v} ELSE {} END", null.replace('v', v), check_sql(&check, v), guard_error(msg));
     if sql.len() <= 120 && !e.has_agg() && !e.has_window() && !sql.contains("SELECT") {
         // short: repeated, which keeps it readable
         case(&format!("({sql})"))
@@ -324,7 +326,7 @@ pub const YEAR_GLOB: &str = "[0-9][0-9][0-9][0-9]-*";
 pub const UUID_GLOB: &str = "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]";
 
 /// The SQL condition that `v` (a column or parameter, used several times) is valid.
-pub fn check_sql(check: Check, v: &str) -> String {
+pub fn check_sql(check: &Check, v: &str) -> String {
     match check {
         Check::I32 => format!("typeof({v}) = 'integer' AND {v} BETWEEN -2147483648 AND 2147483647"),
         Check::Integer => format!("typeof({v}) = 'integer'"),
@@ -347,13 +349,14 @@ pub fn check_sql(check: Check, v: &str) -> String {
         Check::Uuid => format!("typeof({v}) = 'text' AND instr(CAST({v} AS BLOB), x'00') = 0 AND {v} GLOB '{UUID_GLOB}'"),
         // a JSON number in a column with numeric affinity is stored as a number
         Check::Json => format!("typeof({v}) IN ('text', 'integer', 'real') AND instr(CAST({v} AS BLOB), x'00') = 0 AND json_valid({v})"),
+        Check::Enum(m) => format!("typeof({v}) = 'text' AND {v} IN ({})", m.iter().map(|s| quote_str(s)).collect::<Vec<_>>().join(", ")),
         Check::NotNull => format!("{v} IS NOT NULL"),
     }
 }
 
-fn guard(x: &TExpr, check: Check, msg: &str) -> String {
+fn guard(x: &TExpr, check: &Check, msg: &str) -> String {
     let err = guard_error(msg);
-    if check == Check::NotNull {
+    if *check == Check::NotNull {
         // COALESCE evaluates its second argument only for NULL, and needs the value once
         return format!("coalesce({}, {err})", expr(x));
     }
@@ -886,7 +889,7 @@ fn quoted_list(cols: &[String]) -> String {
 /// YQL types it would not check are enforced with CHECK constraints.
 /// `pk_here`: the column is the whole primary key, declared on the column; `single_pk`: the
 /// table's key is this one column (then an `i64` key is `BIGINT`, so it is not a rowid alias).
-fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
+pub fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
     let q = quote_ident(&c.name);
     let decl = crate::types::sqlite_decl(&c.ty.base, c.auto, c.pk && single_pk).unwrap_or_default();
     let mut out = format!("{q} {decl}");
@@ -918,6 +921,8 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
     // always an integer)
     let storage: &[&str] = match &c.ty.base {
         _ if c.auto => &[],
+        // only text equals a listed text, so the list is the whole check
+        Base::Enum(_) => &[],
         Base::I64 => &["integer"],
         Base::F64 => &["real"],
         Base::Decimal => &["integer", "real"],
@@ -960,7 +965,16 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         Base::Time => {
             let _ = write!(out, " CHECK ({q} IS time({q}) OR ({q} IS strftime('%H:%M:%f', {q}) AND {q} NOT GLOB '*.000'))");
         }
+        Base::Enum(m) => {
+            let _ = write!(out, " CHECK ({q} IN ({}))", m.iter().map(|s| quote_str(s)).collect::<Vec<_>>().join(", "));
+        }
         _ => {}
+    }
+    // a NULL passes a CHECK whose condition is NULL, but a condition such as `if … { … } else { false }`
+    // could be false for it: on a nullable column, only the values are checked
+    for k in &c.checks {
+        let cond = check_cond(k);
+        let _ = if c.ty.nullable { write!(out, " CHECK ({q} IS NULL OR {cond})") } else { write!(out, " CHECK ({})", check_cond_bare(k)) };
     }
     if let Some(r) = &c.refs {
         let _ = write!(out, " REFERENCES {} ({})", quote_ident(&r.table), quote_ident(&r.column));
@@ -972,6 +986,21 @@ fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
         }
     }
     out
+}
+
+/// The condition of a `@check(...)`: columns without their table (a CHECK names its own table's
+/// columns only), and parenthesized (`check_cond`) when it is an operation.
+fn check_cond(e: &TExpr) -> String {
+    operand(&unqualified(e))
+}
+
+fn check_cond_bare(e: &TExpr) -> String {
+    expr(&unqualified(e))
+}
+
+/// A table's `@check(cond)`, as a table constraint.
+pub fn table_check_sql(e: &TExpr) -> String {
+    format!("CHECK ({})", check_cond_bare(e))
 }
 
 fn create_index(name: &str, table: &str, cols: &[String]) -> String {
@@ -988,6 +1017,7 @@ fn ddl(d: &Ddl) -> String {
                 lines.push(format!("PRIMARY KEY ({})", quoted_list(&t.pk)));
             }
             lines.extend(t.uniques.iter().map(|u| format!("UNIQUE ({})", quoted_list(u))));
+            lines.extend(t.checks.iter().map(table_check_sql));
             let mut out = format!("CREATE TABLE {} (\n  {}\n);", quote_ident(&t.name), lines.join(",\n  "));
             for (name, cols) in &t.indexes {
                 let _ = write!(out, "\n{}", create_index(name, &t.name, cols));

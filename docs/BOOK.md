@@ -838,6 +838,67 @@ column of `String<M>` when `N <= M`, and anything fits into an unbounded `String
 parameter of an exported function is checked when the statement runs, so a longer argument makes
 it fail (§13.2), and its length is recorded in the manifest as well (§17.4).
 
+### 6.6 Enums
+
+Many text columns hold one of a few values: a status, a kind, a level. An **enum** type says so:
+
+```yql
+type Status = enum("open", "closed", "on hold");
+
+Music.create table Ticket {
+    id: i64 @pk @auto,
+    status: Status = "open",
+    title: String<80>,
+}!;
+```
+
+```sql
+"status" TEXT NOT NULL DEFAULT 'open' CHECK ("status" IN ('closed', 'on hold', 'open'))
+```
+
+The database enforces the list, and the compiler checks every value it can see:
+
+```yql error=E0359
+type Status = enum("open", "closed", "on hold");
+Music.create table Ticket { id: i64 @pk @auto, status: Status = "open", title: String<80> }!;
+
+Music.Ticket.where(.status == "clsoed").select(.title)!;
+```
+
+```text
+error[E0359]: "clsoed" is not a value of `enum("closed", "on hold", "open")`
+  = help: did you mean "closed"?
+```
+
+The same goes for inserts, updates, defaults, `.in([...])` lists and `match` patterns. A `match`
+that lists every value needs no `_`:
+
+```yql
+type Status = enum("open", "closed", "on hold");
+Music.create table Ticket { id: i64 @pk @auto, status: Status = "open", title: String<80> }!;
+
+Music.Ticket.all_rows().select(.title, match .status { "open" => 1, "on hold" => 2, "closed" => 3 } as rank)!;
+```
+
+An enum value is text: it works with string methods and fits a `String` column (or a `String<N>`
+long enough for every value). The other way needs care, because a string can be anything. A
+string known only when the statement runs is converted with the enum's name, which gives NULL for
+any other text:
+
+```yql
+type Status = enum("open", "closed", "on hold");
+Music.create table Ticket { id: i64 @pk @auto, status: Status = "open", title: String<80> }!;
+
+--- Sets a ticket's status from text, keeping "open" for anything unknown.
+fn set_status(id: i64, s: String) = Music.Ticket.where(.id == id).update({ status: Status(s) ?? "open" })!;
+--- Tickets with a status.
+fn by_status(s: Status) = Music.Ticket.where(.status == s).select(.id, .title)!;
+```
+
+`by_status` checks its argument when it runs, and the manifest lists the values, so the
+application knows them too. A database you did not create with yqlc works the same way: a text
+column whose CHECK constraint lists its values (`CHECK (kind IN ('a', 'b'))`) has an enum type.
+
 ---
 
 ## 7. Nothing at All: Nullability
@@ -3252,6 +3313,58 @@ The rules for writing through a view:
   given to the view, not what the trigger stored. Read the rows with a query afterwards.
 - The database reports 0 changed rows for such a write, because the view itself has none.
 
+### 15.10 Checks
+
+**`@check(condition)`** adds a CHECK constraint: a condition every row must meet, enforced by the
+database whoever writes to it. On a column it tests that column; after the columns it tests the
+row:
+
+```yql
+Music.create table Booking {
+    id: i64 @pk @auto,
+    seats: i64 @check(.seats.between(1, 20)),
+    first: i64,
+    last: i64,
+    note: String? @check(.note.len() > 0),
+    @check(.first <= .last),
+}!;
+```
+
+A column's check is about its values: on a nullable column such as `note`, NULL always passes. A
+check is one row by itself, so it cannot read other tables, a parameter, or the current time
+(E0347).
+
+The compiler reads the CHECK constraints of every table, the ones you write and the ones the
+database already has, and holds constant writes to them:
+
+```yql error=E0360
+Music.create table Booking { id: i64 @pk @auto, seats: i64 @check(.seats.between(1, 20)) }!;
+
+Music.Booking.insert({ seats: 0 })!;
+```
+
+```text
+error[E0360]: this row breaks a CHECK constraint of `Booking`
+  = note: the constraint: CHECK (seats >= 1 AND seats <= 20)
+```
+
+Values known only when the statement runs are left to the database. Two rows of one insert with
+the same key are caught as well (E0361).
+
+Ranges are also why some arithmetic goes without a run-time check. SQLite turns an integer
+overflow into a real number, so yqlc normally checks the result of integer arithmetic (§18.5).
+When the ranges of the operands show that the result fits, the check would never fail, and it is
+left out:
+
+```yql
+Music.create table Booking { id: i64 @pk @auto, seats: i64 @check(.seats.between(1, 20)), price: i64 }!;
+
+Music.Booking.all_rows().select(.seats * 100 as cents, .seats * .price as total)!;
+```
+
+`.seats * 100` is at most 2000 and is written as it is; `.seats * .price` keeps its check, because
+`price` is not bounded.
+
 ---
 
 ## 16. Diagnostics and Lints
@@ -4131,7 +4244,8 @@ item        = { attribute } ( directive | use | alias | let | typedef | function
 use         = "use" STRING ";" ;
 let         = "let" [ "rec" ] IDENT "=" expr ";"
             | "let" [ "rec" ] ( "view" | "temp" ) IDENT "=" expr "!" ";" ;
-typedef     = "type" IDENT "=" "{" [ NAME ":" type { "," NAME ":" type } [ "," ] ] "}" ";" ;
+typedef     = "type" IDENT "=" "{" [ NAME ":" type { "," NAME ":" type } [ "," ] ] "}" ";"
+            | "type" IDENT "=" "enum" "(" STRING { "," STRING } [ "," ] ")" ";" ;
 attribute   = "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" ;      (* no ";": next item *)
 directive   = "#" IDENT "=" IDENT "(" STRING ")" ";"                               (* database *)
             | attribute ";"                                                        (* file-wide lint *)
@@ -4302,6 +4416,9 @@ names instead of codes (Appendix D, §14.8).
 | E0356 | a `let` in a function, a `Query<X>` argument or a joined query that depends on an enclosing row |
 | E0357 | `raw<T>` SQL that is not a string literal, or not one deterministic expression (§8.12) |
 | E0358 | an invalid trigger: timing and target do not fit, `old`/`new` that does not exist, or a body statement that is not a plain write |
+| E0359 | a text that is not a value of an enum, or a string that may not be one (§6.6) |
+| E0360 | constant values that a CHECK constraint of the table rejects (§15.10) |
+| E0361 | two rows of one insert with the same key (§15.10) |
 
 **E05xx: databases**
 

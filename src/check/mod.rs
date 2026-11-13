@@ -5,6 +5,7 @@
 //! - `scalar.rs`: literals, operators, functions and methods on values
 //! - `ddl.rs`: schema changes and the schema model
 //! - `funcs.rs`: date/time, math and window functions
+mod constraints;
 mod ddl;
 mod funcs;
 mod lints;
@@ -114,6 +115,7 @@ fn cte_table(name: &str, sql_name: Option<String>, sel: &Select) -> Rc<Table> {
                     length_checked: true,
                     type_checked: true,
                     collation: crate::optimizer::expr_collation(&c.expr, &sources).to_string(),
+                    range: None,
                 })
                 .collect(),
             fks: Vec::new(),
@@ -203,10 +205,12 @@ enum PType {
     Record(Rc<Table>),
 }
 
-/// `type X = { … };`
+/// `type X = { … };` or `type X = enum(…);`
 struct TypeEntry {
-    /// The record as a table with one column per field.
+    /// The record as a table with one column per field (none for an enum).
     table: Rc<Table>,
+    /// An enum's values.
+    members: Option<Vec<String>>,
     index: usize,
     span: Span,
     used: Cell<bool>,
@@ -377,7 +381,7 @@ fn is_lit(e: &TExpr) -> bool {
 }
 
 fn texpr(kind: TKind, ty: Ty, span: Span) -> TExpr {
-    TExpr { kind, ty, span }
+    TExpr { kind, ty, span, fits: false }
 }
 
 /// Whether a value of type `actual` may be passed where `expected` is required: same type,
@@ -387,6 +391,9 @@ fn fits(actual: &Ty, expected: &Ty) -> bool {
         return false;
     }
     match (&actual.base, &expected.base) {
+        // an enum value is text: it fits a string long enough for every value, or a larger enum
+        (Base::Enum(a), Base::Enum(e)) => a.iter().all(|m| e.contains(m)),
+        (Base::Enum(_), Base::Str(_)) => fits(&Ty { base: actual.base.as_str(), nullable: actual.nullable }, expected),
         (Base::Str(a), Base::Str(e)) => match (a, e) {
             (_, None) => true,
             (Some(a), Some(e)) => a <= e,
@@ -555,6 +562,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 }
                 ItemKind::Alias { name, value } => self.alias_item(i, name, value),
                 ItemKind::TypeDef { name, fields } => self.type_item(i, name, fields),
+                ItemKind::EnumDef { name, members } => self.enum_item(i, name, members),
                 ItemKind::Fire { expr, bang } => match self.fire(expr, bang) {
                     Some((db, kind, one)) => {
                         let ctes = self.take_ctes();
@@ -881,6 +889,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             };
             return self.query_type(inner);
         }
+        if t.path.len() == 1 && t.args.is_empty() && let Some(members) = self.enum_type(&head.name) {
+            return Some(PType::Value(Ty { base: Base::Enum(members), nullable: t.nullable }));
+        }
         if t.path.len() == 1 && t.args.is_empty() && self.types.get(&head.name).is_some_and(|r| r.index < self.visible) {
             self.types[&head.name].used.set(true);
             let n = &head.name;
@@ -945,6 +956,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             && !t.nullable
             && let Some(r) = self.types.get(&t.path[0].name)
             && r.index < self.visible
+            && r.members.is_none()
         {
             r.used.set(true);
             return Some(PType::Record(r.table.clone()));
@@ -1113,7 +1125,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         let span = def.body.span.clone();
         let ctes = self.take_ctes();
-        let result_type = def.ret.as_ref().filter(|r| r.path.len() == 1 && self.types.contains_key(&r.path[0].name)).map(|r| r.path[0].name.clone());
+        let result_type = def.ret.as_ref().filter(|r| r.path.len() == 1 && self.types.get(&r.path[0].name).is_some_and(|t| t.members.is_none())).map(|r| r.path[0].name.clone());
         Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params, result_type }), tx: None, one, ctes })
     }
 
@@ -1568,7 +1580,42 @@ impl<'p, 'l> Checker<'p, 'l> {
             one: false,
         };
         let table = cte_table(&name.name, None, &shape);
-        self.types.insert(name.name.clone(), TypeEntry { table, index, span: name.span.clone(), used: Cell::new(false) });
+        self.types.insert(name.name.clone(), TypeEntry { table, index, span: name.span.clone(), used: Cell::new(false), members: None });
+    }
+
+    /// `type X = enum("a", "b");`
+    fn enum_item(&mut self, index: usize, name: &Ident, members: &[(String, Span)]) {
+        if self.duplicate_name(name) {
+            return;
+        }
+        let mut ok = !members.is_empty();
+        if members.is_empty() {
+            self.emit(Diagnostic::error("E0208", "an enum needs at least one value").primary(name.span.clone(), "no values"));
+        }
+        for (i, (m, sp)) in members.iter().enumerate() {
+            if let Some((_, prev)) = members[..i].iter().find(|(p, _)| p == m) {
+                self.emit(Diagnostic::error("E0205", format!("{m:?} is listed twice")).primary(sp.clone(), "again").secondary(prev.clone(), "first here"));
+                ok = false;
+            }
+            if m.contains('\0') {
+                self.emit(Diagnostic::error("E0313", "enum values cannot contain NUL characters").primary(sp.clone(), "contains `\\0`"));
+                ok = false;
+            }
+        }
+        if !ok {
+            self.poisoned.insert(name.name.clone());
+            return;
+        }
+        let Base::Enum(set) = Base::enum_of(members.iter().map(|(m, _)| m.clone()).collect()) else { unreachable!("enum_of makes an enum") };
+        let table = Rc::new(Table { name: name.name.clone(), ..Default::default() });
+        self.types.insert(name.name.clone(), TypeEntry { table, index, span: name.span.clone(), used: Cell::new(false), members: Some(set) });
+    }
+
+    /// The values of the enum type `name`, if it is one visible here.
+    fn enum_type(&self, name: &str) -> Option<Vec<String>> {
+        let t = self.types.get(name).filter(|t| t.index < self.visible)?;
+        t.used.set(true);
+        t.members.clone()
     }
 
     /// `DB.tx { s1!; s2!; }`: statements that run in one transaction on one database.
@@ -1816,7 +1863,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 PType::Value(ty) => match self.scalar(&a.expr, row) {
                     Some(v) if v.ty.is_error() => None,
                     // inside the body the parameter has its declared type, whatever the argument
-                    Some(v) if fits(&v.ty, &ty) => Some(LocalKind::Value(TExpr { ty: ty.clone(), ..v })),
+                    Some(v) if constraints::accepts(&v, &ty) => Some(LocalKind::Value(TExpr { ty: ty.clone(), ..v })),
                     Some(v) => {
                         let mut d = Diagnostic::error("E0301", format!("argument `{}` of `{}` must be `{ty}`, found `{}`", p.name.name, name.name, v.ty))
                             .primary(v.span.clone(), format!("this is `{}`", v.ty))
@@ -1906,7 +1953,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // the declared return type
         if let (Some(Some(t)), Some(r)) = (ret, &def.ret) {
             let ok = match (&t, &v) {
-                (PType::Value(ty), Val::Scalar(s)) => fits(&s.ty, ty),
+                (PType::Value(ty), Val::Scalar(s)) => constraints::accepts(s, ty),
                 (PType::Query { db, table }, Val::Query(q)) => &q.db == db && q.sources.len() == 1 && q.sources[0].table.name == table.name,
                 (PType::Query { db, table: t1 }, Val::Table { db: d2, table: t2, .. }) => db == d2 && t1.name == t2.name,
                 (PType::Record(r), Val::Query(q)) => q.output_columns().is_some_and(|cols| same_columns(&cols, r)),
