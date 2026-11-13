@@ -1000,6 +1000,32 @@ fn ddl(d: &Ddl) -> String {
         Ddl::AddIndex { table, name, cols } => create_index(name, table, cols),
         Ddl::Drop { table } => format!("DROP TABLE {};", quote_ident(table)),
         Ddl::DropView { name } => format!("DROP VIEW {};", quote_ident(name)),
+        Ddl::DropTrigger { name, .. } => format!("DROP TRIGGER {};", quote_ident(name)),
+        // on one line: tools that split a script at `;` + line break keep the trigger whole
+        Ddl::CreateTrigger(t) => {
+            use crate::ast::{TriggerEvent, TriggerTiming};
+            let timing = match t.timing {
+                TriggerTiming::Before => "BEFORE",
+                TriggerTiming::After => "AFTER",
+                TriggerTiming::InsteadOf => "INSTEAD OF",
+            };
+            let event = match t.event {
+                TriggerEvent::Insert => "INSERT".to_string(),
+                TriggerEvent::Delete => "DELETE".to_string(),
+                TriggerEvent::Update if t.of.is_empty() => "UPDATE".to_string(),
+                TriggerEvent::Update => format!("UPDATE OF {}", quoted_list(&t.of)),
+            };
+            let when = t.when.as_ref().map(|w| format!(" WHEN {}", expr(w))).unwrap_or_default();
+            let body: Vec<String> = t
+                .body
+                .iter()
+                .map(|s| match s {
+                    TriggerStmt::Write(k) => stmt(k),
+                    TriggerStmt::Fail(msg) => format!("SELECT RAISE(ABORT, {});", quote_str(&format!("yqlc: {msg}"))),
+                })
+                .collect();
+            format!("CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW{when} BEGIN {} END;", quote_ident(&t.name), quote_ident(&t.table), body.join(" "))
+        }
         // the `let`s the view reads go inside it: a view cannot see the statement's WITH
         // SQLite keeps the text of a view, comments included, but knows no types for computed
         // columns: the YQL types are recorded in a comment that introspection reads back

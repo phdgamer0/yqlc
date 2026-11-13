@@ -512,7 +512,7 @@ Music.create table Playlist2 {
   @index(name, owner_id),
 }!;
 ```
-- Column attributes: `@pk`, `@auto`, `@unique`, `@ref(DB.Table.Col)`, `@on_delete(cascade|restrict|set_null|no_action)`,
+- Column attributes: `@pk`, `@auto`, `@unique`, `@ref(DB.Table.Col)`, `@on_delete(cascade|restrict|set_null|set_default|no_action)`,
   `@on_update(...)`. Defaults use `= expr` (a constant, or `now()` / `today()`). Details in §20.
 - Table-level attributes: `@index(cols…)`, `@unique(cols…)`, `@pk(cols…)` (composite).
 
@@ -782,7 +782,7 @@ Rules:
 | E00xx | lexer / literals | E0001 invalid character, E0002 unterminated string, E0003 bad literal suffix, E0004 unknown escape, E0005 unterminated block comment, E0006 invalid literal contents (date, time, uuid, like pattern) |
 | E01xx | parser / syntax | E0101 syntax error (expected …), E0102 `!` in the wrong place, E0104 chained comparison, E0105 statement has no effect (missing `!`), E0106 `as` outside `select`, E0110 not supported yet |
 | E02xx | name resolution | E0201 unknown table, E0202 unknown column, E0203 unknown name or used before definition, E0204 cross-DB query, E0205 duplicate definition, E0206 unknown method/field, E0207 unknown dialect, E0208 unknown or malformed type, E0209 unreadable or cyclic `use`, E0210 a statement in an imported file |
-| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse, E0355 a query used as a value may return several rows, E0356 a `let`, `Query<X>` argument or joined query that depends on an enclosing row, E0357 invalid `raw<T>` SQL (not a literal, or not one expression) |
+| E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse, E0355 a query used as a value may return several rows, E0356 a `let`, `Query<X>` argument or joined query that depends on an enclosing row, E0357 invalid `raw<T>` SQL (not a literal, or not one expression), E0358 invalid trigger |
 | E04xx | injection rules | reserved (E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier); the implementation reports `raw` errors as E0357 and E0308 |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
@@ -1151,7 +1151,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - **References.** `@ref(Db.Table.Col)` must name the same database (E0204), a table (not a view),
   and a primary key or one-column unique key of the same type; for strings, the referenced length
   must fit the column. A column may refer to its own table. `@on_delete` / `@on_update` take
-  `cascade | restrict | set_null | no_action`, need `@ref`, and `set_null` needs a nullable column.
+  `cascade | restrict | set_null | set_default | no_action`, need `@ref`; `set_null` needs a
+  nullable column and `set_default` a column default (without one SQLite would set NULL).
   SQLite enforces foreign keys only when a connection enables `PRAGMA foreign_keys`.
 - **Defaults** are constants of the column's type after folding (integer, Decimal, string `++` and
   boolean constant expressions fold; `f64` arithmetic does not), `null` on nullable columns, or `now()` (`DateTime`, `CURRENT_TIMESTAMP`) and `today()` (`Date`, `CURRENT_DATE`),
@@ -1582,3 +1583,79 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - Not checked by design: the body of an alias or template that is never used. Both are
   substituted where they are used and may read the caller's row, so they have no meaning on their
   own; the `unused_alias` / `unused_fn` warnings already fail the build.
+
+## 28. Triggers and writable views
+
+**Syntax.** A trigger is a schema change of the script, fired like `create table`:
+
+```
+Db.create trigger name before|after|instead of insert|update [of (col, …)]|delete on Target
+    [when condition] {
+  statement!;
+  …
+}!;
+
+Db.drop trigger name!;
+```
+
+`trigger`, `before`, `after`, `instead`, `of`, `on` and `when` are words only in this position; they
+stay usable as names elsewhere.
+
+- **Target and timing.** `before` and `after` triggers are on tables; `instead of` triggers are on
+  views (E0358 otherwise). A `let temp` view cannot have triggers (E0358): they would be temporary
+  too. An unknown target is E0201, an unknown `of` column E0202.
+- **Name.** Unique among the triggers of the database, ignoring letter case (E0346). A trigger
+  may have the name of a table or an index: SQLite keeps those names apart. Names starting with
+  `sqlite_` are reserved (E0347).
+- **Rows.** The body and the `when` condition see `old`, the row before the write (update, delete),
+  and `new`, the row after it (insert, update), with the target's columns: `old.TrackId`. Using
+  the one that does not exist for the event is E0358. Their values are read like any column: when
+  nothing in the database enforces a column's type, the value is checked at run time (§22), so a
+  trigger never copies an invalid value. In SQL they are the tables `"OLD"` and `"NEW"`, so a real
+  table named `old` or `new` (in any case) cannot be read or written in a trigger (E0358).
+- **The id of a new row.** In a `before insert` trigger, a rowid column of `new` (an
+  `INTEGER PRIMARY KEY`) is E0358: the database chooses it when the row is stored, and SQLite reads
+  it as -1 before that. An `after insert` trigger sees it.
+- **`when`** is a `bool` condition; the trigger runs for the rows where it is true. What applies
+  to the body's reads applies to it: no `let`, no `let temp` view.
+- **Body.** One or more fired statements, each an insert, update or delete on the trigger's
+  database (E0204), under all the usual rules (`.all_rows()`, types, lints). Not allowed (E0358):
+  an empty body, a query (its rows would go nowhere), `.returning(...)`, and a statement that uses
+  a `let` (SQLite has no CTEs inside triggers; an `alias` is substituted and works) or reads a
+  `let temp` view (it exists on one connection, the trigger on all). A schema change in a body is
+  E0349. Fns and aliases can be used as anywhere.
+- **`fail("message")!;`** as a statement makes the write that fired the trigger fail with
+  `yqlc: message` (`SELECT RAISE(ABORT, …)`). The message is a string literal. A fn of the file
+  named `fail` takes the name instead.
+- **Where.** At the top level of the script or in `Db.tx { … }`; never in an exported fn (E0349).
+- Triggers run for each affected row. SQLite does not run triggers recursively by default.
+
+**Writable views.** A view is writable for an event exactly when it has an `instead of` trigger
+for that event; the write then does what the trigger's statements do:
+
+- `.insert`, `.update` and `.delete` on such a view are allowed. Without the trigger they are E0336,
+  with the trigger to create in the help. A `let` is never writable.
+- SQLite runs an `instead of update of (cols)` trigger when the update sets one of its columns and
+  ignores the other columns it sets. So every column an update sets must be named by an
+  `instead of update` trigger of the view, or the view must have one without `of` (E0336).
+- An insert into a view cannot have `.on_conflict(...)` (E0336; SQLite cannot upsert a view).
+- A write through a view cannot have `.returning(...)` (E0336): SQLite would return the values
+  given to the view, whatever the trigger stored.
+- The database reports 0 changed rows for a write through an `instead of` trigger, so an exported
+  `:execrows` statement on a view returns 0.
+
+**The schema model** records each trigger (name, timing, event, `of` columns) on its table or view,
+in order, and reads the triggers the database already has from their SQL (tokenized: quoted
+  names, comments and schema prefixes are not keywords; a trigger whose SQL is not of the expected
+  shape is ignored, so it never makes a view look writable). Exported fns are checked
+against the model the script leaves (§20), so a fn that writes through a view needs the trigger to
+exist then. Dropping a table or view drops its triggers. Every schema change is still validated by
+SQLite (§20), which also compiles each trigger's body.
+
+**What triggers are not part of.** Row-impact counts (§11) count the rows of the statement itself,
+not what triggers do because of it; creating or dropping a trigger does not make later counts on
+its table unavailable. `drop trigger` loses no data and has no lint.
+
+**SQL.** `CREATE TRIGGER "name" BEFORE DELETE ON "T" FOR EACH ROW [WHEN …] BEGIN stmt; stmt; END;`
+on one line, so tools that split a script at `;` + line break keep it whole.
+

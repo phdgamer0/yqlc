@@ -1,3 +1,4 @@
+use crate::ast::{TriggerEvent, TriggerTiming};
 use crate::types::{Base, Ty, map_sqlite_type};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -63,6 +64,21 @@ pub struct Table {
     pub temp_view: bool,
     /// The SQL name of a `let` inside a fn (`fn.name`), when it differs from `name`.
     pub sql_name: Option<String>,
+    /// The triggers on the table or view, in creation order.
+    pub triggers: Vec<Trigger>,
+}
+
+/// A trigger, as far as the compiler needs it: its name (trigger names share the database's
+/// namespace with tables and indexes), and when it fires. An `instead of` trigger makes its
+/// view writable for its event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trigger {
+    pub name: String,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    /// `UPDATE OF a, b`: the trigger fires only for updates that set one of these columns
+    /// (as written in its SQL; compare ignoring case). Empty: every update.
+    pub of: Vec<String>,
 }
 
 impl Table {
@@ -175,6 +191,145 @@ fn broken_objects(c: &Connection) -> Result<Vec<(String, String, String)>, Strin
         }
     }
     Ok(out)
+}
+
+/// The triggers on `table`, in creation order, read from their SQL.
+fn triggers_of(c: &Connection, table: &str) -> Result<Vec<Trigger>, String> {
+    let mut st = c.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE ORDER BY rowid").map_err(|e| e.to_string())?;
+    let rows: Vec<(String, String)> = st.query_map([table], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().filter_map(|(name, sql)| trigger_shape(&sql).map(|(timing, event, of)| Trigger { name, timing, event, of })).collect())
+}
+
+/// A token of SQL text: a name or keyword (`quoted` when written as `"x"`, `` `x` `` or `[x]`,
+/// which is never a keyword), or a punctuation character. Comments and strings are skipped.
+fn sql_tokens(sql: &str) -> Vec<(String, bool)> {
+    let cs: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c.is_whitespace() {
+            i += 1;
+        }
+        else if c == '-' && cs.get(i + 1) == Some(&'-') {
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+        }
+        else if c == '/' && cs.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < cs.len() && !(cs[i] == '*' && cs.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        }
+        else if matches!(c, '"' | '`' | '[' | '\'') {
+            let close = if c == '[' { ']' } else { c };
+            let mut text = String::new();
+            i += 1;
+            while i < cs.len() {
+                if cs[i] == close {
+                    // a doubled quote is the quote itself
+                    if close != ']' && cs.get(i + 1) == Some(&close) {
+                        text.push(close);
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                text.push(cs[i]);
+                i += 1;
+            }
+            i += 1;
+            // a string is not a name; keep its place with a token no rule matches
+            out.push(if c == '\'' { ("'".to_string(), true) } else { (text, true) });
+        }
+        else if c.is_alphanumeric() || c == '_' || c == '$' {
+            let start = i;
+            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_' || cs[i] == '$') {
+                i += 1;
+            }
+            out.push((cs[start..i].iter().collect(), false));
+        }
+        else {
+            out.push((c.to_string(), false));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `CREATE [TEMP] TRIGGER [IF NOT EXISTS] [schema.]name [BEFORE | AFTER | INSTEAD OF] event
+/// [OF cols] ON …`: the timing (BEFORE when not written), the event, and the columns of
+/// `UPDATE OF`. None when the text does not have exactly this shape: a trigger the compiler
+/// cannot read makes nothing writable.
+fn trigger_shape(sql: &str) -> Option<(TriggerTiming, TriggerEvent, Vec<String>)> {
+    let toks = sql_tokens(sql);
+    let kw = |i: usize, k: &str| toks.get(i).is_some_and(|(t, quoted)| !quoted && t.eq_ignore_ascii_case(k));
+    let mut i = 0;
+    if !kw(i, "CREATE") {
+        return None;
+    }
+    i += 1;
+    if kw(i, "TEMP") || kw(i, "TEMPORARY") {
+        i += 1;
+    }
+    if !kw(i, "TRIGGER") {
+        return None;
+    }
+    i += 1;
+    if kw(i, "IF") && kw(i + 1, "NOT") && kw(i + 2, "EXISTS") {
+        i += 3;
+    }
+    // the name, which may be a keyword or quoted, with an optional schema
+    i += 1;
+    if kw(i, ".") {
+        i += 2;
+    }
+    let timing = if kw(i, "BEFORE") {
+        i += 1;
+        TriggerTiming::Before
+    }
+    else if kw(i, "AFTER") {
+        i += 1;
+        TriggerTiming::After
+    }
+    else if kw(i, "INSTEAD") && kw(i + 1, "OF") {
+        i += 2;
+        TriggerTiming::InsteadOf
+    }
+    else {
+        TriggerTiming::Before
+    };
+    let event = if kw(i, "INSERT") {
+        TriggerEvent::Insert
+    }
+    else if kw(i, "DELETE") {
+        TriggerEvent::Delete
+    }
+    else if kw(i, "UPDATE") {
+        TriggerEvent::Update
+    }
+    else {
+        return None;
+    };
+    i += 1;
+    let mut of = Vec::new();
+    if event == TriggerEvent::Update && kw(i, "OF") {
+        i += 1;
+        loop {
+            let (name, _) = toks.get(i)?;
+            of.push(name.clone());
+            i += 1;
+            if kw(i, ",") {
+                i += 1;
+            }
+            else {
+                break;
+            }
+        }
+    }
+    kw(i, "ON").then_some((timing, event, of))
 }
 
 fn quote_str_sql(s: &str) -> String {
@@ -335,7 +490,8 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
             }
         }
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None });
+        let triggers = triggers_of(conn, &name)?;
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
@@ -587,6 +743,30 @@ fn without_rowid(conn: &Connection, table: &str) -> Result<bool, String> {
     let sql = sql.unwrap_or_default().to_ascii_uppercase();
     let tail = sql.rsplit(')').next().unwrap_or("");
     Ok(tail.split(|c: char| !c.is_ascii_alphanumeric()).collect::<Vec<_>>().windows(2).any(|w| w == ["WITHOUT", "ROWID"]))
+}
+
+#[cfg(test)]
+mod trigger_shape_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_shape_and_nothing_else() {
+        use TriggerEvent::*;
+        use TriggerTiming::*;
+        let shape = |sql: &str| trigger_shape(sql);
+        assert_eq!(shape("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END"), Some((After, Insert, vec![])));
+        assert_eq!(shape("create trigger t delete on x begin select 1; end"), Some((Before, Delete, vec![])));
+        assert_eq!(shape("CREATE TEMP TRIGGER IF NOT EXISTS main.t INSTEAD OF UPDATE OF a, \"Gen Id\" ON v BEGIN SELECT 1; END"), Some((InsteadOf, Update, vec!["a".to_string(), "Gen Id".to_string()])));
+        // event words in a quoted name, a comment or a schema are not the event
+        assert_eq!(shape("CREATE TRIGGER \"x instead insert\" INSTEAD OF DELETE ON v BEGIN SELECT 1; END"), Some((InsteadOf, Delete, vec![])));
+        assert_eq!(shape("CREATE TRIGGER t2 /* instead of update */ INSTEAD OF DELETE ON v BEGIN SELECT 1; END"), Some((InsteadOf, Delete, vec![])));
+        assert_eq!(shape("CREATE TRIGGER t3 -- before insert\n AFTER DELETE ON v BEGIN SELECT 1; END"), Some((After, Delete, vec![])));
+        assert_eq!(shape("CREATE TRIGGER main.\"delete\" AFTER INSERT ON x BEGIN SELECT 1; END"), Some((After, Insert, vec![])));
+        assert_eq!(shape("CREATE TRIGGER [update] BEFORE INSERT ON x BEGIN SELECT 1; END"), Some((Before, Insert, vec![])));
+        // not a shape the compiler reads: nothing
+        assert_eq!(shape("CREATE TRIGGER t AFTER ON x BEGIN SELECT 1; END"), None);
+        assert_eq!(shape("CREATE VIEW v AS SELECT 1"), None);
+    }
 }
 
 #[cfg(test)]

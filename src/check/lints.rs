@@ -759,6 +759,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         ExprKind::If { branches, otherwise } => branches.iter().flat_map(|(c, v)| [c, v]).chain(std::iter::once(&**otherwise)).collect(),
         ExprKind::Match { scrutinee, arms } => std::iter::once(&**scrutinee).chain(arms.iter().map(|(_, v)| v)).collect(),
         ExprKind::AddColumn { recv, col, .. } => std::iter::once(&**recv).chain(col.default.iter()).chain(col.attrs.iter().flat_map(|a| a.args.iter())).collect(),
+        ExprKind::CreateTrigger(t) => t.when.iter().chain(t.body.iter().map(|(e, _)| e)).collect(),
         ExprKind::CreateTable(t) => t.columns.iter().flat_map(|c| c.default.iter().chain(c.attrs.iter().flat_map(|a| a.args.iter()))).chain(t.attrs.iter().flat_map(|a| a.args.iter())).collect(),
         _ => Vec::new(),
     }

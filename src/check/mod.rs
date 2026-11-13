@@ -10,6 +10,7 @@ mod funcs;
 mod lints;
 mod query;
 mod scalar;
+mod triggers;
 
 use crate::ast::*;
 use crate::decimal::Dec;
@@ -262,6 +263,8 @@ pub struct Checked {
 }
 
 pub struct Checker<'p, 'l> {
+    /// The event of the trigger whose body is being checked (`old` / `new` exist by event).
+    trigger_event: Option<TriggerEvent>,
     /// Lints waiting for the size of their table (`lints::SizeLint`).
     pending_size: Vec<SizeLint>,
     /// `#guards silent;` / `#guards loud;`, if given.
@@ -442,6 +445,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             failed_tables: Vec::new(),
             history: Vec::new(),
             pending_size: Vec::new(),
+            trigger_event: None,
             guards: None,
         }
     }
@@ -1954,6 +1958,11 @@ impl<'p, 'l> Checker<'p, 'l> {
                 );
                 Val::Error
             }
+            ExprKind::CreateTrigger(_) | ExprKind::DropTrigger { .. } => {
+                let (what, form) = if matches!(e.kind, ExprKind::CreateTrigger(_)) { ("create trigger", "Db.create trigger name … { … }!;") } else { ("drop trigger", "Db.drop trigger name!;") };
+                self.emit(Diagnostic::error("E0349", format!("`{what}` must be fired as a statement of its own")).primary(e.span.clone(), "used as a value").help(format!("write `{form}`")));
+                Val::Error
+            }
             ExprKind::AddColumn { recv, col, call_span } => match self.expr(recv, row) {
                 Val::Error => Val::Error,
                 v @ (Val::Table { .. } | Val::Query(_)) => {
@@ -2273,6 +2282,9 @@ impl<'p, 'l> Checker<'p, 'l> {
                     .primary(id.span.clone(), "not called")
                     .suggest("add the arguments", at..at, if f.def.params.is_empty() { "()" } else { "(<args>)" }, if f.def.params.is_empty() { Applicability::MachineApplicable } else { Applicability::HasPlaceholders }),
             );
+            return Val::Error;
+        }
+        if self.trigger_row_error(id) {
             return Val::Error;
         }
         let candidates: Vec<&str> = self

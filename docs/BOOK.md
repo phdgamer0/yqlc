@@ -3007,8 +3007,9 @@ Music.create table Follow {
 ```
 
 A reference must point at a primary key or a unique column of the same type (E0347): otherwise one
-value could match several rows, and SQLite would reject every write to the table. `set_null`
-needs a nullable column. A column may refer to its own table, for trees such as categories with
+value could match several rows, and SQLite would reject every write to the table. The actions are
+`cascade`, `restrict`, `set_null`, `set_default` and `no_action`. `set_null` needs a nullable
+column, and `set_default` a column with a default (`shelf: i64 @ref(…) @on_delete(set_default) = 1`). A column may refer to its own table, for trees such as categories with
 a parent:
 
 ```yql
@@ -3152,6 +3153,104 @@ fn reset() = Music.PlaylistTrack.all_rows().truncate()!;
 
 A schema change is not a query either: it cannot be used in a `let`, a subquery or an insert
 (E0312).
+
+### 15.8 Triggers
+
+A **trigger** is a set of statements that the database runs by itself whenever rows of a table
+are inserted, updated or deleted. It belongs to the schema, so it is a fired statement of the
+script like `create table`:
+
+```yql
+Music.create table TrackLog { id: i64 @pk @auto, what: String<20>, track: i64 }!;
+
+Music.create trigger log_new_track after insert on Track {
+    Music.TrackLog.insert({ what: "added", track: new.TrackId })!;
+}!;
+```
+
+```sql
+CREATE TRIGGER "log_new_track" AFTER INSERT ON "Track" FOR EACH ROW BEGIN INSERT INTO "TrackLog" ("what", "track") VALUES ('added', "NEW"."TrackId"); END;
+```
+
+The parts, in order:
+
+| Part | Choices | Meaning |
+|---|---|---|
+| timing | `before`, `after` | on a table: run before or after each row is written |
+| | `instead of` | on a view: run in place of the write (§15.9) |
+| event | `insert`, `update`, `delete` | which write fires it |
+| | `update of (Name, Composer)` | only updates that set one of these columns |
+| target | `on Track` | the table or view |
+| condition | `when old.UnitPrice > 1d` | optional: only for rows where it is true |
+
+Inside the body and the condition, **`old`** is the row before the write and **`new`** the row
+after it. An insert has only `new`, a delete only `old`, an update both (E0358 otherwise). They
+have the target's columns, with their types, and their values are checked at run time like any
+other read (§18.5), so a trigger never copies a value that is not what its column claims. One
+value does not exist yet in a `before insert` trigger: the new row's id (an `@pk @auto` column),
+which the database chooses when it stores the row. Reading it there is E0358; an `after insert`
+trigger sees it.
+
+The body is one or more fired statements. Each is an ordinary insert, update or delete on the
+same database, checked by every rule of this book (a `.delete()` still needs its `.where` or
+`.all_rows()`). What a trigger cannot hold: a query (its rows would go nowhere), `.returning`, a
+schema change, and a `let` (SQLite has no `WITH` inside triggers; use an `alias`).
+
+One more statement exists only here: **`fail("message")!;`** makes the write that fired the
+trigger fail. With `before`, that stops the write:
+
+```yql
+Music.create trigger keep_invoices before delete on Invoice when old.Total > 0d {
+    fail("paid invoices are kept")!;
+}!;
+```
+
+Any `DELETE` of a paid invoice now fails with `yqlc: paid invoices are kept`, whoever runs it.
+
+`Music.drop trigger keep_invoices!;` removes a trigger. Dropping a table or view removes its
+triggers with it. Two triggers of a database cannot have the same name (E0346).
+
+Two things to keep in mind. The row counts yqlc reports for a write (§14.8) count that
+statement's own rows, not what triggers do because of it. And a trigger runs for every writer of
+the database, not only for the statements in your YQL files; that is its point.
+
+### 15.9 Hiding rows instead of deleting them
+
+A view can be read but not written (E0336), because it holds no rows of its own. An
+**`instead of`** trigger gives a write to a view a meaning, and that makes the view writable for
+that event. The classic use is hiding rows instead of deleting them:
+
+```yql
+Music.Track.add_column(deleted_at: DateTime? = null)!;
+let view live_tracks = Music.Track.where(.deleted_at.is_null()).select(.TrackId, .Name, .AlbumId)!;
+
+Music.create trigger hide_track instead of delete on live_tracks {
+    Music.Track.where(.TrackId == old.TrackId).update({ deleted_at: now() })!;
+}!;
+
+Music.create trigger keep_tracks before delete on Track {
+    fail("tracks are hidden, not deleted")!;
+}!;
+
+live_tracks.where(.TrackId == 2).delete()!;
+```
+
+The application reads and deletes through `live_tracks`. The delete marks the track; the row
+stays in `Track`, and a real `DELETE` on the table is refused. Exported functions can write
+through the view too (`fn hide(id: i64) = Music.live_tracks.where(.TrackId == id).delete()!;`).
+
+The rules for writing through a view:
+
+- Each kind of write needs its own trigger: `instead of insert`, `instead of update`,
+  `instead of delete`. Without it, the write is E0336, and the error shows the trigger to create.
+- With `instead of update of (Name)`, only `Name` can be updated through the view: SQLite would
+  silently ignore any other column in the same update, so yqlc rejects it (E0336). A trigger
+  without `of (…)` handles every column.
+- An insert into a view cannot have `.on_conflict(...)`; decide in the trigger what a conflict
+  does.
+- A write through a view cannot have `.returning(...)`: the database would return the values
+  given to the view, not what the trigger stored. Read the rows with a query afterwards.
+- The database reports 0 changed rows for such a write, because the view itself has none.
 
 ---
 
@@ -4180,7 +4279,7 @@ names instead of codes (Appendix D, §14.8).
 | E0333 | missing required column in an insert, or an insert of no columns |
 | E0334 | records of one insert set different columns |
 | E0335 | conflict target is not a unique key |
-| E0336 | writing to a view |
+| E0336 | writing to a view that has no `instead of` trigger for that write (or to a `let`) |
 | E0337 | writing to a generated column |
 | E0338 | malformed threshold, or `#impact` set twice |
 | E0339 | an unreachable `match` arm |
@@ -4202,6 +4301,7 @@ names instead of codes (Appendix D, §14.8).
 | E0355 | a query used as a value that may return several rows (§9.7) |
 | E0356 | a `let` in a function, a `Query<X>` argument or a joined query that depends on an enclosing row |
 | E0357 | `raw<T>` SQL that is not a string literal, or not one deterministic expression (§8.12) |
+| E0358 | an invalid trigger: timing and target do not fit, `old`/`new` that does not exist, or a body statement that is not a plain write |
 
 **E05xx: databases**
 
