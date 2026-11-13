@@ -9,7 +9,7 @@ use crate::schema::{Column, ForeignKey};
 
 const COLUMN_ATTRS: &[&str] = &["pk", "auto", "unique", "ref", "on_delete", "on_update"];
 const TABLE_ATTRS: &[&str] = &["pk", "unique", "index"];
-const FK_ACTIONS: &[&str] = &["cascade", "restrict", "set_null", "no_action"];
+const FK_ACTIONS: &[&str] = &["cascade", "restrict", "set_null", "set_default", "no_action"];
 
 /// A name the tokenizer reads as one identifier, so `.Name` can refer to it.
 fn is_identifier(s: &str) -> bool {
@@ -18,7 +18,7 @@ fn is_identifier(s: &str) -> bool {
 
 /// The model's foreign key for a `@ref` on column `from`.
 fn foreign_key(from: &str) -> impl Fn(&ForeignRef) -> ForeignKey + '_ {
-    move |r| ForeignKey { from: vec![from.to_string()], table: r.table.clone(), to: vec![r.column.clone()], follows_deletes: matches!(r.on_delete, Some(FkAction::Cascade | FkAction::SetNull)) }
+    move |r| ForeignKey { from: vec![from.to_string()], table: r.table.clone(), to: vec![r.column.clone()], follows_deletes: matches!(r.on_delete, Some(FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault)) }
 }
 
 impl Dml {
@@ -33,6 +33,8 @@ impl Dml {
             Ddl::Truncate { .. } => "truncate",
             Ddl::CreateView { temp: false, .. } => "let view",
             Ddl::CreateView { .. } => "let temp",
+            Ddl::CreateTrigger(_) => "create trigger",
+            Ddl::DropTrigger { .. } => "drop trigger",
         }
     }
 }
@@ -287,7 +289,7 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// Schema changes are statements of the script, not exported fns.
-    fn ddl_allowed(&mut self, span: &Span) -> bool {
+    pub(super) fn ddl_allowed(&mut self, span: &Span) -> bool {
         if self.exporting {
             self.emit(
                 Diagnostic::error("E0349", "a schema change cannot be an exported fn")
@@ -600,14 +602,14 @@ impl<'p, 'l> Checker<'p, 'l> {
             let action = match &arg.kind {
                 ExprKind::Name(id) => FkAction::from_name(&id.name).ok_or(id),
                 _ => {
-                    self.emit(Diagnostic::error("E0347", format!("`@{n}(...)` takes an action")).primary(arg.span.clone(), "expected `cascade`, `restrict`, `set_null` or `no_action`"));
+                    self.emit(Diagnostic::error("E0347", format!("`@{n}(...)` takes an action")).primary(arg.span.clone(), "expected `cascade`, `restrict`, `set_null`, `set_default` or `no_action`"));
                     return Err(());
                 }
             };
             let action = match action {
                 Ok(a) => a,
                 Err(id) => {
-                    let mut dg = Diagnostic::error("E0347", format!("unknown action `{}`", id.name)).primary(id.span.clone(), "expected `cascade`, `restrict`, `set_null` or `no_action`");
+                    let mut dg = Diagnostic::error("E0347", format!("unknown action `{}`", id.name)).primary(id.span.clone(), "expected `cascade`, `restrict`, `set_null`, `set_default` or `no_action`");
                     if let Some(s) = did_you_mean(&id.name, FK_ACTIONS.iter().copied()) {
                         dg = dg.suggest(format!("did you mean `{s}`?"), id.span.clone(), s, certainty(&id.name, s));
                     }
@@ -617,6 +619,15 @@ impl<'p, 'l> Checker<'p, 'l> {
             };
             if action == FkAction::SetNull && !spec.ty.nullable {
                 self.emit(Diagnostic::error("E0347", format!("`set_null` needs a nullable column, but `{}` is `{}`", spec.name, spec.ty)).primary(arg.span.clone(), "would set NULL").help("make the column nullable with `?`, or choose another action"));
+                return Err(());
+            }
+            if action == FkAction::SetDefault && spec.default.is_none() {
+                self.emit(
+                    Diagnostic::error("E0347", format!("`set_default` needs a default value, but `{}` has none", spec.name))
+                        .primary(arg.span.clone(), "would set the default")
+                        .note("without a default SQLite sets NULL; say `set_null` if that is meant")
+                        .help(format!("give the column a default: `{}: {} = <value>`", spec.name, spec.ty)),
+                );
                 return Err(());
             }
             if n == "on_delete" { fk.on_delete = Some(action) } else { fk.on_update = Some(action) }
@@ -736,6 +747,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                 tables.remove(table);
             }
             Ddl::Truncate { .. } => {}
+            Ddl::CreateTrigger(t) => edit(tables, &t.table, &mut |x| x.triggers.push(crate::schema::Trigger { name: t.name.clone(), timing: t.timing, event: t.event, of: t.of.clone() })),
+            Ddl::DropTrigger { name, table } => edit(tables, table, &mut |x| x.triggers.retain(|g| g.name != *name)),
         }
     }
 

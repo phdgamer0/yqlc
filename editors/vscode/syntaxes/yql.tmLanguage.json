@@ -341,7 +341,7 @@
         { "name": "storage.type.yql", "match": "\\b(fn|let|alias|type)\\b" },
         { "name": "storage.modifier.rec.yql", "match": "\\brec\\b" },
         { "name": "keyword.control.transaction.yql", "match": "\\btx\\b" },
-        { "name": "keyword.other.yql", "match": "\\b(use|create|table|as)\\b" },
+        { "name": "keyword.other.yql", "match": "\\b(use|create|table|trigger|as)\\b" },
         { "name": "keyword.operator.logical.word.yql", "match": "\\b(and|or|not)\\b" }
       ]
     },

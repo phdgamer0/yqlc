@@ -58,7 +58,8 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0333" => "An insert must give a value for every NOT NULL column that has no default (an `INTEGER PRIMARY KEY` is filled in automatically).",
         "E0334" => "All records of a multi-row insert must set the same columns, because they become one `VALUES` list.",
         "E0335" => "`.on_conflict(cols)` must name exactly the columns of a primary key or unique constraint: only those can conflict.",
-        "E0336" => "Views can be read but not written. Write to the underlying table.",
+        "E0336" => "Views can be read but not written, unless an `instead of` trigger says what the write does (`Db.create trigger name instead of delete on view { … }!;`). An update through a view must only set columns that one of its `instead of update` triggers handles; a write through a view cannot have `.returning(...)` (the database would return the values given to the view, not what the trigger stored), and an insert into a view cannot have `.on_conflict(...)`. A `let` is never writable. Otherwise write to the underlying table.",
+        "E0358" => "An invalid trigger.\n\n  Db.create trigger name before|after|instead of insert|update [of (cols)]|delete on Target [when cond] {\n    stmt!;\n  }!;\n\n`before` and `after` triggers are on tables; `instead of` triggers are on views (not `let temp` views) and make the view writable for that event. The body holds at least one fired insert, update or delete on the same database, or `fail(\"message\")`, which makes the write that fired the trigger fail. It cannot read rows to nowhere, use `.returning(...)`, change the schema, or use a `let` (SQLite has no CTEs inside triggers). `old` is the row before the write (update, delete) and `new` the row after it (insert, update); in a `before insert` trigger the new row's id is not known yet. Tables named `old` or `new` cannot be used in a trigger.",
         "E0337" => "Generated columns (`GENERATED ALWAYS AS …`) are computed by the database and cannot be written.",
         "E0338" => "Invalid threshold or file directive. Use `#warn rows > 1000;` (a whole number of rows) or `#deny ratio > 0.5;` (a share of the table between 0 and 1). `#impact` and `#guards` may each be set once per file.",
         "E0339" => "A `match` arm can never be reached: its value is already matched by an earlier arm, or it comes after `_`.",
@@ -115,7 +116,7 @@ mod tests {
 
     #[test]
     fn every_lint_is_emitted() {
-        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("lib.rs")].concat();
+        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("check/triggers.rs"), include_str!("lib.rs")].concat();
         for l in crate::diag::ALL_LINTS {
             // `impact` is reported by the threshold check, not as a lint diagnostic
             let emitted = *l == crate::diag::Lint::Impact || sources.contains(&format!("Lint::{l:?},")) || sources.contains(&format!("Lint::{l:?})"));
@@ -126,7 +127,7 @@ mod tests {
 
     #[test]
     fn every_emitted_code_is_explained() {
-        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("lib.rs")];
+        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("check/triggers.rs"), include_str!("lib.rs")];
         let mut missing = Vec::new();
         for src in sources {
             let mut rest = src;

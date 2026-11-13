@@ -1070,14 +1070,26 @@ impl<'p> Checker<'p, '_> {
     // ----- writes -----------------------------------------------------------------------------
 
     /// Views can be read but not written.
+    /// Views can be read but not written, unless an `instead of` trigger says what the write does.
     pub(super) fn writable(&mut self, q: &QState, call: &Span, verb: &str) -> bool {
-        if q.sources[0].table.is_view {
-            let what = if q.sources[0].table.is_cte { "a `let`" } else { "a view" };
-            self.emit(
-                Diagnostic::error("E0336", format!("cannot {verb} `{}`: it is {what}", q.table_name()))
-                    .primary(call.clone(), format!("`{}` is {what}", q.table_name()))
-                    .help("write to the underlying table instead"),
-            );
+        let t = &q.sources[0].table;
+        if t.is_view {
+            let event = match verb {
+                "update" => TriggerEvent::Update,
+                "delete from" => TriggerEvent::Delete,
+                _ => TriggerEvent::Insert,
+            };
+            if !t.is_cte && t.triggers.iter().any(|g| g.timing == TriggerTiming::InsteadOf && g.event == event) {
+                return true;
+            }
+            let what = if t.is_cte { "a `let`" } else { "a view" };
+            let d = Diagnostic::error("E0336", format!("cannot {verb} `{}`: it is {what}", q.table_name())).primary(call.clone(), format!("`{}` is {what}", q.table_name()));
+            self.emit(if t.is_cte {
+                d.help("write to the underlying table instead")
+            }
+            else {
+                d.help(format!("write to the underlying table, or say what the write does with `Db.create trigger name instead of {} on {} {{ … }}!;`", event.text(), t.name))
+            });
             return false;
         }
         true
@@ -1385,6 +1397,21 @@ impl<'p> Checker<'p, '_> {
         let table = q.sources[0].table.clone();
         let row = self.row_of(q, AggCtx::Forbidden("in an update"));
         let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
+        if table.is_view {
+            // SQLite runs an `instead of update of (cols)` trigger when one of its columns is
+            // set, and ignores the other columns. Every column set must be one a trigger names.
+            let covered = |c: &str| table.triggers.iter().any(|g| g.timing == TriggerTiming::InsteadOf && g.event == TriggerEvent::Update && (g.of.is_empty() || g.of.iter().any(|o| o.eq_ignore_ascii_case(c))));
+            let missing: Vec<&str> = sets.iter().map(|(c, _)| c.as_str()).filter(|c| !covered(c)).collect();
+            if !missing.is_empty() {
+                self.emit(
+                    Diagnostic::error("E0336", format!("no `instead of update` trigger on `{}` handles {}", table.name, missing.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")))
+                        .primary(call.clone(), "these columns would not be updated")
+                        .note(format!("the triggers of `{}` are for `update of` other columns", table.name))
+                        .help("add a trigger for these columns, or one without `of (…)` for every update"),
+                );
+                return false;
+            }
+        }
         q.dml = Some((Dml::Update(sets), call.clone()));
         true
     }
@@ -1408,6 +1435,16 @@ impl<'p> Checker<'p, '_> {
         }
         if args.is_empty() {
             self.emit(Diagnostic::error("E0308", "`.returning()` needs at least one column").primary(call.clone(), "nothing returned"));
+            return false;
+        }
+        if q.sources[0].table.is_view {
+            // SQLite would return the values given to the view, not what its trigger stored
+            self.emit(
+                Diagnostic::error("E0336", format!("a write through the view `{}` cannot have `.returning(...)`", q.table_name()))
+                    .primary(call.clone(), "these would not be the rows the trigger wrote")
+                    .note("the view's `instead of` trigger does the write; the database returns the values given to the view, whatever the trigger did with them")
+                    .help("read the rows with a query after the write"),
+            );
             return false;
         }
         let row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
@@ -1446,6 +1483,15 @@ impl<'p> Checker<'p, '_> {
         }
         if let Some((_, prev)) = q.conflict.clone() {
             self.duplicate_clause(name, call, prev, "a statement has one conflict target");
+            return false;
+        }
+        if q.sources[0].table.is_view {
+            self.emit(
+                Diagnostic::error("E0336", format!("an insert into the view `{}` cannot have `.on_conflict(...)`", q.table_name()))
+                    .primary(call.clone(), "a view has no keys to conflict with")
+                    .note("the view's `instead of insert` trigger decides what the insert does")
+                    .help("handle the conflict in the trigger's statements"),
+            );
             return false;
         }
         if q.returning.is_some() {
@@ -1744,8 +1790,11 @@ impl<'p> Checker<'p, '_> {
 
     /// Checks a fired statement. Returns its database, its IR and whether it yields at most one row.
     pub(super) fn fire(&mut self, expr: &'p Expr, bang: &Span) -> Option<(String, StmtKind, bool)> {
-        if let ExprKind::CreateTable(ct) = &expr.kind {
-            return self.create_table(ct);
+        match &expr.kind {
+            ExprKind::CreateTable(ct) => return self.create_table(ct),
+            ExprKind::CreateTrigger(ct) => return self.create_trigger(ct),
+            ExprKind::DropTrigger { db, name } => return self.drop_trigger(db, name, &expr.span),
+            _ => {}
         }
         let v = self.expr(expr, None);
         let q = match v {

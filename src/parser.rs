@@ -604,6 +604,16 @@ impl<'a> Parser<'a> {
         if name.name == "create" && self.at(T::Table) {
             return self.create_table(recv, name.span.start);
         }
+        let next_is = |me: &Self, word: &str| me.at(T::Identifier) && me.peek().value == word;
+        if name.name == "create" && next_is(self, "trigger") {
+            return self.create_trigger(recv, name.span.start);
+        }
+        if name.name == "drop" && next_is(self, "trigger") {
+            self.bump();
+            let trigger = self.ident("the trigger's name")?;
+            let span = recv.span.start..trigger.span.end;
+            return Ok(Expr { kind: ExprKind::DropTrigger { db: Box::new(recv), name: trigger }, span });
+        }
         if name.name == "add_column" && self.at(T::Lpar) {
             self.bump();
             let col = self.column_def()?;
@@ -646,6 +656,84 @@ impl<'a> Parser<'a> {
         self.expect(T::RBrace, "`,` or `}`")?;
         let span = db.span.start..self.prev_end();
         Ok(Expr { kind: ExprKind::CreateTable(Box::new(CreateTable { db, name, columns, attrs, head_span })), span })
+    }
+
+    /// A contextual word of the trigger syntax (`before`, `on`, `of`, …).
+    fn word(&mut self, words: &[&str], what: &str) -> PResult<Ident> {
+        let t = self.peek();
+        if t.is_name() && words.contains(&t.value.as_str()) {
+            self.bump();
+            return Ok(Ident { name: t.value.clone(), span: t.span.clone() });
+        }
+        self.error_expected(what);
+        Err(Reported)
+    }
+
+    /// `trigger name before|after|instead of insert|update [of (cols)]|delete on Target
+    /// [when cond] { stmt!; … }` after `Db.create`.
+    fn create_trigger(&mut self, db: Expr, start: usize) -> PResult<Expr> {
+        self.bump();
+        let name = self.ident("a name for the trigger")?;
+        let timing = match self.word(&["before", "after", "instead"], "`before`, `after` or `instead of`")?.name.as_str() {
+            "before" => TriggerTiming::Before,
+            "after" => TriggerTiming::After,
+            _ => {
+                self.word(&["of"], "`of` (the timing is `instead of`)")?;
+                TriggerTiming::InsteadOf
+            }
+        };
+        let event = match self.word(&["insert", "update", "delete"], "`insert`, `update` or `delete`")?.name.as_str() {
+            "insert" => TriggerEvent::Insert,
+            "update" => TriggerEvent::Update,
+            _ => TriggerEvent::Delete,
+        };
+        let mut of = Vec::new();
+        if event == TriggerEvent::Update && self.peek().is_name() && self.peek().value == "of" {
+            self.bump();
+            self.expect(T::Lpar, "`(` and the columns, e.g. `update of (Name, Total)`")?;
+            while !self.at(T::Rpar) {
+                of.push(self.any_name("a column name")?);
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            self.expect(T::Rpar, "`,` or `)`")?;
+        }
+        self.word(&["on"], "`on` and the table or view")?;
+        let target = self.ident("the table or view the trigger is on")?;
+        let head_span = start..target.span.end;
+        let when = if self.peek().is_name() && self.peek().value == "when" {
+            self.bump();
+            Some(self.expr(0)?)
+        }
+        else {
+            None
+        };
+        self.expect(T::LBrace, "`{` and the statements of the trigger")?;
+        let mut body = Vec::new();
+        while !self.at(T::RBrace) && !self.at(T::Eof) {
+            if matches!(self.peek().token_type, T::Alias | T::Fn | T::Let | T::Hashtag) {
+                let s = self.peek().span.clone();
+                self.err(Diagnostic::error("E0101", "only fired statements can appear in a trigger").primary(s, "not a statement").help("define aliases and fns outside the trigger; SQLite has no CTEs in triggers, so a `let` cannot be used"));
+                return Err(Reported);
+            }
+            let expr = self.expr(0)?;
+            if !self.at(T::Bang) {
+                let end = expr.span.end;
+                self.err(
+                    Diagnostic::error("E0105", "statements in a trigger must be fired")
+                        .primary(expr.span.clone(), "this statement is never run")
+                        .suggest("fire it with `!`", end..end, "!", Applicability::MachineApplicable),
+                );
+                return Err(Reported);
+            }
+            let bang = self.bump().span.clone();
+            self.expect_semi()?;
+            body.push((expr, bang));
+        }
+        self.expect(T::RBrace, "`}` closing the trigger")?;
+        let span = db.span.start..self.prev_end();
+        Ok(Expr { kind: ExprKind::CreateTrigger(Box::new(CreateTrigger { db, name, timing, event, of, target, when, body, head_span })), span })
     }
 
     /// `name: T @attr… = default`
