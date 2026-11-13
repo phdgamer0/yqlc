@@ -27,6 +27,8 @@ pub enum LetLife {
     Cte,
     View,
     Temp,
+    /// `let trigger`: not a query at all, but a trigger, which lives in the database.
+    Trigger,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +70,8 @@ pub enum ItemKind {
     /// `#pedantic;`: enables the pedantic lint group for this file.
     Pedantic,
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
-    /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`
+    /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`, and
+    /// `let trigger x = Db.T.after_insert().run(new => { … })!;` (the value is a `CreateTrigger`).
     Let { name: Ident, value: Expr, rec: bool, life: LetLife },
     /// `use "./common.yql";`: replaced by the definitions of that file before checking.
     Use { path: String, path_span: Span },
@@ -251,10 +254,8 @@ pub enum ExprKind {
     CreateTable(Box<CreateTable>),
     /// `table.add_column(name: T @attr = default)`
     AddColumn { recv: Box<Expr>, col: Box<ColumnDef>, call_span: Span },
-    /// `Db.create trigger name <timing> <event> on Target [when cond] { stmt!; … }`
+    /// `let trigger name = Db.Target.after_insert().when(…).run(…)!;` (only as a `let trigger`)
     CreateTrigger(Box<CreateTrigger>),
-    /// `Db.drop trigger name`
-    DropTrigger { db: Box<Expr>, name: Ident },
     /// `raw<T>("sql with {} slots", args…)`: the first argument must be a string literal.
     Raw { ty: Box<TypeExpr>, args: Vec<Arg> },
     /// Placeholder after a syntax error.
@@ -318,8 +319,9 @@ impl TriggerEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTrigger {
-    /// The database: `Music` in `Music.create trigger …`.
-    pub db: Expr,
+    /// The database: `Music` in `Music.Track.after_insert()`; None for a bare view name
+    /// (`live_tracks.instead_of_delete()`), whose database is found by the name.
+    pub db: Option<Expr>,
     pub name: Ident,
     pub timing: TriggerTiming,
     pub event: TriggerEvent,
@@ -327,10 +329,13 @@ pub struct CreateTrigger {
     pub of: Vec<Ident>,
     /// The table (or, for `instead of`, the view) the trigger is on.
     pub target: Ident,
-    pub when: Option<Expr>,
+    /// `.when(rows => cond)`: the rows' names and the condition.
+    pub when: Option<(Vec<Ident>, Expr)>,
+    /// The rows' names in `.run(rows => { … })`: `new` (insert), `old` (delete), `(old, new)` (update).
+    pub params: Vec<Ident>,
     /// The fired statements of the body, each with its `!`.
     pub body: Vec<(Expr, Span)>,
-    /// `create trigger name … on Target`, for messages.
+    /// `Target.after_insert()`, for messages.
     pub head_span: Span,
 }
 

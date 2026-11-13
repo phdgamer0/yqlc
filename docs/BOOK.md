@@ -3218,39 +3218,41 @@ A schema change is not a query either: it cannot be used in a `let`, a subquery 
 ### 15.8 Triggers
 
 A **trigger** is a set of statements that the database runs by itself whenever rows of a table
-are inserted, updated or deleted. It belongs to the schema, so it is a fired statement of the
-script like `create table`:
+are inserted, updated or deleted. You build one like a query, from the table, and name it with
+`let trigger`. Like `let view`, it belongs to the database, so it is fired:
 
 ```yql
 Music.create table TrackLog { id: i64 @pk @auto, what: String<20>, track: i64 }!;
 
-Music.create trigger log_new_track after insert on Track {
+let trigger log_new_track = Music.Track.after_insert().run(new => {
     Music.TrackLog.insert({ what: "added", track: new.TrackId })!;
-}!;
+})!;
 ```
 
 ```sql
 CREATE TRIGGER "log_new_track" AFTER INSERT ON "Track" FOR EACH ROW BEGIN INSERT INTO "TrackLog" ("what", "track") VALUES ('added', "NEW"."TrackId"); END;
 ```
 
-The parts, in order:
+The chain says when the trigger runs, for which rows, and what it does:
 
 | Part | Choices | Meaning |
 |---|---|---|
-| timing | `before`, `after` | on a table: run before or after each row is written |
-| | `instead of` | on a view: run in place of the write (§15.9) |
-| event | `insert`, `update`, `delete` | which write fires it |
-| | `update of (Name, Composer)` | only updates that set one of these columns |
-| target | `on Track` | the table or view |
-| condition | `when old.UnitPrice > 1d` | optional: only for rows where it is true |
+| timing | `.before_insert()`, `.after_insert()`, … | on a table: run before or after each row is written |
+| | `.instead_of_insert()`, … | on a view: run in place of the write (§15.9) |
+| columns | `.after_update(.Name, .Composer)` | only updates that set one of these columns |
+| condition | `.when(old => old.UnitPrice > 1d)` | optional: only for rows where it is true |
+| body | `.run(new => { … })` | the statements, each fired with `!` |
 
-Inside the body and the condition, **`old`** is the row before the write and **`new`** the row
-after it. An insert has only `new`, a delete only `old`, an update both (E0358 otherwise). They
-have the target's columns, with their types, and their values are checked at run time like any
-other read (§18.5), so a trigger never copies a value that is not what its column claims. One
-value does not exist yet in a `before insert` trigger: the new row's id (an `@pk @auto` column),
-which the database chooses when it stores the row. Reading it there is E0358; an `after insert`
-trigger sees it.
+The lambdas name the rows, the way `(t, a) =>` names the tables of a join. An insert gives one
+row, the one being stored (`new => …`); a delete gives the one being removed (`old => …`); an
+update gives both, before and after (`(old, new) => …`). A wrong number of rows is E0329. The
+names are yours; `old` and `new` are only the custom. The rows have the table's columns, with
+their types, and their values are checked at run time like any other read (§18.5), so a trigger
+never copies a value that is not what its column claims. Before a row is stored, SQLite has not
+checked its constraints yet, so in `before` triggers yqlc assumes nothing about `new` beyond its
+type. One value does not exist yet in a `before_insert` trigger: the new row's id (an
+`@pk @auto` column), which the database chooses when it stores the row. Reading it there is
+E0358; an `after_insert` trigger sees it.
 
 The body is one or more fired statements. Each is an ordinary insert, update or delete on the
 same database, checked by every rule of this book (a `.delete()` still needs its `.where` or
@@ -3258,18 +3260,28 @@ same database, checked by every rule of this book (a `.delete()` still needs its
 schema change, and a `let` (SQLite has no `WITH` inside triggers; use an `alias`).
 
 One more statement exists only here: **`fail("message")!;`** makes the write that fired the
-trigger fail. With `before`, that stops the write:
+trigger fail. With a `before` timing, that stops the write:
 
 ```yql
-Music.create trigger keep_invoices before delete on Invoice when old.Total > 0d {
-    fail("paid invoices are kept")!;
-}!;
+let trigger keep_invoices = Music.Invoice.before_delete()
+    .when(old => old.Total > 0d)
+    .run(old => { fail("paid invoices are kept")!; })!;
 ```
 
 Any `DELETE` of a paid invoice now fails with `yqlc: paid invoices are kept`, whoever runs it.
 
-`Music.drop trigger keep_invoices!;` removes a trigger. Dropping a table or view removes its
-triggers with it. Two triggers of a database cannot have the same name (E0346).
+A trigger is dropped by its name, whether this file created it or the database already had it:
+
+```yql
+let trigger keep_invoices = Music.Invoice.before_delete()
+    .when(old => old.Total > 0d)
+    .run(old => { fail("paid invoices are kept")!; })!;
+
+keep_invoices.drop()!;
+```
+
+Dropping a table or view removes its triggers with it. Two triggers of a database cannot have
+the same name (E0346), and a `let trigger` name is one of the file's names, like an alias.
 
 Two things to keep in mind. The row counts yqlc reports for a write (§14.8) count that
 statement's own rows, not what triggers do because of it. And a trigger runs for every writer of
@@ -3285,13 +3297,13 @@ that event. The classic use is hiding rows instead of deleting them:
 Music.Track.add_column(deleted_at: DateTime? = null)!;
 let view live_tracks = Music.Track.where(.deleted_at.is_null()).select(.TrackId, .Name, .AlbumId)!;
 
-Music.create trigger hide_track instead of delete on live_tracks {
+let trigger hide_track = live_tracks.instead_of_delete().run(old => {
     Music.Track.where(.TrackId == old.TrackId).update({ deleted_at: now() })!;
-}!;
+})!;
 
-Music.create trigger keep_tracks before delete on Track {
+let trigger keep_tracks = Music.Track.before_delete().run(old => {
     fail("tracks are hidden, not deleted")!;
-}!;
+})!;
 
 live_tracks.where(.TrackId == 2).delete()!;
 ```
@@ -3302,11 +3314,12 @@ through the view too (`fn hide(id: i64) = Music.live_tracks.where(.TrackId == id
 
 The rules for writing through a view:
 
-- Each kind of write needs its own trigger: `instead of insert`, `instead of update`,
-  `instead of delete`. Without it, the write is E0336, and the error shows the trigger to create.
-- With `instead of update of (Name)`, only `Name` can be updated through the view: SQLite would
+- Each kind of write needs its own trigger: `.instead_of_insert()`, `.instead_of_update()`,
+  `.instead_of_delete()`. Without it, the write is E0336, and the error shows the trigger to create.
+  A trigger on a `let view` of the file names the view alone (`live_tracks.instead_of_delete()`).
+- With `.instead_of_update(.Name)`, only `Name` can be updated through the view: SQLite would
   silently ignore any other column in the same update, so yqlc rejects it (E0336). A trigger
-  without `of (…)` handles every column.
+  without columns handles every column.
 - An insert into a view cannot have `.on_conflict(...)`; decide in the trigger what a conflict
   does.
 - A write through a view cannot have `.returning(...)`: the database would return the values
@@ -4243,7 +4256,10 @@ program     = { item } ;
 item        = { attribute } ( directive | use | alias | let | typedef | function | statement | transaction ) ;
 use         = "use" STRING ";" ;
 let         = "let" [ "rec" ] IDENT "=" expr ";"
-            | "let" [ "rec" ] ( "view" | "temp" ) IDENT "=" expr "!" ";" ;
+            | "let" [ "rec" ] ( "view" | "temp" ) IDENT "=" expr "!" ";"
+            | "let" "trigger" IDENT "=" path "." TIMING "(" [ "." NAME { "," "." NAME } ] ")"
+                [ "." "when" "(" rows "=>" expr ")" ] "." "run" "(" rows "=>" "{" { expr "!" ";" } "}" ")" "!" ";" ;
+rows        = IDENT | "(" IDENT "," IDENT ")" ;                         (* TIMING: before_insert … instead_of_delete *)
 typedef     = "type" IDENT "=" "{" [ NAME ":" type { "," NAME ":" type } [ "," ] ] "}" ";"
             | "type" IDENT "=" "enum" "(" STRING { "," STRING } [ "," ] ")" ";" ;
 attribute   = "#" ( "allow" | "warn" | "deny" ) "(" NAME [ "," STRING ] ")" ;      (* no ";": next item *)

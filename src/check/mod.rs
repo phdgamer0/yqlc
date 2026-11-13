@@ -347,6 +347,8 @@ pub struct Checker<'p, 'l> {
     stale: HashMap<(String, String), (Span, String)>,
     /// Tables whose `create table` failed: later uses are not reported again.
     failed_tables: Vec<(String, String)>,
+    /// `let trigger` names of the file.
+    trigger_items: HashMap<String, Span>,
     /// Names that schema changes removed: (database, old name, the change, what happened), for
     /// notes on "unknown table / column" errors.
     history: Vec<(String, String, Span, String)>,
@@ -416,6 +418,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             used_ctes: Vec::new(),
             outer: Vec::new(),
             param_ranges: HashMap::new(),
+            trigger_items: HashMap::new(),
             file_trust: None,
             views: HashMap::new(),
             pending_view: None,
@@ -572,6 +575,20 @@ impl<'p, 'l> Checker<'p, 'l> {
                 },
                 ItemKind::Tx { db, stmts: body, close } => self.tx_item(i, db, body, close, &mut stmts),
                 ItemKind::Threshold { level, metric, value, value_span } => self.threshold_item(level, metric, value, value_span),
+                ItemKind::Let { name, value, life: LetLife::Trigger, .. } => {
+                    // a trigger lives in the database: its name is one of the file's names too
+                    if !self.duplicate_name(name) {
+                        self.trigger_items.insert(name.name.clone(), name.span.clone());
+                        let bang = value.span.end..value.span.end;
+                        match self.fire(value, &bang) {
+                            Some((db, kind, one)) => {
+                                let ctes = self.take_ctes();
+                                stmts.push(Stmt { db, kind, item: i, span: value.span.clone(), export: None, tx: None, one, ctes });
+                            }
+                            None => self.ensure_error(before, &item.span),
+                        }
+                    }
+                }
                 ItemKind::Let { name, value, rec, life } => {
                     self.let_item(i, name, value, *rec, *life);
                     if let Some(s) = self.pending_view.take() {
@@ -755,6 +772,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             .or_else(|| self.fns.get(name).map(|f| f.def.name.span.clone()))
             .or_else(|| self.ctes.get(name).map(|c| c.span.clone()))
             .or_else(|| self.types.get(name).map(|t| t.span.clone()))
+            .or_else(|| self.trigger_items.get(name).cloned())
     }
 
     /// Whether an SQL alias is already used by an enclosing query.
@@ -2005,9 +2023,8 @@ impl<'p, 'l> Checker<'p, 'l> {
                 );
                 Val::Error
             }
-            ExprKind::CreateTrigger(_) | ExprKind::DropTrigger { .. } => {
-                let (what, form) = if matches!(e.kind, ExprKind::CreateTrigger(_)) { ("create trigger", "Db.create trigger name … { … }!;") } else { ("drop trigger", "Db.drop trigger name!;") };
-                self.emit(Diagnostic::error("E0349", format!("`{what}` must be fired as a statement of its own")).primary(e.span.clone(), "used as a value").help(format!("write `{form}`")));
+            ExprKind::CreateTrigger(_) => {
+                self.emit(Diagnostic::error("E0349", "a trigger is created by `let trigger`").primary(e.span.clone(), "used as a value").help("write `let trigger name = Db.Table.after_insert().run(new => { … })!;`"));
                 Val::Error
             }
             ExprKind::AddColumn { recv, col, call_span } => match self.expr(recv, row) {
