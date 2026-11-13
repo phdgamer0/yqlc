@@ -9,6 +9,7 @@ tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this fil
 ## Commands
 - `cargo build`, `cargo test` (tokenizer unit tests live in `src/tokenizer.rs`)
 - `cargo run -- -c docs/where.yql` (prints SQL; `-o out/` writes one file per DB)
+- `cargo run -- fmt FILE_OR_DIR` (formats .yql / .sql in place; `--check` for CI; settings in `yqlfmt.toml`)
 - Sample DB: `test_db/Chinook_Sqlite.sqlite` (`sqlite3 test_db/Chinook_Sqlite.sqlite '.schema Track'`)
 
 ## Layout
@@ -19,6 +20,7 @@ Pipeline: `tokenizer` → `parser` (AST in `ast`) → `check/` (types, safety ru
 - `src/diag.rs`: diagnostics, the rustc-style renderer, did-you-mean, and the lint registry
 - `src/schema.rs`: read-only SQLite introspection, and `validate_ddl_sqlite` (runs the file's schema changes on an in-memory copy of the schema); `src/types.rs`: YQL types and the DB type mapping
 - `src/explain.rs`: `yqlc explain` texts. Every error code needs one (a test enforces this)
+- `src/fmt/`: `yqlc fmt` (SPEC §30): `doc.rs` the pretty printer, `yql.rs` / `sql.rs` the token-based formatters (a result must have the same tokens and comments as the source, or it is not written; `tests/fmt.rs` checks every example stays stable, compiles to the same SQL and that formatted SQL returns the same rows)
 - `src/cli.rs`: argument parsing; `src/fix.rs`: `yqlc fix`; `src/connect.rs`: `yqlc connect` (starter file with the schema as a comment); `src/lsp.rs`: `yqlc lsp`, the language server (hand-written JSON-RPC over stdio with serde_json; `tests/lsp.rs` drives it); `src/ide.rs`: its completion and hover, token-based so they work on code that does not compile
 - `editors/`: VS Code extension and Neovim plugin (syntax highlighting + LSP client)
 - `examples/`: 50 example programs (`examples/lib/` holds a file they import); `tests/examples.rs` compiles and runs all of them

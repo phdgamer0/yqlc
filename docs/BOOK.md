@@ -3541,6 +3541,7 @@ Music.Track.where(exactly_one_second).select(.Name)!;
 yqlc -c FILE [-o PATH] [-t sqlite] [-O0|-O1|-O2] [--allow-warnings] [--pedantic] [--impact]
         [--explain-opt] [--format human|json]
 yqlc fix FILE [--dry-run] [--pedantic]
+yqlc fmt [--check] [--max-width N] [--indent N] [--lang yql|sql] PATH…
 yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
 yqlc lsp
 yqlc explain CODE|LINT
@@ -3577,6 +3578,8 @@ Among the lints, `mixed_logic` (parentheses around the `&&` group) and `order_by
 (`Decimal`) only offer their rewrite, as a quick fix in the editor: they change types or may
 change rows, so you decide.
 
+`yqlc fmt` formats files in place (see §17.7).
+
 `yqlc connect sqlite app.db -o app.yql` starts a program for an existing database. It writes the
 `#App = sqlite("…")` directive, with the path made relative to the new file, one example query,
 and at the bottom a comment that lists every table with its YQL column types:
@@ -3597,7 +3600,7 @@ existing file is only replaced with `--force`. The database is opened read-only.
 `yqlc lsp` runs the language server that editors talk to over standard input and output. It
 shows the compiler's diagnostics as you type, offers suggestions as quick fixes, and completes
 table names (after `Music.`), the columns of the statement's tables (after `.`), methods,
-functions, keywords and your own aliases and fns. Hovering shows a column's type, a table's
+functions, keywords and your own aliases and fns, and formats the document (§17.7). Hovering shows a column's type, a table's
 columns, an fn's signature and doc comment, or the explanation of an error code or lint. Row counts are skipped in the editor unless the file says
 `#impact on;`. Plugins for VS Code and Neovim are in `editors/`.
 
@@ -3778,6 +3781,54 @@ Parameters are always bound placeholders. Nothing from a parameter is ever paste
 and identifiers are always static, so a YQL program cannot produce an injectable query.
 
 ---
+
+### 17.7 Formatting
+
+`yqlc fmt` lays out `.yql` and `.sql` files the same way every time, so nobody has to:
+
+```text
+yqlc fmt app.yql            # format one file in place
+yqlc fmt .                  # every .yql and .sql file under the directory
+yqlc fmt --check .          # change nothing; list what is not formatted (exit 1), for CI
+yqlc -c app.yql | yqlc fmt --lang sql -     # format SQL on its way through
+```
+
+YQL is laid out like Rust code. A chain stays on one line when it fits; otherwise every call goes
+on a line of its own:
+
+```yql
+Music.Track
+    .join(Music.Album)
+    .where(.Track.Milliseconds > 300000 && .Track.UnitPrice > 0.99d)
+    .order_by(.Track.Name)
+    .select(.Track.Name, .Album.Title as album)!;
+```
+
+Lists that do not fit get one item per line and a trailing comma; a table's columns are always one
+per line; the statements of a block (a trigger's `.run`, a `tx`) are one per line; and a block, a
+record or a list at the end of a chain stays on the line that starts it (`.run(new => {`,
+`.insert({`). Comments stay where they are, and one empty line between statements is kept.
+
+SQL gets a clause per line when a statement does not fit (`SELECT`, `FROM`, `WHERE`, `GROUP BY`,
+…), an item per line in long lists, conditions broken before `AND` / `OR`, and indented subqueries
+and `CASE … END`. Keywords are written in upper case. Triggers stay on one line, as yqlc writes them.
+
+The formatter changes only layout (and the case of SQL keywords): after formatting, the text is
+read again and must have exactly the same tokens and comments, or nothing is written. It formats
+code that does not compile, as long as its strings, comments and brackets are complete.
+
+Settings come from a `yqlfmt.toml` in the file's directory or the nearest one above it:
+
+```text
+max_width = 100              # the line width
+indent_width = 4             # spaces per level
+sql_keyword_case = "upper"   # or "lower", or "preserve"
+```
+
+`--max-width` and `--indent` override the file. In the editor, "Format Document" runs the same
+formatter (with the editor's tab size, unless a `yqlfmt.toml` says otherwise). Changing the case of
+SQL keywords also changes the name SQLite gives a result column that is an expression without a
+name (`SELECT null` names it `NULL`); yqlc's own SQL names every such column with `AS`.
 
 ## 18. Notes on SQLite
 
