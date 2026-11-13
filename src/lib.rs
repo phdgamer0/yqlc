@@ -6,6 +6,7 @@ pub mod decimal;
 pub mod diag;
 pub mod explain;
 pub mod facts;
+pub mod fmt;
 pub mod fix;
 pub mod ide;
 pub mod ir;

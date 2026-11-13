@@ -164,6 +164,7 @@ impl Server {
                             "codeActionProvider": { "codeActionKinds": ["quickfix"] },
                             "hoverProvider": true,
                             "completionProvider": { "triggerCharacters": [".", "#", "("] },
+                            "documentFormattingProvider": true,
                         },
                         "serverInfo": { "name": "yqlc", "version": crate::cli::VERSION },
                     }),
@@ -212,11 +213,41 @@ impl Server {
                 let r = self.hover(params);
                 self.reply(&id, r);
             }
+            ("textDocument/formatting", Some(id)) => match self.formatting(params) {
+                Ok(edits) => self.reply(&id, edits),
+                // -32803: the request failed; the document is left as it is
+                Err(e) => self.reply_error(&id, -32803, &e),
+            },
             (_, Some(id)) => self.reply_error(&id, -32601, &format!("method `{method}` is not supported")),
             // other notifications ($/cancelRequest, initialized, …) need no answer
             (_, None) => {}
         }
         true
+    }
+
+    /// `yqlc fmt` of an open document, with the `yqlfmt.toml` that applies to its file: one edit
+    /// that replaces the whole text, or none when it is formatted already.
+    fn formatting(&self, params: &Value) -> Result<Value, String> {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+        let doc = self.docs.get(uri).ok_or("the document is not open")?;
+        let path = uri_to_path(uri);
+        let mut cfg = match path.as_deref().and_then(crate::fmt::Config::find) {
+            Some(p) => crate::fmt::Config::parse(&std::fs::read_to_string(&p).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", p.display()))?,
+            None => crate::fmt::Config::default(),
+        };
+        // the editor's tab size, unless the project says otherwise
+        if path.as_deref().and_then(crate::fmt::Config::find).is_none()
+            && let Some(n) = params["options"]["tabSize"].as_u64().filter(|n| (1..=16).contains(n))
+        {
+            cfg.indent_width = n as usize;
+        }
+        let lang = path.as_deref().and_then(crate::fmt::Lang::of).unwrap_or(crate::fmt::Lang::Yql);
+        let out = crate::fmt::format(&doc.text, lang, &cfg)?;
+        if out == doc.text {
+            return Ok(json!([]));
+        }
+        let end = Lines::new(&doc.text, self.enc).position(doc.text.len());
+        Ok(json!([{ "range": { "start": { "line": 0, "character": 0 }, "end": end }, "newText": out }]))
     }
 
     /// Compiles a document and publishes its diagnostics.

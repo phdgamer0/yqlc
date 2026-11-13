@@ -36,10 +36,23 @@ pub struct ConnectArgs {
     pub force: bool,
 }
 
+/// `yqlc fmt [--check] [--max-width N] [--indent N] [--lang yql|sql] PATH…`
+#[derive(Debug, PartialEq)]
+pub struct FmtArgs {
+    /// Files and directories; `-` is standard input.
+    pub paths: Vec<PathBuf>,
+    pub check: bool,
+    pub max_width: Option<usize>,
+    pub indent: Option<usize>,
+    /// The language of standard input (otherwise by file extension).
+    pub lang: Option<crate::fmt::Lang>,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Compile(CompileArgs),
     Fix(FixArgs),
+    Fmt(FmtArgs),
     Connect(ConnectArgs),
     Lsp,
     Explain(String),
@@ -53,6 +66,7 @@ pub fn show_usage() -> &'static str {
     "YQLC - a type-safe, ahead-of-time compiler from YQL to SQL
 Usage: yqlc -c FILE [FLAGS]
        yqlc fix FILE [--dry-run] [--pedantic]
+       yqlc fmt [--check] PATH...
        yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
        yqlc explain CODE|LINT
        yqlc lsp
@@ -70,6 +84,13 @@ Usage: yqlc -c FILE [FLAGS]
 
     fix FILE                   Apply the machine-applicable suggestions to FILE, in place
           --dry-run            Print the changes instead of writing them
+
+    fmt PATH...                Format .yql and .sql files in place (directories: every such
+                               file in them). Settings come from the nearest `yqlfmt.toml`
+          --check              Change nothing; list the files that are not formatted (exit 1)
+          --max-width N        Line width (default 100)
+          --indent    N        Spaces per indentation level (default 4)
+          --lang      yql|sql  The language of `-` (standard input, printed formatted)
 
     connect sqlite DB_FILE     Write a starter .yql file for an existing database, with its
                                schema as a comment at the bottom (printed without -o)
@@ -113,6 +134,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
         }
         if first && arg == "fix" {
             return parse_fix(it);
+        }
+        if first && arg == "fmt" {
+            return parse_fmt(it);
         }
         if first && arg == "connect" {
             return parse_connect(it);
@@ -260,9 +284,53 @@ fn parse_fix(it: impl Iterator<Item = OsString>) -> Result<Command, String> {
     Ok(Command::Fix(FixArgs { in_path, dry_run, pedantic }))
 }
 
+fn parse_fmt(mut it: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut a = FmtArgs { paths: Vec::new(), check: false, max_width: None, indent: None, lang: None };
+    let number = |flag: &str, v: String, lo: usize, hi: usize| -> Result<usize, String> {
+        v.parse::<usize>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| format!("`{flag}` takes a whole number from {lo} to {hi}, not `{v}`"))
+    };
+    while let Some(raw) = it.next() {
+        let arg = raw.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())?;
+        match arg.as_str() {
+            "--check" => a.check = true,
+            "--max-width" => a.max_width = Some(number(&arg, value(&mut it, &arg)?, 20, 1000)?),
+            "--indent" => a.indent = Some(number(&arg, value(&mut it, &arg)?, 1, 16)?),
+            "--lang" => {
+                a.lang = Some(match value(&mut it, &arg)?.as_str() {
+                    "yql" => crate::fmt::Lang::Yql,
+                    "sql" => crate::fmt::Lang::Sql,
+                    other => return Err(format!("unknown language `{other}`; expected `yql` or `sql`")),
+                })
+            }
+            "-" => a.paths.push(PathBuf::from("-")),
+            other if other.starts_with('-') => return Err(format!("unknown flag `{other}` for `fmt`")),
+            other => a.paths.push(PathBuf::from(other)),
+        }
+    }
+    if a.paths.is_empty() {
+        return Err("no files; use `yqlc fmt FILE…` (or `-` for standard input)".to_string());
+    }
+    if a.lang.is_some() && !a.paths.iter().any(|p| p.as_os_str() == "-") {
+        return Err("`--lang` is for standard input (`-`); files are formatted by their extension".to_string());
+    }
+    Ok(Command::Fmt(a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fmt_args() {
+        let Ok(Command::Fmt(a)) = p(&["fmt", "--check", "a.yql", "dir", "--max-width", "80"]) else { panic!() };
+        assert_eq!(a.paths, [PathBuf::from("a.yql"), PathBuf::from("dir")]);
+        assert!(a.check);
+        assert_eq!(a.max_width, Some(80));
+        assert!(p(&["fmt"]).is_err());
+        assert!(p(&["fmt", "--indent", "0", "a.yql"]).is_err());
+        assert!(p(&["fmt", "--lang", "sql", "a.sql"]).is_err());
+        assert!(matches!(p(&["fmt", "--lang", "sql", "-"]), Ok(Command::Fmt(FmtArgs { lang: Some(crate::fmt::Lang::Sql), .. }))));
+    }
 
     fn p(args: &[&str]) -> Result<Command, String> {
         parse_args(args.iter().map(OsString::from))
