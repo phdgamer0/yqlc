@@ -135,7 +135,7 @@ fn defined_table(ct: &crate::ast::CreateTable) -> Table {
                 (other, _) => Base::Unmappable(other.to_string()),
             };
             let pk = c.attrs.iter().any(|a| a.name.name == "pk");
-            crate::schema::Column { name: c.name.name.clone(), ty: Ty { base, nullable: c.ty.nullable }, decl: String::new(), pk, has_default: c.default.is_some(), generated: false, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false, collation: "BINARY".into() }
+            crate::schema::Column { name: c.name.name.clone(), ty: Ty { base, nullable: c.ty.nullable }, decl: String::new(), pk, has_default: c.default.is_some(), generated: false, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false, collation: "BINARY".into(), range: None }
         })
         .collect();
     Table { name: ct.name.name.clone(), columns, ..Default::default() }

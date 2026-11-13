@@ -415,6 +415,11 @@ impl<'p> Checker<'p, '_> {
             }
         }
         let ty = t.ty.clone();
+        if op == UnOp::Neg && ty.base.is_integer() && !matches!(t.kind, TKind::Int(_)) {
+            let mut e = texpr(TKind::Unary { op, expr: Box::new(t) }, ty, sp);
+            self.prove_fits(&mut e, row);
+            return Some(e);
+        }
         if let (UnOp::Neg, TKind::Decimal(d)) = (op, &t.kind)
             && let Some(n) = Dec::parse(d).and_then(Dec::checked_neg) {
                 return Some(texpr(TKind::Decimal(n.to_text()), ty, sp));
@@ -534,7 +539,7 @@ impl<'p> Checker<'p, '_> {
                 if !self.not_null(&l, "in `++`") | !self.not_null(&r, "in `++`") {
                     return None;
                 }
-                let len = match (&l.ty.base, &r.ty.base) {
+                let len = match (&l.ty.base.as_str(), &r.ty.base.as_str()) {
                     (Base::Str(Some(a)), Base::Str(Some(b))) => a.checked_add(*b),
                     _ => None,
                 };
@@ -556,6 +561,9 @@ impl<'p> Checker<'p, '_> {
                 }
                 if l.ty.base == Base::Json {
                     self.emit(Diagnostic::error("E0316", "`Json` values cannot be compared").primary(sp.clone(), "comparison of Json"));
+                    return None;
+                }
+                if !ordering && !self.enum_literal(&l, &r) {
                     return None;
                 }
                 let join_key = op == BinOp::Eq && row.is_some_and(|r| r.on_cond) && matches!(l.unguarded().kind, TKind::Column { .. }) && matches!(r.unguarded().kind, TKind::Column { .. });
@@ -580,7 +588,10 @@ impl<'p> Checker<'p, '_> {
             }
             BinOp::Coalesce => unreachable!("handled above"),
         };
-        let e = texpr(TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, sp);
+        let mut e = texpr(TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, sp);
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv) {
+            self.prove_fits(&mut e, row);
+        }
         Some(self.decimal_arith(e, row))
     }
 
@@ -631,17 +642,16 @@ impl<'p> Checker<'p, '_> {
                     .suggest("remove the default", l.span.end..r.span.end, "", Applicability::MachineApplicable),
             );
         }
-        let base = match (&l.ty.base, &r.ty.base) {
-            (Base::Str(Some(a)), Base::Str(Some(b))) => Base::Str(Some(*a.max(b))),
-            (Base::Str(_), Base::Str(_)) => Base::Str(None),
-            (b, _) => b.clone(),
-        };
+        let base = text_union(&[&l, &r]).unwrap_or_else(|| l.ty.base.clone());
         let ty = Ty { base, nullable: r.ty.nullable };
         Some(texpr(TKind::Binary { op: BinOp::Coalesce, lhs: Box::new(l), rhs: Box::new(r) }, ty, sp))
     }
 
     pub(super) fn call(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: Option<&Row>) -> Option<TExpr> {
         let n = name.name.as_str();
+        if let Some(members) = self.enum_type(n) {
+            return self.enum_conversion(members, args, name, sp, row);
+        }
         if AGGREGATES.contains(&n) {
             return self.aggregate(name, args, sp, row);
         }
@@ -687,7 +697,13 @@ impl<'p> Checker<'p, '_> {
                 return None;
             }
             let ty = t.ty.clone();
-            return Some(texpr(TKind::Func { func: Func::Abs, args: vec![t] }, ty, sp));
+            // abs(-2147483648) is 2147483648, outside i32 (an i64 overflow is an error in SQLite)
+            let may_leave_i32 = ty.base == Base::I32 && self.int_range(&t, row).is_none_or(|(lo, _)| lo <= i128::from(i32::MIN));
+            let abs = texpr(TKind::Func { func: Func::Abs, args: vec![t] }, ty.clone(), sp.clone());
+            if may_leave_i32 {
+                return Some(texpr(TKind::guard(abs, Check::I32, "integer overflow (i32)".to_string(), None), ty, sp));
+            }
+            return Some(abs);
         }
         let to = match n {
             "i32" => Base::I32,
@@ -736,7 +752,9 @@ impl<'p> Checker<'p, '_> {
             return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to, nullable: true }, sp));
         }
         let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
-        let narrow = to == Base::I32 && t.ty.base != Base::Bool;
+        // a value already known to be in the i32 range needs no check
+        let in_i32 = self.int_range(&t, row).is_some_and(|(lo, hi)| lo >= i128::from(i32::MIN) && hi <= i128::from(i32::MAX));
+        let narrow = to == Base::I32 && t.ty.base != Base::Bool && !in_i32;
         let cast = texpr(TKind::Cast { expr: Box::new(t), to }, ty.clone(), sp.clone());
         self.lint_money_cast(&cast);
         if narrow {
@@ -764,10 +782,9 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0302", format!("every branch of this {what} is `null`")).primary(sp, "the type cannot be known").help("give at least one branch a value"));
             return None;
         };
-        let mut base = first.ty.base.clone();
         let mut nullable = values.iter().any(|(v, _)| v.as_ref().is_none_or(|t| t.ty.nullable));
         for t in &typed[1..] {
-            if !t.ty.base.same_kind(&base) {
+            if !t.ty.base.same_kind(&first.ty.base) {
                 self.emit(
                     Diagnostic::error("E0301", format!("the branches of this {what} have different types: `{}` and `{}`", first.ty.base, t.ty.base))
                         .primary(t.span.clone(), format!("this is `{}`", t.ty))
@@ -777,13 +794,8 @@ impl<'p> Checker<'p, '_> {
                 return None;
             }
             nullable |= t.ty.nullable;
-            if let (Base::Str(a), Base::Str(b)) = (&base, &t.ty.base) {
-                base = Base::Str(match (a, b) {
-                    (Some(a), Some(b)) => Some(*a.max(b)),
-                    _ => None,
-                });
-            }
         }
+        let base = text_union(&typed).unwrap_or_else(|| first.ty.base.clone());
         Some(Ty { base, nullable })
     }
 
@@ -863,6 +875,7 @@ impl<'p> Checker<'p, '_> {
                         self.mismatch(BinOp::Eq, &x, &p);
                         ok = false;
                     }
+                    Some(p) if !self.enum_literal(&x, &p) => ok = false,
                     Some(p) => {
                         if let Some(prev) = patterns.iter().find(|q| same_literal(q, &p)) {
                             self.emit(Diagnostic::error("E0339", "unreachable `match` arm").primary(p.span.clone(), "this value is already matched").secondary(prev.span.clone(), "first match"));
@@ -884,15 +897,18 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         let exhaustive_bool = x.ty.base == Base::Bool && [true, false].iter().all(|b| patterns.iter().any(|p| p.kind == TKind::Bool(*b)));
-        if let (true, Some(w)) = (exhaustive_bool, &wildcard) {
-            self.emit(Diagnostic::error("E0339", "unreachable `match` arm").primary(w.clone(), "`true` and `false` are already covered"));
+        let exhaustive_enum = x.ty.base.members().is_some_and(|m| m.iter().all(|v| patterns.iter().any(|p| matches!(&p.kind, TKind::Str(s) if s == v))));
+        if let (true, Some(w)) = (exhaustive_bool || exhaustive_enum, &wildcard) {
+            let what = if exhaustive_bool { "`true` and `false` are already covered" } else { "every value of the enum is already covered" };
+            self.emit(Diagnostic::error("E0339", "unreachable `match` arm").primary(w.clone(), what));
             return None;
         }
-        if wildcard.is_none() && !exhaustive_bool {
+        if wildcard.is_none() && !exhaustive_bool && !exhaustive_enum {
             let at = sp.end - 1;
+            let missing = x.ty.base.members().map(|m| m.iter().filter(|v| !patterns.iter().any(|p| matches!(&p.kind, TKind::Str(s) if s == *v))).map(|v| format!("{v:?}")).collect::<Vec<_>>());
             self.emit(
                 Diagnostic::error("E0340", "this `match` does not cover every value")
-                    .primary(sp.clone(), "no `_` arm")
+                    .primary(sp.clone(), match &missing { Some(m) => format!("{} not covered", m.join(", ")), None => "no `_` arm".to_string() })
                     .note("a value that matches no arm would silently become NULL in SQL")
                     .suggest("add a catch-all arm", at..at, ", _ => <value> ", Applicability::HasPlaceholders),
             );
@@ -900,7 +916,11 @@ impl<'p> Checker<'p, '_> {
         }
         let ty = self.unify(&values, "`match`")?;
         let mut values = Self::fill_nulls(values, &ty);
-        let otherwise = if wildcard.is_some() { Some(Box::new(values.pop().expect("wildcard arm"))) } else { None };
+        // an exhaustive match on an enum: its last arm is the ELSE, so the CASE is never NULL
+        let otherwise = if wildcard.is_some() || exhaustive_enum { Some(Box::new(values.pop().expect("wildcard or last arm"))) } else { None };
+        if exhaustive_enum && wildcard.is_none() {
+            patterns.pop();
+        }
         let whens = patterns.into_iter().zip(values).collect();
         Some(texpr(TKind::Case { scrutinee: Some(Box::new(x)), whens, otherwise }, ty, sp))
     }
@@ -1220,11 +1240,13 @@ impl<'p> Checker<'p, '_> {
                             .help("if the text is ASCII-only, silence this with `#allow(ascii_case_mapping, \"<why>\")`"),
                     );
                 }
+                // the result is text, no longer a value of an enum
+                let text = Ty { base: t.ty.base.as_str(), nullable: t.ty.nullable };
                 let (func, ty) = match m {
                     "len" => (Func::Length, Ty::new(Base::I64)),
-                    "lower" => (Func::Lower, t.ty.clone()),
-                    "upper" => (Func::Upper, t.ty.clone()),
-                    _ => (Func::Trim, t.ty.clone()),
+                    "lower" => (Func::Lower, text),
+                    "upper" => (Func::Upper, text),
+                    _ => (Func::Trim, text),
                 };
                 Some(texpr(TKind::Func { func, args: vec![t] }, ty, sp))
             }
@@ -1299,7 +1321,7 @@ impl<'p> Checker<'p, '_> {
                     }
                     nums.push(v);
                 }
-                let bound = match t.ty.base {
+                let bound = match t.ty.base.as_str() {
                     Base::Str(b) => b,
                     _ => None,
                 };
@@ -1340,7 +1362,7 @@ impl<'p> Checker<'p, '_> {
                 }
                 let n = self.count_lit(&args[0].expr, row)?;
                 // at most n characters, and never longer than it already was
-                let len = match t.ty.base {
+                let len = match t.ty.base.as_str() {
                     Base::Str(Some(m)) => m.min(n as u64),
                     _ => n as u64,
                 };
@@ -1375,7 +1397,7 @@ impl<'p> Checker<'p, '_> {
                         self.mismatch(BinOp::Eq, &t, &v);
                         ok = false;
                     }
-                    else if !self.not_null(&v, "in an `.in([...])` list") {
+                    else if !self.not_null(&v, "in an `.in([...])` list") || !self.enum_literal(&t, &v) {
                         ok = false;
                     }
                     else {
@@ -1565,4 +1587,38 @@ pub(super) fn raw_parts(text: &str) -> Result<Vec<String>, String> {
         return Err("empty SQL".into());
     }
     Ok(parts)
+}
+
+/// The type of values that may come from any of `values`, when they are text: an enum if every
+/// one is a value of an enum or a literal (the enum of all of them), otherwise a string as long as
+/// the longest. None when they are not text.
+pub(super) fn text_union(values: &[&TExpr]) -> Option<Base> {
+    if !values.iter().all(|v| v.ty.base.is_str()) {
+        return None;
+    }
+    if values.iter().any(|v| v.ty.base.members().is_some()) {
+        let mut all: Vec<String> = Vec::new();
+        let ok = values.iter().all(|v| match (v.ty.base.members(), super::constraints::literal_texts(v)) {
+            (Some(m), _) => {
+                all.extend(m.iter().cloned());
+                true
+            }
+            (None, Some(ts)) => {
+                all.extend(ts.into_iter().map(str::to_string));
+                true
+            }
+            _ => false,
+        });
+        if ok {
+            return Some(Base::enum_of(all));
+        }
+    }
+    let mut len = Some(0u64);
+    for v in values {
+        len = match (len, v.ty.base.as_str()) {
+            (Some(a), Base::Str(Some(b))) => Some(a.max(b)),
+            _ => None,
+        };
+    }
+    Some(Base::Str(len))
 }

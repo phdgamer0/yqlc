@@ -7,8 +7,8 @@ use super::query::Dml;
 use super::*;
 use crate::schema::{Column, ForeignKey};
 
-const COLUMN_ATTRS: &[&str] = &["pk", "auto", "unique", "ref", "on_delete", "on_update"];
-const TABLE_ATTRS: &[&str] = &["pk", "unique", "index"];
+const COLUMN_ATTRS: &[&str] = &["pk", "auto", "unique", "ref", "on_delete", "on_update", "check"];
+const TABLE_ATTRS: &[&str] = &["pk", "unique", "index", "check"];
 const FK_ACTIONS: &[&str] = &["cascade", "restrict", "set_null", "set_default", "no_action"];
 
 /// A name the tokenizer reads as one identifier, so `.Name` can refer to it.
@@ -138,8 +138,12 @@ impl<'p, 'l> Checker<'p, 'l> {
                 else if let Some(s) = did_you_mean(n, TABLE_ATTRS.iter().copied()) {
                     d = d.suggest(format!("did you mean `@{s}`?"), a.name.span.clone(), s, Applicability::MaybeIncorrect);
                 }
-                self.emit(d.note("table attributes are `@pk(a, b)`, `@unique(a, b)` and `@index(a, b)`"));
+                self.emit(d.note("table attributes are `@pk(a, b)`, `@unique(a, b)`, `@index(a, b)` and `@check(cond)`"));
                 ok = false;
+                continue;
+            }
+            // checks need every column: below
+            if n == "check" {
                 continue;
             }
             let names: Vec<&ColumnDef> = ct.columns.iter().collect();
@@ -222,7 +226,14 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         // references, now that every column of this table is known
         let mut specs: Vec<ColumnSpec> = cols.iter().map(|c| c.spec.clone()).collect();
-        let this = self.table_from_specs(name, &specs, &pk, &uniques, &indexes);
+        let this = self.table_from_specs(name, &specs, &pk, &uniques, &indexes, &[]);
+        let mut table_checks: Vec<TExpr> = Vec::new();
+        for a in ct.attrs.iter().filter(|a| a.name.name == "check") {
+            match self.check_attr(&db, &this, a, None) {
+                Some(t) => table_checks.push(t),
+                None => ok = false,
+            }
+        }
         for (i, c) in cols.iter().enumerate() {
             match self.column_ref(&db, c.def, &c.spec, Some(&this)) {
                 Ok(r) => specs[i].refs = r,
@@ -233,7 +244,14 @@ impl<'p, 'l> Checker<'p, 'l> {
             return None;
         }
         let pk = if pk_attr.is_some() { pk } else { Vec::new() };
-        let spec = TableSpec { name: name.clone(), columns: specs, pk, uniques, indexes };
+        let spec = TableSpec { name: name.clone(), columns: specs, pk, uniques, indexes, checks: table_checks };
+        // a default that a check of the table rejects
+        let model = self.table_from_specs(name, &spec.columns, &spec.pk, &spec.uniques, &spec.indexes, &spec.checks);
+        for (c, def) in spec.columns.iter().zip(&ct.columns) {
+            if !self.default_passes(&model, c, def) {
+                return None;
+            }
+        }
         self.failed_tables.retain(|(d, t)| !(*d == db && t == name));
         self.emptied.retain(|(d, t)| !(*d == db && t == name));
         self.apply_ddl(&db, &Ddl::CreateTable(spec.clone()));
@@ -360,7 +378,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         if ty.base == Base::F64 {
             self.lint_float_money(&def.name.name, def.name.span.clone(), "the column holds", Some(def.ty.span.clone()));
         }
-        let mut spec = ColumnSpec { name: def.name.name.clone(), ty: ty.clone(), pk: false, auto: false, unique: false, default: None, refs: None };
+        let mut spec = ColumnSpec { name: def.name.name.clone(), ty: ty.clone(), pk: false, auto: false, unique: false, default: None, refs: None, checks: Vec::new() };
         let mut seen: Vec<&str> = Vec::new();
         for a in &def.attrs {
             let n = a.name.name.as_str();
@@ -372,16 +390,19 @@ impl<'p, 'l> Checker<'p, 'l> {
                 else if let Some(s) = did_you_mean(n, COLUMN_ATTRS.iter().copied()) {
                     d = d.suggest(format!("did you mean `@{s}`?"), a.name.span.clone(), s, Applicability::MaybeIncorrect);
                 }
-                self.emit(d.note("column attributes are `@pk`, `@auto`, `@unique`, `@ref(Db.Table.Col)`, `@on_delete(...)` and `@on_update(...)`"));
+                self.emit(d.note("column attributes are `@pk`, `@auto`, `@unique`, `@ref(Db.Table.Col)`, `@on_delete(...)`, `@on_update(...)` and `@check(cond)`"));
                 ok = false;
                 continue;
             }
-            if seen.contains(&n) {
+            if seen.contains(&n) && n != "check" {
                 self.emit(Diagnostic::error("E0347", format!("`@{n}` is given twice")).primary(a.span.clone(), "repeated"));
                 ok = false;
                 continue;
             }
             seen.push(n);
+            if n == "check" {
+                continue;
+            }
             let takes_args = matches!(n, "ref" | "on_delete" | "on_update");
             if !takes_args && !a.args.is_empty() {
                 let mut d = Diagnostic::error("E0308", format!("`@{n}` takes no arguments")).primary(a.span.clone(), "remove the arguments");
@@ -446,6 +467,15 @@ impl<'p, 'l> Checker<'p, 'l> {
                 None => ok = false,
             }
         }
+        if ok {
+            let this = Table::default();
+            for a in def.attrs.iter().filter(|a| a.name.name == "check") {
+                match self.check_attr(db, &this, a, Some(&spec)) {
+                    Some(t) => spec.checks.push(t),
+                    None => ok = false,
+                }
+            }
+        }
         if adding && !ty.nullable && spec.default.is_none() {
             self.emit(
                 Diagnostic::error("E0347", "a new NOT NULL column needs a default")
@@ -504,6 +534,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             return None;
         }
         let want = Ty { nullable: false, ..spec.ty.clone() };
+        if want.base.members().is_some() {
+            return self.enum_value(&t, &want, &format!("`{}`", spec.name)).then_some(DefaultValue::Value(t));
+        }
         if !fits(&t.ty, &want) {
             let msg = if t.ty.base.same_kind(&want.base) { format!("the default `{}` is too long for `{}`", t.ty, spec.ty) } else { format!("the default is `{}`, but `{}` is `{}`", t.ty, spec.name, spec.ty) };
             let code = if t.ty.base.same_kind(&want.base) { "E0303" } else { "E0301" };
@@ -635,8 +668,25 @@ impl<'p, 'l> Checker<'p, 'l> {
         Ok(Some(fk))
     }
 
+    /// Whether the constant default of column `c` passes the checks of `table` that only depend on
+    /// it; reports it otherwise.
+    fn default_passes(&mut self, table: &Table, c: &ColumnSpec, def: &ColumnDef) -> bool {
+        let Some(DefaultValue::Value(v)) = &c.default else { return true };
+        let Some(lit) = constraints::lit_of(v) else { return true };
+        let value = |n: &str| (n == c.name).then(|| lit.clone());
+        let Some(k) = table.checks.iter().find(|k| k.rule.eval(&value) == Some(false)) else { return true };
+        let at = def.default.as_ref().map_or(def.span.clone(), |d| d.span.clone());
+        self.emit(
+            Diagnostic::error("E0360", format!("the default of `{}` breaks a CHECK constraint", c.name))
+                .primary(at, format!("`{}` = {lit}", c.name))
+                .note(format!("the constraint: CHECK ({})", k.rule))
+                .note("every row that does not set the column would be rejected"),
+        );
+        false
+    }
+
     /// The model's view of a table built from column specs, as introspection would read it back.
-    fn table_from_specs(&self, name: &str, cols: &[ColumnSpec], pk: &[String], uniques: &[Vec<String>], indexes: &[(String, Vec<String>)]) -> Table {
+    fn table_from_specs(&self, name: &str, cols: &[ColumnSpec], pk: &[String], uniques: &[Vec<String>], indexes: &[(String, Vec<String>)], checks: &[TExpr]) -> Table {
         let pk_cols: Vec<String> = if pk.is_empty() { cols.iter().filter(|c| c.pk).map(|c| c.name.clone()).collect() } else { pk.to_vec() };
         let single = pk_cols.len() == 1;
         let columns = cols
@@ -644,7 +694,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             .map(|c| {
                 let is_pk = pk_cols.contains(&c.name);
                 let decl = crate::types::sqlite_decl(&c.ty.base, c.auto, is_pk && single).unwrap_or_default();
-                Column { name: c.name.clone(), ty: c.ty.clone(), decl, pk: is_pk, has_default: c.default.is_some(), generated: false, rowid_alias: c.auto, format_checked: is_date(&c.ty.base), length_checked: matches!(c.ty.base, Base::Str(Some(_))), type_checked: true, collation: "BINARY".into() }
+                Column { name: c.name.clone(), ty: c.ty.clone(), decl, pk: is_pk, has_default: c.default.is_some(), generated: false, rowid_alias: c.auto, format_checked: is_date(&c.ty.base), length_checked: matches!(c.ty.base, Base::Str(Some(_))), type_checked: true, collation: "BINARY".into(), range: None }
             })
             .collect();
         let fks = cols.iter().filter_map(|c| c.refs.as_ref().map(foreign_key(&c.name))).collect();
@@ -664,7 +714,18 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         idx.extend(indexes.iter().map(|(_, c)| c.clone()));
         let index_names = indexes.iter().map(|(n, _)| n.clone()).collect();
-        Table { name: name.to_string(), columns, fks, indexes: idx, unique_keys, index_names, ..Default::default() }
+        let mut columns: Vec<Column> = columns;
+        // the checks as introspection reads them back from the SQL that creates the table
+        let single = pk_cols_len(cols, pk) == 1;
+        let mut rules = Vec::new();
+        for c in cols {
+            rules.extend(crate::facts::parse_checks(&crate::transpiler::column_sql(c, false, c.pk && single), &columns));
+        }
+        for k in checks {
+            rules.extend(crate::facts::parse_checks(&crate::transpiler::table_check_sql(k), &columns));
+        }
+        crate::facts::apply(&mut columns, &rules);
+        Table { name: name.to_string(), columns, fks, indexes: idx, unique_keys, index_names, checks: rules, ..Default::default() }
     }
 
     /// Applies a fired schema change to the model.
@@ -672,7 +733,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // a view's values are checked by its own SQL, unless the file trusts its data
         let checked = !self.trusts_types();
         let new_table = match ddl {
-            Ddl::CreateTable(t) => Some(self.table_from_specs(&t.name, &t.columns, &t.pk, &t.uniques, &t.indexes)),
+            Ddl::CreateTable(t) => Some(self.table_from_specs(&t.name, &t.columns, &t.pk, &t.uniques, &t.indexes, &t.checks)),
             Ddl::CreateView { name, select, .. } => Some(Table {
                 name: name.clone(),
                 columns: select
@@ -690,6 +751,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         length_checked: checked,
                         type_checked: checked,
                         collation: "BINARY".into(),
+                        range: None,
                     })
                     .collect(),
                 is_view: true,
@@ -714,10 +776,14 @@ impl<'p, 'l> Checker<'p, 'l> {
             }
             Ddl::AddColumn { table, col } => edit(tables, table, &mut |t| {
                 let decl = crate::types::sqlite_decl(&col.ty.base, false, false).unwrap_or_default();
-                t.columns.push(Column { name: col.name.clone(), ty: col.ty.clone(), decl, pk: false, has_default: col.default.is_some(), generated: false, rowid_alias: false, format_checked: is_date(&col.ty.base), length_checked: matches!(col.ty.base, Base::Str(Some(_))), type_checked: true, collation: "BINARY".into() });
+                t.columns.push(Column { name: col.name.clone(), ty: col.ty.clone(), decl, pk: false, has_default: col.default.is_some(), generated: false, rowid_alias: false, format_checked: is_date(&col.ty.base), length_checked: matches!(col.ty.base, Base::Str(Some(_))), type_checked: true, collation: "BINARY".into(), range: None });
                 if let Some(r) = &col.refs {
                     t.fks.push(foreign_key(&col.name)(r));
                 }
+                let rules = crate::facts::parse_checks(&crate::transpiler::column_sql(col, false, false), &t.columns);
+                t.checks.extend(rules);
+                let checks = t.checks.clone();
+                crate::facts::apply(&mut t.columns, &checks);
             }),
             Ddl::RenameColumn { table, from, to } => {
                 let rename = |v: &mut Vec<String>| v.iter_mut().filter(|c| *c == from).for_each(|c| *c = to.clone());
@@ -726,6 +792,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         c.name = to.clone();
                     }
                     t.fks.iter_mut().for_each(|fk| rename(&mut fk.from));
+                    crate::facts::rename(&mut t.checks, from, to);
                     t.indexes.iter_mut().for_each(rename);
                     t.unique_keys.iter_mut().for_each(rename);
                 });
@@ -738,7 +805,11 @@ impl<'p, 'l> Checker<'p, 'l> {
                     }
                 }
             }
-            Ddl::DropColumn { table, column } => edit(tables, table, &mut |t| t.columns.retain(|c| c.name != *column)),
+            Ddl::DropColumn { table, column } => edit(tables, table, &mut |t| {
+                t.columns.retain(|c| c.name != *column);
+                // the column's own constraints go with it
+                t.checks.retain(|k| k.on_column.as_deref() != Some(column.as_str()));
+            }),
             Ddl::AddIndex { table, name, cols } => edit(tables, table, &mut |t| {
                 t.indexes.push(cols.clone());
                 t.index_names.push(name.clone());
@@ -849,6 +920,13 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return false;
         }
+        // the existing rows get the default: it must pass the column's checks
+        let mut cols = table.columns.clone();
+        cols.push(Column { name: spec.name.clone(), ty: spec.ty.clone(), collation: "BINARY".into(), ..Default::default() });
+        let model = Table { checks: crate::facts::parse_checks(&crate::transpiler::column_sql(&spec, false, false), &cols), columns: cols, ..Default::default() };
+        if !self.default_passes(&model, &spec, col) {
+            return false;
+        }
         let db = q.db.clone();
         match self.column_ref(&db, col, &spec, None) {
             Ok(r) => spec.refs = r,
@@ -862,7 +940,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return false;
         }
-        q.dml = Some((Dml::Ddl(Ddl::AddColumn { table: table.name.clone(), col: spec }), call.clone()));
+        q.dml = Some((Dml::Ddl(Box::new(Ddl::AddColumn { table: table.name.clone(), col: spec })), call.clone()));
         true
     }
 
@@ -890,7 +968,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(Diagnostic::error("E0346", format!("`{}` already has a column `{}`", table.name, c.name)).primary(sp, "this name is taken").note("SQLite column names ignore letter case"));
             return false;
         }
-        q.dml = Some((Dml::Ddl(Ddl::RenameColumn { table: table.name.clone(), from, to: to.clone() }), call.clone()));
+        q.dml = Some((Dml::Ddl(Box::new(Ddl::RenameColumn { table: table.name.clone(), from, to: to.clone() })), call.clone()));
         true
     }
 
@@ -918,6 +996,9 @@ impl<'p, 'l> Checker<'p, 'l> {
         if table.fks.iter().any(|fk| fk.from.contains(&column)) {
             why.push("it is a foreign key".to_string());
         }
+        if table.checks.iter().any(|k| k.cols.contains(&column) && k.on_column.as_deref() != Some(column.as_str())) {
+            why.push("a CHECK constraint of another column or of the table uses it".to_string());
+        }
         let refs = self.referenced_by(&q.db, &table.name, Some(&column), false);
         if !refs.is_empty() {
             why.push(format!("it is referenced by {}", refs.join(", ")));
@@ -930,7 +1011,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(d.note("SQLite refuses to drop such a column; remove what depends on it first"));
             return false;
         }
-        q.dml = Some((Dml::Ddl(Ddl::DropColumn { table: table.name.clone(), column }), call.clone()));
+        q.dml = Some((Dml::Ddl(Box::new(Ddl::DropColumn { table: table.name.clone(), column })), call.clone()));
         true
     }
 
@@ -962,7 +1043,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let iname = self.fresh_index_name(&q.db, index_name(&table.name, &cols), &[]);
-        q.dml = Some((Dml::Ddl(Ddl::AddIndex { table: table.name.clone(), name: iname, cols }), call.clone()));
+        q.dml = Some((Dml::Ddl(Box::new(Ddl::AddIndex { table: table.name.clone(), name: iname, cols })), call.clone()));
         true
     }
 
@@ -981,7 +1062,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         let table = q.sources[0].table.name.clone();
         if q.sources[0].table.is_view {
-            q.dml = Some((Dml::Ddl(Ddl::DropView { name: table }), call.clone()));
+            q.dml = Some((Dml::Ddl(Box::new(Ddl::DropView { name: table })), call.clone()));
             return true;
         }
         let verb = name.name.as_str();
@@ -1003,7 +1084,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let ddl = if name.name == "drop" { Ddl::Drop { table } } else { Ddl::Truncate { table } };
-        q.dml = Some((Dml::Ddl(ddl), call.clone()));
+        q.dml = Some((Dml::Ddl(Box::new(ddl)), call.clone()));
         true
     }
 
@@ -1052,4 +1133,9 @@ impl<'p, 'l> Checker<'p, 'l> {
 /// Date columns made by YQL get a CHECK constraint on their format (see the transpiler).
 fn is_date(b: &Base) -> bool {
     matches!(b, Base::Date | Base::Time | Base::DateTime)
+}
+
+/// The number of primary-key columns: `@pk(a, b)`, or the columns marked `@pk`.
+fn pk_cols_len(cols: &[ColumnSpec], pk: &[String]) -> usize {
+    if pk.is_empty() { cols.iter().filter(|c| c.pk).count() } else { pk.len() }
 }

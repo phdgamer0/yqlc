@@ -74,6 +74,8 @@ pub enum ItemKind {
     Use { path: String, path_span: Span },
     /// `type Name = { field: T, … };`: a named record type.
     TypeDef { name: Ident, fields: Vec<(Ident, TypeExpr)> },
+    /// `type Name = enum("a", "b");`: text that is one of these values.
+    EnumDef { name: Ident, members: Vec<(String, Span)> },
 }
 
 /// A `match` arm pattern: a literal, or `_`.

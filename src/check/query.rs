@@ -41,7 +41,7 @@ pub(super) enum Dml {
     Update(Vec<(String, TExpr)>),
     Delete,
     /// A schema change (checked in `ddl.rs`).
-    Ddl(Ddl),
+    Ddl(Box<Ddl>),
 }
 
 impl Dml {
@@ -608,11 +608,7 @@ impl<'p> Checker<'p, '_> {
                 );
                 return false;
             }
-            let base = match (&l.expr.ty.base, &r.expr.ty.base) {
-                (Base::Str(Some(a)), Base::Str(Some(b))) => Base::Str(Some(*a.max(b))),
-                (Base::Str(_), Base::Str(_)) => Base::Str(None),
-                (b, _) => b.clone(),
-            };
+            let base = super::scalar::text_union(&[&l.expr, &r.expr]).unwrap_or_else(|| l.expr.ty.base.clone());
             cols.push((l.name.clone(), Ty { base, nullable: l.expr.ty.nullable || r.expr.ty.nullable }, true));
         }
         // types of the combined output: widen the first part's columns
@@ -626,7 +622,7 @@ impl<'p> Checker<'p, '_> {
             name: String::new(),
             columns: cols
                 .into_iter()
-                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: format_checked, type_checked: true, collation: "BINARY".into() })
+                .map(|(n, ty, format_checked)| crate::schema::Column { name: n, ty, decl: String::new(), pk: false, has_default: false, generated: false, rowid_alias: false, format_checked, length_checked: format_checked, type_checked: true, collation: "BINARY".into(), range: None })
                 .collect(),
             fks: Vec::new(),
             indexes: Vec::new(),
@@ -1140,8 +1136,11 @@ impl<'p> Checker<'p, '_> {
         if t.ty.nullable && !col.ty.nullable && !self.not_null(&t, &format!("for the NOT NULL column `{}`", col.name)) {
             return None;
         }
+        if !self.enum_value(&t, &Ty { nullable: true, ..col.ty.clone() }, &format!("`{}.{}`", table.name, col.name)) {
+            return None;
+        }
         if let Base::Str(Some(max)) = col.ty.base {
-            let (too_long, what) = match t.ty.base {
+            let (too_long, what) = match t.ty.base.as_str() {
                 Base::Str(Some(n)) if n > max => (true, format!("this is up to {n} characters")),
                 Base::Str(None) => (true, "this string has no length limit".to_string()),
                 _ => (false, String::new()),
@@ -1362,7 +1361,7 @@ impl<'p> Checker<'p, '_> {
                 self.emit(Diagnostic::error("E0337", format!("`{}.{}` is a generated column", table.name, col.name)).primary(c.expr.span.clone(), "it cannot be written"));
                 ok = false;
             }
-            else if fits(&c.expr.ty, &col.ty) {
+            else if super::constraints::accepts(&c.expr, &col.ty) {
                 self.check_secret(table, col, &c.expr);
             }
             else {
@@ -1823,7 +1822,7 @@ impl<'p> Checker<'p, '_> {
         let returning = q.returning.clone().map(|r| r.0).unwrap_or_default();
         let is_update = matches!(dml, Dml::Update(_));
         match dml {
-            Dml::Ddl(d) => self.finish_ddl(q, d, dspan),
+            Dml::Ddl(d) => self.finish_ddl(q, *d, dspan),
             Dml::Insert { cols, source } => {
                 if let (Some((_, cs)), None) = (&q.conflict, &q.conflict_action) {
                     self.emit(
@@ -1835,6 +1834,17 @@ impl<'p> Checker<'p, '_> {
                 }
                 // the table has rows again: a truncate before this no longer clears the way
                 self.emptied.retain(|(d, t)| !(*d == q.db && *t == table));
+                if let InsertSource::Values(rows) = &source {
+                    let target = q.sources[0].table.clone();
+                    for r in rows {
+                        let values: Vec<(&str, &TExpr)> = cols.iter().map(String::as_str).zip(r.iter()).collect();
+                        let at = r.first().map_or(dspan.clone(), |f| f.span.start..r.last().expect("not empty").span.end);
+                        self.check_row(&target, &values, true, at);
+                    }
+                    if q.conflict.is_none() {
+                        self.duplicate_keys(&target, &cols, rows);
+                    }
+                }
                 let one = matches!(&source, InsertSource::Values(rows) if rows.len() == 1) && !returning.is_empty();
                 let conflict = q.conflict.zip(q.conflict_action).map(|((target, _), (action, _))| Conflict { target, action });
                 Some((StmtKind::Insert(Insert { table, cols, source, conflict, returning }), one))
@@ -1844,7 +1854,12 @@ impl<'p> Checker<'p, '_> {
                 self.missing_all_rows(&q, verb, every, true);
                 None
             }
-            Dml::Update(sets) => Some((StmtKind::Update(Update { table, sets, wheres: q.wheres, returning }), false)),
+            Dml::Update(sets) => {
+                let values: Vec<(&str, &TExpr)> = sets.iter().map(|(c, v)| (c.as_str(), v)).collect();
+                let at = sets.first().map_or(dspan.clone(), |f| f.1.span.start..sets.last().expect("not empty").1.span.end);
+                self.check_row(&q.sources[0].table.clone(), &values, false, at);
+                Some((StmtKind::Update(Update { table, sets, wheres: q.wheres, returning }), false))
+            }
             Dml::Delete => Some((StmtKind::Delete(Delete { table, wheres: q.wheres, returning }), false)),
         }
     }
