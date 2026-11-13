@@ -356,7 +356,7 @@ fn before_triggers_trust_no_check_on_new() {
     // SQLite has not checked `new` before the row is stored: no range, and its values are guarded
     let schema = "CREATE TABLE T (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL CHECK (typeof(qty) = 'integer') CHECK (qty BETWEEN 0 AND 1000));
                   CREATE TABLE Log (v INTEGER NOT NULL CHECK (typeof(v) = 'integer'));";
-    let (p, c, src) = on_custom(schema, "Db.create trigger tr before insert on T { Db.Log.insert({ v: new.qty * 1000000000000000 })!; }!;");
+    let (p, c, src) = on_custom(schema, "let trigger tr = Db.T.before_insert().run(new => { Db.Log.insert({ v: new.qty * 1000000000000000 })!; })!;");
     assert!(c.diags.iter().all(|d| d.severity == yqlc::diag::Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
     let conn = Connection::open(&p).unwrap();
     for s in stmts_of(&c) {
@@ -366,7 +366,7 @@ fn before_triggers_trust_no_check_on_new() {
     assert!(e.to_string().contains("yqlc: integer overflow"), "{e}");
     assert_eq!(conn.query_row("SELECT count(*) FROM Log", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // after the row is stored, the checks have passed and the range holds
-    let (p2, c2, _) = on_custom(schema, "Db.create trigger tr after insert on T { Db.Log.insert({ v: new.qty * 1000 })!; }!;");
+    let (p2, c2, _) = on_custom(schema, "let trigger tr = Db.T.after_insert().run(new => { Db.Log.insert({ v: new.qty * 1000 })!; })!;");
     assert!(!c2.outputs[0].sql.contains("integer overflow"));
     let _ = (std::fs::remove_file(p), std::fs::remove_file(p2));
 }

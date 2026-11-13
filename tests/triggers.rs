@@ -1,4 +1,4 @@
-//! Triggers (`Db.create trigger`, `Db.drop trigger`), writes to views through `instead of`
+//! Triggers (`let trigger … = Db.T.after_insert().run(…)!;`, `name.drop()!;`), writes to views through `instead of`
 //! triggers, and the `set_default` foreign key action. Everything runs on copies of Chinook.
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -67,19 +67,19 @@ fn int(v: &Value) -> i64 {
 const SOFT_DELETE: &str = "M.create table Audit { id: i64 @pk @auto, what: String<40>, track: i64 }!;
 M.Track.add_column(deleted_at: DateTime? = null)!;
 let view live_tracks = M.Track.where(.deleted_at.is_null()).select(.TrackId, .Name, .AlbumId)!;
-M.create trigger hide_track instead of delete on live_tracks {
+let trigger hide_track = M.live_tracks.instead_of_delete().run(old => {
   M.Track.where(.TrackId == old.TrackId).update({ deleted_at: now() })!;
   M.Audit.insert({ what: \"hidden\", track: old.TrackId })!;
-}!;
-M.create trigger rename_track instead of update of (Name) on live_tracks {
+})!;
+let trigger rename_track = M.live_tracks.instead_of_update(.Name).run((old, new) => {
   M.Track.where(.TrackId == old.TrackId).update({ Name: new.Name })!;
-}!;
-M.create trigger keep_tracks before delete on Track when old.TrackId > 0 {
+})!;
+let trigger keep_tracks = M.Track.before_delete().when(old => old.TrackId > 0).run(old => {
   fail(\"tracks are hidden, not deleted\")!;
-}!;
-M.create trigger log_insert after insert on Track {
+})!;
+let trigger log_insert = M.Track.after_insert().run(new => {
   M.Audit.insert({ what: \"added\", track: new.TrackId })!;
-}!;";
+})!;";
 
 #[test]
 fn hiding_rows_instead_of_deleting_them() {
@@ -150,21 +150,21 @@ fn rename(id: i64, name: String<200>) = M.live_tracks.where(.TrackId == id).upda
         ("M.live_tracks.insert({ TrackId: 9001, Name: \"x\", AlbumId: 1 })!;", "E0336"),
         ("M.live_tracks.where(.TrackId == 1).update({ AlbumId: 2 })!;", "E0336"),
         ("M.live_tracks.where(.TrackId == 1).update({ Name: \"x\", AlbumId: 2 })!;", "E0336"),
-        ("M.create trigger hide_track instead of delete on live_tracks { fail(\"x\")!; }!;", "E0346"),
-        ("M.create trigger HIDE_TRACK after delete on Track { fail(\"x\")!; }!;", "E0346"),
+        ("let trigger hide_track = M.live_tracks.instead_of_delete().run(old => { fail(\"x\")!; })!;", "E0346"),
+        ("let trigger HIDE_TRACK = M.Track.after_delete().run(old => { fail(\"x\")!; })!;", "E0346"),
         // SQLite would return the values given to the view, not what the trigger stored
         ("M.live_tracks.where(.TrackId == 1).update({ Name: \"x\" }).returning(.Name)!;", "E0336"),
-        ("M.drop trigger nope!;", "E0201"),
+        ("nope.drop()!;", "E0203"),
     ] {
-        let got: Vec<String> = comp_at(&db, stmt, 1).0.diags.iter().filter(|d| d.severity != Severity::Info).map(|d| d.code_str()).collect();
+        let got: Vec<String> = comp_at(&db, stmt, 1).0.diags.iter().filter(|d| d.severity != Severity::Info && d.code_str() != "unused_db").map(|d| d.code_str()).collect();
         assert_eq!(got, [code], "{stmt}");
     }
     // after dropping the trigger, the view is read-only again, also for exported fns (which are
     // checked against the schema the script leaves)
-    let dropped = "M.drop trigger hide_track!;\nM.live_tracks.where(.TrackId == 1).delete()!;";
+    let dropped = "hide_track.drop()!;\nM.live_tracks.where(.TrackId == 1).delete()!;";
     let got: Vec<String> = comp_at(&db, dropped, 1).0.diags.iter().filter(|d| d.severity != Severity::Info).map(|d| d.code_str()).collect();
     assert_eq!(got, ["E0336"]);
-    let (c, _) = comp_at(&db, "M.drop trigger hide_track!;", 1);
+    let (c, _) = comp_at(&db, "hide_track.drop()!;", 1);
     assert!(c.outputs[0].sql.contains("DROP TRIGGER \"hide_track\";"));
     let _ = std::fs::remove_file(db);
 }
@@ -174,36 +174,52 @@ fn trigger_errors() {
     let view = "let view v = M.Track.where(.TrackId < 10).select(.TrackId, .Name)!;\n";
     for (body, code) in [
         // timing and target
-        ("M.create trigger t before delete on v { fail(\"x\")!; }!;", "E0358"),
-        ("M.create trigger t instead of delete on Track { fail(\"x\")!; }!;", "E0358"),
-        ("M.create trigger t after delete on Nope { fail(\"x\")!; }!;", "E0201"),
+        ("let trigger t = M.v.before_delete().run(old => { fail(\"x\")!; })!;", "E0358"),
+        ("let trigger t = M.Track.instead_of_delete().run(old => { fail(\"x\")!; })!;", "E0358"),
+        ("let trigger t = M.Nope.after_delete().run(old => { fail(\"x\")!; })!;", "E0201"),
         // `old` / `new` exist by event
-        ("M.create trigger t after insert on Track { M.Genre.where(.GenreId == old.TrackId).delete()!; }!;", "E0358"),
-        ("M.create trigger t after delete on Track { M.Genre.where(.GenreId == new.TrackId).delete()!; }!;", "E0358"),
+        ("let trigger t = M.Track.after_insert().run(new => { M.Genre.where(.GenreId == old.TrackId).delete()!; })!;", "E0358"),
+        ("let trigger t = M.Track.after_delete().run(old => { M.Genre.where(.GenreId == new.TrackId).delete()!; })!;", "E0358"),
         // the body
-        ("M.create trigger t after delete on Track { }!;", "E0358"),
-        ("M.create trigger t after delete on Track { M.Genre.where(.GenreId == old.TrackId).select(.Name)!; }!;", "E0358"),
-        ("M.create trigger t after delete on Track { M.Genre.where(.GenreId == old.TrackId).delete().returning(.GenreId)!; }!;", "E0358"),
-        ("M.create trigger t after delete on Track { M.Track.add_index(.Name)!; }!;", "E0349"),
-        ("M.create trigger t after delete on Track { fail(old.Name)!; }!;", "E0358"),
-        ("let g = M.Genre.where(.GenreId > 20).select(.GenreId);\nM.create trigger t after delete on Track { M.Genre.where(.GenreId.in(g.all_rows().select(.GenreId))).delete()!; }!;", "E0358"),
+        ("let trigger t = M.Track.after_delete().run(old => { })!;", "E0358"),
+        ("let trigger t = M.Track.after_delete().run(old => { M.Genre.where(.GenreId == old.TrackId).select(.Name)!; })!;", "E0358"),
+        ("let trigger t = M.Track.after_delete().run(old => { M.Genre.where(.GenreId == old.TrackId).delete().returning(.GenreId)!; })!;", "E0358"),
+        ("let trigger t = M.Track.after_delete().run(old => { M.Track.add_index(.Name)!; })!;", "E0349"),
+        ("let trigger t = M.Track.after_delete().run(old => { fail(old.Name)!; })!;", "E0358"),
+        ("let g = M.Genre.where(.GenreId > 20).select(.GenreId);\nlet trigger t = M.Track.after_delete().run(old => { M.Genre.where(.GenreId.in(g.all_rows().select(.GenreId))).delete()!; })!;", "E0358"),
         // columns and conditions
-        ("M.create trigger t after update of (Nme) on Track { fail(\"x\")!; }!;", "E0202"),
-        ("M.create trigger t after delete on Track when old.Name { fail(\"x\")!; }!;", "E0301"),
-        ("M.create trigger t after delete on Track { M.Genre.where(.GenreId == old.Nope).delete()!; }!;", "E0202"),
+        ("let trigger t = M.Track.after_update(.Nme).run((old, new) => { fail(\"x\")!; })!;", "E0202"),
+        ("let trigger t = M.Track.after_delete().when(old => old.Name).run(old => { fail(\"x\")!; })!;", "E0301"),
+        ("let trigger t = M.Track.after_delete().run(old => { M.Genre.where(.GenreId == old.Nope).delete()!; })!;", "E0202"),
         // the safety rules hold inside a trigger
-        ("M.create trigger t after delete on Track { M.Genre.delete()!; }!;", "E0304"),
+        ("let trigger t = M.Track.after_delete().run(old => { M.Genre.delete()!; })!;", "E0304"),
         // not a value, not in an exported fn
-        ("--- x\nfn f() = M.create trigger t after delete on Track { fail(\"x\")!; }!;", "E0349"),
+        ("--- x\nfn f() = M.Track.where(.TrackId == 1).select(.Name)!;\nfn g() = t;\nlet trigger t = M.Track.after_delete().run(old => { fail(\"x\")!; })!;\nlet trigger t = M.Track.after_insert().run(new => { fail(\"x\")!; })!;", "E0205"),
+        // the rows a trigger gives, by event
+        ("let trigger t = M.Track.after_update().run(new => { fail(\"x\")!; })!;", "E0329"),
+        ("let trigger t = M.Track.after_insert().run((old, new) => { fail(\"x\")!; })!;", "E0329"),
+        ("let trigger t = M.Track.after_update().when(new => new.TrackId > 0).run((old, new) => { fail(\"x\")!; })!;", "E0329"),
+        ("let trigger t = M.Track.after_update().run((r, r) => { fail(\"x\")!; })!;", "E0205"),
+        // a bare name is a view
+        ("let trigger t = Track.after_delete().run(old => { fail(\"x\")!; })!;", "E0201"),
         // a view cannot be upserted
-        ("M.create trigger t instead of insert on v { M.Genre.insert({ GenreId: new.TrackId, Name: new.Name })!; }!;\nv.insert({ TrackId: 1, Name: \"x\" }).on_conflict(.TrackId).ignore()!;", "E0336"),
+        ("let trigger t = M.v.instead_of_insert().run(new => { M.Genre.insert({ GenreId: new.TrackId, Name: new.Name })!; })!;\nv.insert({ TrackId: 1, Name: \"x\" }).on_conflict(.TrackId).ignore()!;", "E0336"),
     ] {
-        let body = if body.contains(" v ") || body.contains("v.insert") { format!("{view}{body}") } else { body.to_string() };
+        let body = if body.contains("M.v.") || body.contains(" v.") || body.contains("v.insert") { format!("{view}{body}") } else { body.to_string() };
         let got = codes(&body);
         assert!(got.contains(&code.to_string()), "expected {code} for:\n{body}\ngot {got:?}");
     }
     // syntax
-    for body in ["M.create trigger t delete on Track { fail(\"x\")!; }!;", "M.create trigger t after select on Track { fail(\"x\")!; }!;", "M.create trigger t after delete Track { fail(\"x\")!; }!;", "M.create trigger t after delete on Track { fail(\"x\"); }!;"] {
+    for body in [
+        "M.create trigger t after delete on Track { fail(\"x\")!; }!;",
+        "M.drop trigger t!;",
+        "let trigger t = M.Track.after_delete().run(old => { fail(\"x\"); })!;",
+        "let trigger t = M.Track.after_delete()!;",
+        "let trigger t = M.Track.after_select().run(old => { fail(\"x\")!; })!;",
+        "let trigger t = M.Track.after_insert(.Name).run(new => { fail(\"x\")!; })!;",
+        "let trigger t = M.Track.after_delete().run(old => { fail(\"x\")!; }).when(old => true)!;",
+        "let trigger t = M.Track.after_delete().run(old => { fail(\"x\")!; });",
+    ] {
         let got = codes(body);
         assert!(got.iter().any(|c| c == "E0101" || c == "E0105"), "{body}: {got:?}");
     }
@@ -213,7 +229,7 @@ fn trigger_errors() {
 fn values_of_the_old_and_new_rows_are_checked() {
     // without trusting the data, `old.Name` is read through its run-time check
     let db = fresh_db();
-    let src = format!("#M = sqlite(\"{}\");\nM.create table Log {{ id: i64 @pk @auto, name: String<200> }}!;\nM.create trigger keep_names after delete on Track {{ M.Log.insert({{ name: old.Name }})!; }}!;\n", db.display());
+    let src = format!("#M = sqlite(\"{}\");\nM.create table Log {{ id: i64 @pk @auto, name: String<200> }}!;\nlet trigger keep_names = M.Track.after_delete().run(old => {{ M.Log.insert({{ name: old.Name }})!; }})!;\n", db.display());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     assert!(c.diags.iter().all(|d| d.severity == Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
     assert!(c.outputs[0].sql.contains("typeof(\"OLD\".\"Name\") = 'text'"), "{}", c.outputs[0].sql);
@@ -254,14 +270,14 @@ M.Book.all_rows().order_by(.id).select(.shelf)!;";
 fn the_new_rows_id_is_not_known_before_the_insert() {
     let tables = "M.create table Item { id: i64 @pk @auto, name: String<20> }!;\nM.create table Lg { id: i64 @pk @auto, n: i64 }!;\n";
     // SQLite reads `NEW.id` as -1 here
-    assert_eq!(codes(&format!("{tables}M.create trigger t before insert on Item {{ M.Lg.insert({{ n: new.id }})!; }}!;")), ["E0358"]);
-    assert_eq!(codes(&format!("{tables}M.create trigger t before insert on Item when new.id > 0 {{ fail(\"x\")!; }}!;")), ["E0358"]);
-    assert_eq!(codes(&format!("{tables}M.create trigger t before insert on Item {{ M.Lg.where(l => M.Lg.where(.n == new.id).exists() && l.n > 0).delete()!; }}!;")), ["E0358"]);
+    assert_eq!(codes(&format!("{tables}let trigger t = M.Item.before_insert().run(new => {{ M.Lg.insert({{ n: new.id }})!; }})!;")), ["E0358"]);
+    assert_eq!(codes(&format!("{tables}let trigger t = M.Item.before_insert().when(new => new.id > 0).run(new => {{ fail(\"x\")!; }})!;")), ["E0358"]);
+    assert_eq!(codes(&format!("{tables}let trigger t = M.Item.before_insert().run(new => {{ M.Lg.where(l => M.Lg.where(.n == new.id).exists() && l.n > 0).delete()!; }})!;")), ["E0358"]);
     // other columns of the new row are known, and after the insert the id is
     let db = fresh_db();
     let body = format!(
-        "{tables}M.create trigger t before insert on Item {{ M.Lg.insert({{ n: new.name.len() }})!; }}!;
-M.create trigger u after insert on Item {{ M.Lg.insert({{ n: new.id }})!; }}!;
+        "{tables}let trigger t = M.Item.before_insert().run(new => {{ M.Lg.insert({{ n: new.name.len() }})!; }})!;
+let trigger u = M.Item.after_insert().run(new => {{ M.Lg.insert({{ n: new.id }})!; }})!;
 M.Item.insert({{ name: \"abc\" }})!;
 M.Lg.all_rows().order_by(.id).select(.n)!;"
     );
@@ -291,20 +307,39 @@ fn triggers_written_by_hand_are_read_exactly() {
     // `UPDATE OF "Gen Id"` is one column, not `Gen` and `Id`
     assert_eq!(got("M.w.where((.Gen ?? 0) == 1).update({ Gen: 7 })!;"), ["E0336"]);
     // their names are taken, whatever the case of the table in their SQL
-    assert_eq!(got("M.create trigger T2 instead of insert on v { M.Genre.insert({ GenreId: new.GenreId ?? 0, Name: new.Name })!; }!;"), ["E0346"]);
-    assert_eq!(got("M.drop trigger t2!;"), Vec::<String>::new());
+    assert_eq!(got("let trigger T2 = M.v.instead_of_insert().run(new => { M.Genre.insert({ GenreId: new.GenreId ?? 0, Name: new.Name })!; })!;"), ["E0346"]);
+    assert_eq!(got("t2.drop()!;"), Vec::<String>::new());
     let _ = std::fs::remove_file(db);
 }
 
 #[test]
 fn what_a_trigger_reads_exists_inside_a_trigger() {
     // a `let` in the condition, like in the body
-    assert_eq!(codes("let small = M.Genre.where(.GenreId < 3).select(.GenreId);\nM.create trigger t after delete on Album when old.AlbumId.in(small.all_rows().select(.GenreId)) { fail(\"x\")!; }!;"), ["E0358"]);
+    assert_eq!(codes("let small = M.Genre.where(.GenreId < 3).select(.GenreId);\nlet trigger t = M.Album.after_delete().when(old => old.AlbumId.in(small.all_rows().select(.GenreId))).run(old => { fail(\"x\")!; })!;"), ["E0358"]);
     // a `let temp` view lives on one connection
-    assert_eq!(codes("let temp tv = M.Genre.where(.GenreId < 3).select(.GenreId)!;\nM.create trigger t after delete on Album { M.Artist.where(.ArtistId.in(tv.all_rows().select(.GenreId))).delete()!; }!;"), ["E0358"]);
+    assert_eq!(codes("let temp tv = M.Genre.where(.GenreId < 3).select(.GenreId)!;\nlet trigger t = M.Album.after_delete().run(old => { M.Artist.where(.ArtistId.in(tv.all_rows().select(.GenreId))).delete()!; })!;"), ["E0358"]);
     // inside a trigger, `OLD` and `NEW` are the rows, so tables of that name cannot be used
-    let got = codes("M.create table OLD { id: i64 @pk }!;\nM.create trigger t after delete on Genre { M.OLD.where(.id == old.GenreId).delete()!; }!;");
+    let got = codes("M.create table OLD { id: i64 @pk }!;\nlet trigger t = M.Genre.after_delete().run(old => { M.OLD.where(.id == old.GenreId).delete()!; })!;");
     assert_eq!(got, ["E0358"]);
     // a trigger may have the name of a table or an index: SQLite keeps those names apart
-    assert_eq!(codes("M.create trigger Genre after delete on Album { fail(\"x\")!; }!;"), Vec::<String>::new());
+    assert_eq!(codes("let trigger Genre = M.Album.after_delete().run(old => { fail(\"x\")!; })!;"), Vec::<String>::new());
+}
+
+#[test]
+fn the_old_trigger_syntax_shows_the_new_one() {
+    let db = fresh_db();
+    let (c, _) = comp_at(&db, "M.create trigger keep before delete on Invoice when old.Total > 0d { fail(\"kept\")!; }!;\nM.drop trigger keep!;", 1);
+    let helps: Vec<String> = c.diags.iter().flat_map(|d| d.helps.iter().map(|h| h.msg.clone())).collect();
+    assert!(helps.iter().any(|h| h == "write `let trigger keep = M.Invoice.before_delete().when(old => …).run(old => { … })!;`"), "{helps:?}");
+    let fix = c.diags.iter().flat_map(|d| d.helps.iter()).find_map(|h| h.suggestion.as_ref()).unwrap();
+    assert_eq!(fix.replacement, "keep.drop()");
+    let _ = std::fs::remove_file(db);
+}
+
+#[test]
+fn a_trigger_on_a_view_may_name_it_alone() {
+    let body = "let view v = M.Track.where(.TrackId < 10).select(.TrackId, .Name)!;
+        let trigger hide = v.instead_of_delete().run(gone => { M.Track.where(.TrackId == gone.TrackId).update({ Name: \"hidden\" })!; })!;
+        v.where(.TrackId == 1).delete()!;";
+    assert!(codes(body).is_empty(), "{:?}", codes(body));
 }

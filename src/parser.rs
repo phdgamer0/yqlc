@@ -257,6 +257,7 @@ impl<'a> Parser<'a> {
                 let life = match self.peek().value.as_str() {
                     "view" if self.peek_at(1).token_type == T::Identifier => LetLife::View,
                     "temp" if self.peek_at(1).token_type == T::Identifier => LetLife::Temp,
+                    "trigger" if self.peek_at(1).token_type == T::Identifier && !rec => LetLife::Trigger,
                     _ => LetLife::Cte,
                 };
                 if life != LetLife::Cte {
@@ -264,7 +265,19 @@ impl<'a> Parser<'a> {
                 }
                 let name = self.ident("a name for the `let`")?;
                 self.expect(T::Assign, "`=`")?;
-                let value = self.expr(0)?;
+                let value = if life == LetLife::Trigger { self.trigger_chain(&name)? } else { self.expr(0)? };
+                if life == LetLife::Trigger {
+                    if !self.eat(T::Bang) {
+                        let at = self.prev_end();
+                        self.err(
+                            Diagnostic::error("E0105", format!("`let trigger {}` creates a trigger, so it must be fired", name.name))
+                                .primary(at..at, "missing `!`")
+                                .suggest("fire it", at..at, "!", Applicability::MachineApplicable),
+                        );
+                    }
+                    self.expect_semi()?;
+                    return Ok(Some(ItemKind::Let { name, value, rec, life }));
+                }
                 if life != LetLife::Cte {
                     // creating a view is a schema change: fired like `create table`
                     if !self.eat(T::Bang) {
@@ -615,13 +628,18 @@ impl<'a> Parser<'a> {
         }
         let next_is = |me: &Self, word: &str| me.at(T::Identifier) && me.peek().value == word;
         if name.name == "create" && next_is(self, "trigger") {
-            return self.create_trigger(recv, name.span.start);
+            return self.old_create_trigger(recv, name.span.start);
         }
         if name.name == "drop" && next_is(self, "trigger") {
             self.bump();
             let trigger = self.ident("the trigger's name")?;
             let span = recv.span.start..trigger.span.end;
-            return Ok(Expr { kind: ExprKind::DropTrigger { db: Box::new(recv), name: trigger }, span });
+            self.err(
+                Diagnostic::error("E0101", "`Db.drop trigger name` is not YQL syntax")
+                    .primary(span.clone(), "SQL-style syntax")
+                    .suggest("a trigger is dropped by its name", span.clone(), format!("{}.drop()", trigger.name), Applicability::MachineApplicable),
+            );
+            return Ok(Expr { kind: ExprKind::Error, span });
         }
         if name.name == "add_column" && self.at(T::Lpar) {
             self.bump();
@@ -678,46 +696,8 @@ impl<'a> Parser<'a> {
         Err(Reported)
     }
 
-    /// `trigger name before|after|instead of insert|update [of (cols)]|delete on Target
-    /// [when cond] { stmt!; … }` after `Db.create`.
-    fn create_trigger(&mut self, db: Expr, start: usize) -> PResult<Expr> {
-        self.bump();
-        let name = self.ident("a name for the trigger")?;
-        let timing = match self.word(&["before", "after", "instead"], "`before`, `after` or `instead of`")?.name.as_str() {
-            "before" => TriggerTiming::Before,
-            "after" => TriggerTiming::After,
-            _ => {
-                self.word(&["of"], "`of` (the timing is `instead of`)")?;
-                TriggerTiming::InsteadOf
-            }
-        };
-        let event = match self.word(&["insert", "update", "delete"], "`insert`, `update` or `delete`")?.name.as_str() {
-            "insert" => TriggerEvent::Insert,
-            "update" => TriggerEvent::Update,
-            _ => TriggerEvent::Delete,
-        };
-        let mut of = Vec::new();
-        if event == TriggerEvent::Update && self.peek().is_name() && self.peek().value == "of" {
-            self.bump();
-            self.expect(T::Lpar, "`(` and the columns, e.g. `update of (Name, Total)`")?;
-            while !self.at(T::Rpar) {
-                of.push(self.any_name("a column name")?);
-                if !self.eat(T::Comma) {
-                    break;
-                }
-            }
-            self.expect(T::Rpar, "`,` or `)`")?;
-        }
-        self.word(&["on"], "`on` and the table or view")?;
-        let target = self.ident("the table or view the trigger is on")?;
-        let head_span = start..target.span.end;
-        let when = if self.peek().is_name() && self.peek().value == "when" {
-            self.bump();
-            Some(self.expr(0)?)
-        }
-        else {
-            None
-        };
+    /// The `{ stmt!; … }` body of a trigger.
+    fn trigger_body(&mut self) -> PResult<Vec<(Expr, Span)>> {
         self.expect(T::LBrace, "`{` and the statements of the trigger")?;
         let mut body = Vec::new();
         while !self.at(T::RBrace) && !self.at(T::Eof) {
@@ -741,8 +721,177 @@ impl<'a> Parser<'a> {
             body.push((expr, bang));
         }
         self.expect(T::RBrace, "`}` closing the trigger")?;
-        let span = db.span.start..self.prev_end();
-        Ok(Expr { kind: ExprKind::CreateTrigger(Box::new(CreateTrigger { db, name, timing, event, of, target, when, body, head_span })), span })
+        Ok(body)
+    }
+
+    /// The rows of a trigger's lambda: `new =>`, `(old, new) =>`.
+    fn trigger_params(&mut self) -> PResult<Vec<Ident>> {
+        let mut params = Vec::new();
+        if self.eat(T::Lpar) {
+            while !self.at(T::Rpar) {
+                params.push(self.ident("a name for a row")?);
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            self.expect(T::Rpar, "`,` or `)`")?;
+        }
+        else {
+            params.push(self.ident("a name for the row, e.g. `new =>`")?);
+        }
+        self.expect(T::FatArrow, "`=>`")?;
+        Ok(params)
+    }
+
+    /// After `let trigger name =`: `Target.<timing>_<event>(cols) [.when(rows => cond)]
+    /// .run(rows => { stmt!; … })`, where Target is `Db.Table` or the name of a `let view`.
+    fn trigger_chain(&mut self, name: &Ident) -> PResult<Expr> {
+        const EVENTS: &[&str] = &["before_insert", "after_insert", "instead_of_insert", "before_update", "after_update", "instead_of_update", "before_delete", "after_delete", "instead_of_delete"];
+        let first = self.ident("the table, e.g. `Music.Track`")?;
+        let start = first.span.start;
+        let mut path = vec![first];
+        let method = loop {
+            self.expect(T::Dot, "`.` and the trigger's timing, e.g. `.after_insert()`")?;
+            let m = self.member_name()?;
+            if EVENTS.contains(&m.name.as_str()) {
+                break m;
+            }
+            if !self.at(T::Dot) {
+                let mut d = Diagnostic::error("E0101", format!("`.{}` is not the timing of a trigger", m.name)).primary(m.span.clone(), "expected e.g. `.after_insert()`");
+                if let Some(sug) = crate::diag::did_you_mean(&m.name, EVENTS.iter().copied()) {
+                    d = d.suggest(format!("did you mean `.{sug}()`?"), m.span.clone(), sug, Applicability::MaybeIncorrect);
+                }
+                self.err(d.note("the timings are `before_`, `after_` and `instead_of_` (on views) with `insert`, `update` and `delete`"));
+                return Err(Reported);
+            }
+            path.push(m);
+        };
+        if path.len() > 2 {
+            self.err(Diagnostic::error("E0101", "a trigger is on a table, `Db.Table`, or a view").primary(path[0].span.start..path[path.len() - 1].span.end, "too many names"));
+            return Err(Reported);
+        }
+        let (timing, event) = method.name.split_once('_').expect("every event name has a `_`");
+        let (timing, event) = match (timing, event) {
+            ("before", e) => (TriggerTiming::Before, e),
+            ("after", e) => (TriggerTiming::After, e),
+            (_, e) => (TriggerTiming::InsteadOf, e.trim_start_matches("of_")),
+        };
+        let event = match event {
+            "insert" => TriggerEvent::Insert,
+            "update" => TriggerEvent::Update,
+            _ => TriggerEvent::Delete,
+        };
+        // `after_update(.Name, .Composer)`: only updates that set one of them
+        self.expect(T::Lpar, "`(`")?;
+        let mut of = Vec::new();
+        while !self.at(T::Rpar) {
+            let e = self.expr(0)?;
+            let ExprKind::Column(id) = e.kind else {
+                self.err(Diagnostic::error("E0101", "expected a column such as `.Name`").primary(e.span, "not a column"));
+                return Err(Reported);
+            };
+            of.push(id);
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::Rpar, "`,` or `)`")?;
+        let head_span = start..self.prev_end();
+        if !of.is_empty() && event != TriggerEvent::Update {
+            self.err(Diagnostic::error("E0101", format!("`.{}()` takes no columns", method.name)).primary(of[0].span.start..of[of.len() - 1].span.end, "only an update sets some columns").help("list columns on `.after_update(.Name)`, `.before_update(…)` or `.instead_of_update(…)`"));
+            return Err(Reported);
+        }
+        let mut when = None;
+        let mut body = None;
+        while self.at(T::Dot) {
+            self.bump();
+            let m = self.member_name()?;
+            match m.name.as_str() {
+                "when" if when.is_none() && body.is_none() => {
+                    self.expect(T::Lpar, "`(`")?;
+                    let params = self.trigger_params()?;
+                    let cond = self.expr(0)?;
+                    self.expect(T::Rpar, "`)`")?;
+                    when = Some((params, cond));
+                }
+                "run" if body.is_none() => {
+                    self.expect(T::Lpar, "`(`")?;
+                    let params = self.trigger_params()?;
+                    let stmts = self.trigger_body()?;
+                    self.expect(T::Rpar, "`)`")?;
+                    body = Some((params, stmts));
+                }
+                _ => {
+                    let what = if body.is_some() { "`.run(...)` ends a trigger" } else { "a trigger takes `.when(...)` and then `.run(...)`" };
+                    self.err(Diagnostic::error("E0101", format!("`.{}` cannot be used here", m.name)).primary(m.span.clone(), "unexpected").note(what));
+                    return Err(Reported);
+                }
+            }
+        }
+        let Some((params, body)) = body else {
+            let at = self.prev_end();
+            self.err(Diagnostic::error("E0101", "a trigger needs `.run(row => { … })`").primary(at..at, "the statements it runs are missing").help("e.g. `.run(new => { Db.Log.insert({ … })!; })`"));
+            return Err(Reported);
+        };
+        let (db, target) = if path.len() == 2 {
+            let d = path.remove(0);
+            (Some(Expr { span: d.span.clone(), kind: ExprKind::Name(d) }), path.remove(0))
+        }
+        else {
+            (None, path.remove(0))
+        };
+        let span = start..self.prev_end();
+        Ok(Expr { kind: ExprKind::CreateTrigger(Box::new(CreateTrigger { db, name: name.clone(), timing, event, of, target, when, params, body, head_span })), span })
+    }
+
+    /// The SQL-like form of earlier versions, `Db.create trigger name … on T { … }`: parsed so the
+    /// rest of the file is checked, and reported with the chained form.
+    fn old_create_trigger(&mut self, db: Expr, start: usize) -> PResult<Expr> {
+        self.bump();
+        let name = self.ident("a name for the trigger")?;
+        let timing = self.word(&["before", "after", "instead"], "`before`, `after` or `instead of`")?.name;
+        if timing == "instead" {
+            self.word(&["of"], "`of` (the timing is `instead of`)")?;
+        }
+        let event = self.word(&["insert", "update", "delete"], "`insert`, `update` or `delete`")?.name;
+        let mut of = Vec::new();
+        if event == "update" && self.peek().is_name() && self.peek().value == "of" {
+            self.bump();
+            self.expect(T::Lpar, "`(`")?;
+            while !self.at(T::Rpar) {
+                of.push(format!(".{}", self.any_name("a column name")?.name));
+                if !self.eat(T::Comma) {
+                    break;
+                }
+            }
+            self.expect(T::Rpar, "`,` or `)`")?;
+        }
+        self.word(&["on"], "`on` and the table or view")?;
+        let target = self.ident("the table or view the trigger is on")?;
+        let head = start..target.span.end;
+        let has_when = self.peek().is_name() && self.peek().value == "when";
+        if has_when {
+            self.bump();
+            self.expr(0)?;
+        }
+        self.trigger_body()?;
+        let rows = match event.as_str() {
+            "insert" => "new",
+            "delete" => "old",
+            _ => "(old, new)",
+        };
+        let timing = if timing == "instead" { "instead_of".to_string() } else { timing };
+        let db_name = match &db.kind {
+            ExprKind::Name(d) => d.name.clone(),
+            _ => "Db".to_string(),
+        };
+        let when = if has_when { format!(".when({rows} => …)") } else { String::new() };
+        self.err(
+            Diagnostic::error("E0101", "`Db.create trigger …` is not YQL syntax")
+                .primary(head, "SQL-style syntax")
+                .help(format!("write `let trigger {} = {db_name}.{}.{timing}_{event}({}){when}.run({rows} => {{ … }})!;`", name.name, target.name, of.join(", "))),
+        );
+        Ok(Expr { kind: ExprKind::Error, span: db.span.start..self.prev_end() })
     }
 
     /// `name: T @attr… = default`

@@ -439,7 +439,7 @@ pub enum Ddl {
     DropTrigger { name: String, table: String },
 }
 
-/// `Db.create trigger …` (docs/SPEC.md §28).
+/// `let trigger name = Db.T.after_insert().run(…)!;` (docs/SPEC.md §28).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriggerSpec {
     pub name: String,
