@@ -3346,6 +3346,12 @@ until no such fix is left. It lists what it changed, then prints the diagnostics
 Suggestions marked *maybe incorrect* are never applied. With `--dry-run` it prints the changes as
 a line diff and leaves the file alone.
 
+Among the lints, `mixed_logic` (parentheses around the `&&` group) and `order_by_in_subquery`
+(removing an ordering that SQL does not keep) are applied, because they cannot change a result.
+`useless_outer_join` (`.join` instead), `unused_join` (remove the join) and `float_money`
+(`Decimal`) only offer their rewrite, as a quick fix in the editor: they change types or may
+change rows, so you decide.
+
 `yqlc connect sqlite app.db -o app.yql` starts a program for an existing database. It writes the
 `#App = sqlite("…")` directive, with the path made relative to the new file, one example query,
 and at the bottom a comment that lists every table with its YQL column types:

@@ -356,7 +356,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             ok = false;
         }
         if ty.base == Base::F64 {
-            self.lint_float_money(&def.name.name, def.name.span.clone(), "the column holds");
+            self.lint_float_money(&def.name.name, def.name.span.clone(), "the column holds", Some(def.ty.span.clone()));
         }
         let mut spec = ColumnSpec { name: def.name.name.clone(), ty: ty.clone(), pk: false, auto: false, unique: false, default: None, refs: None };
         let mut seen: Vec<&str> = Vec::new();

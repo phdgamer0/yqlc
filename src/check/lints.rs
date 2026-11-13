@@ -3,7 +3,7 @@
 use super::query::{QState, ValueRows, value_rows};
 use super::{Checker, Source};
 use crate::ast::{BinOp, Expr, ExprKind, Item, ItemKind};
-use crate::diag::{Diagnostic, Lint, Span};
+use crate::diag::{Applicability, Diagnostic, Lint, Span};
 use crate::ir::{JoinKind, Select, Stmt, StrMatch, TExpr, TKind};
 use crate::schema::Table;
 use crate::types::Base;
@@ -193,6 +193,12 @@ impl<'p> Checker<'p, '_> {
         self.null_rejecting_filters(q, p);
     }
 
+    /// The name of the method in a call span `.name(…)`, if it is written right after the dot.
+    fn method_name(&self, call: &Span, name: &str) -> Option<Span> {
+        let sp = call.start + 1..call.start + 1 + name.len();
+        (self.text(&sp) == name).then_some(sp)
+    }
+
     /// A filter that drops the rows an outer join added: the join is an inner join.
     fn null_rejecting_filters(&mut self, q: &QState, p: &TExpr) {
         for c in crate::optimizer::conjuncts(p) {
@@ -208,13 +214,21 @@ impl<'p> Checker<'p, '_> {
             let Some((_, (kind, _, span))) = made else { continue };
             let name = &q.sources[i].name;
             let inner = if *kind == JoinKind::Full { "a one-sided outer join" } else { "an inner join" };
-            self.emit(
-                Diagnostic::lint(Lint::UselessOuterJoin, format!("this filter drops every row where `{name}` has no match"))
-                    .primary(c.span.clone(), format!("`{name}.{col}` must not be NULL"))
-                    .secondary(span.clone(), "these rows are added by this outer join")
-                    .note(format!("so the outer join is {inner}"))
-                    .help("use `.join(...)`, which says so and makes the columns non-nullable; or, to keep the rows without a match, test for NULL with `.is_null()`"),
-            );
+            let mut d = Diagnostic::lint(Lint::UselessOuterJoin, format!("this filter drops every row where `{name}` has no match"))
+                .primary(c.span.clone(), format!("`{name}.{col}` must not be NULL"))
+                .secondary(span.clone(), "these rows are added by this outer join")
+                .note(format!("so the outer join is {inner}"));
+            let verb = match kind {
+                JoinKind::Left => Some("left_join"),
+                JoinKind::Right => Some("right_join"),
+                _ => None,
+            };
+            // the columns become non-nullable, so code that handles their NULLs must follow
+            d = match verb.and_then(|v| self.method_name(span, v)) {
+                Some(at) => d.suggest("use `.join(...)`, which says so and makes the columns non-nullable", at, "join", Applicability::MaybeIncorrect),
+                None => d.help("use `.join(...)`, which says so and makes the columns non-nullable"),
+            };
+            self.emit(d.help("or, to keep the rows without a match, test for NULL with `.is_null()`"));
         }
     }
 
@@ -254,13 +268,15 @@ impl<'p> Checker<'p, '_> {
         };
         if let Some((why, from, to)) = found {
             let verb = if kind == JoinKind::Left { "left_join" } else { "right_join" };
-            self.emit(
-                Diagnostic::lint(Lint::UselessOuterJoin, format!("every `{from}` row has a matching `{to}`, so this `.{verb}(...)` adds no row"))
-                    .primary(call.clone(), "same rows as `.join(...)`")
-                    .note(why)
-                    .note("this holds while the foreign key holds; SQLite enforces foreign keys only with `PRAGMA foreign_keys = ON`")
-                    .help(format!("use `.join(...)`: the columns of `{to}` are then not nullable")),
-            );
+            let d = Diagnostic::lint(Lint::UselessOuterJoin, format!("every `{from}` row has a matching `{to}`, so this `.{verb}(...)` adds no row"))
+                .primary(call.clone(), "same rows as `.join(...)`")
+                .note(why)
+                .note("this holds while the foreign key holds; SQLite enforces foreign keys only with `PRAGMA foreign_keys = ON`");
+            let msg = format!("use `.join(...)`: the columns of `{to}` are then not nullable");
+            self.emit(match self.method_name(call, verb) {
+                Some(at) => d.suggest(msg, at, "join", Applicability::MaybeIncorrect),
+                None => d.help(msg),
+            });
         }
     }
 
@@ -297,7 +313,8 @@ impl<'p> Checker<'p, '_> {
                 Diagnostic::lint(Lint::UnusedJoin, format!("nothing reads `{name}`"))
                     .primary(span.clone(), "joined here, but no column of it is used")
                     .note(what)
-                    .help("remove the join; to keep only the rows that have a match, use `.where(x => T.where(...).exists())`"),
+                    .suggest("remove the join", span.clone(), "", Applicability::MaybeIncorrect)
+                    .help("to keep only the rows that have a match, use `.where(x => T.where(...).exists())`"),
             );
         }
     }
@@ -481,8 +498,8 @@ impl<'p> Checker<'p, '_> {
             self.emit(
                 Diagnostic::lint(Lint::OrderByInSubquery, format!("the order of {what} is not kept"))
                     .primary(span.clone(), "this ordering has no effect")
-                    .note("SQL does not keep the order of rows read from a subquery or a CTE")
-                    .help("remove it, and order the query that returns the rows"),
+                    .note("SQL does not keep the order of rows read from a subquery or a CTE; order the query that returns the rows")
+                    .suggest("remove it", span.clone(), "", Applicability::MachineApplicable),
             );
         }
     }
@@ -588,13 +605,14 @@ impl<'p> Checker<'p, '_> {
     }
 
     /// `f64` for something named like money.
-    pub(super) fn lint_float_money(&mut self, name: &str, span: Span, what: &str) {
+    /// `ty`: where the type `f64` is written, when it can simply be changed.
+    pub(super) fn lint_float_money(&mut self, name: &str, span: Span, what: &str, ty: Option<Span>) {
         if money_name(name) {
-            self.emit(
-                Diagnostic::lint(Lint::FloatMoney, format!("`{name}` looks like money, but {what} `f64`"))
-                    .primary(span, "binary floating point cannot represent most cents exactly")
-                    .help("use `Decimal`"),
-            );
+            let d = Diagnostic::lint(Lint::FloatMoney, format!("`{name}` looks like money, but {what} `f64`")).primary(span, "binary floating point cannot represent most cents exactly");
+            self.emit(match ty {
+                Some(t) => d.suggest("use `Decimal`", t, "Decimal", Applicability::MaybeIncorrect),
+                None => d.help("use `Decimal`"),
+            });
         }
     }
 
@@ -603,7 +621,7 @@ impl<'p> Checker<'p, '_> {
         if let TKind::Cast { expr, to: Base::F64 } = &cast.kind
             && let TKind::Column { name, .. } = &expr.unguarded().kind
         {
-            self.lint_float_money(name, cast.span.clone(), "it is converted to");
+            self.lint_float_money(name, cast.span.clone(), "it is converted to", None);
         }
     }
 
@@ -697,11 +715,12 @@ impl<'p> Checker<'p, '_> {
                 let other = if *op == BinOp::And { BinOp::Or } else { BinOp::And };
                 let mixed = |x: &Expr| matches!(&x.kind, ExprKind::Binary { op, .. } if *op == other);
                 if mixed(lhs) || mixed(rhs) {
-                    self.emit(
-                        Diagnostic::lint(Lint::MixedLogic, "`&&` and `||` mixed without parentheses")
-                            .primary(e.span.clone(), "`&&` binds tighter than `||` here")
-                            .help("add parentheses to show the grouping"),
-                    );
+                    let mut d = Diagnostic::lint(Lint::MixedLogic, "`&&` and `||` mixed without parentheses").primary(e.span.clone(), "`&&` binds tighter than `||` here");
+                    // parentheses around what already binds tighter keep the meaning
+                    for x in [lhs, rhs].into_iter().filter(|x| mixed(x)) {
+                        d = d.suggest("add parentheses to show the grouping", x.span.clone(), format!("({})", self.text(&x.span)), Applicability::MachineApplicable);
+                    }
+                    self.emit(d);
                 }
                 self.walk_syntax(lhs, in_where, true);
                 self.walk_syntax(rhs, in_where, true);
