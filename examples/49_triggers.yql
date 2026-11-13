@@ -12,28 +12,30 @@ Music.Track.add_column(deleted_at: DateTime? = null)!;
 let view live_tracks = Music.Track.where(.deleted_at.is_null()).select(.TrackId, .Name, .AlbumId)!;
 
 -- deleting from the view hides the track and logs it; `old` is the row being deleted
-Music.create trigger hide_track instead of delete on live_tracks {
+let trigger hide_track = live_tracks.instead_of_delete().run(old => {
   Music.Track.where(.TrackId == old.TrackId).update({ deleted_at: now() })!;
   Music.TrackLog.insert({ what: "hidden", track: old.TrackId })!;
-}!;
+})!;
 
 -- only the name can be changed through the view; `new` is the row after the update
-Music.create trigger rename_track instead of update of (Name) on live_tracks {
+let trigger rename_track = live_tracks.instead_of_update(.Name).run((old, new) => {
   Music.Track.where(.TrackId == old.TrackId).update({ Name: new.Name })!;
-}!;
+})!;
 
 -- a real delete on the table is refused, whoever runs it
-Music.create trigger keep_tracks before delete on Track {
+let trigger keep_tracks = Music.Track.before_delete().run(old => {
   fail("tracks are hidden, not deleted")!;
-}!;
+})!;
 
 -- `after` triggers on the table log what happened; `when` narrows the rows
-Music.create trigger log_new_track after insert on Track {
+let trigger log_new_track = Music.Track.after_insert().run(new => {
   Music.TrackLog.insert({ what: "added", track: new.TrackId })!;
-}!;
-Music.create trigger log_price after update of (UnitPrice) on Track when new.UnitPrice > old.UnitPrice {
-  Music.TrackLog.insert({ what: "price raised", track: new.TrackId })!;
-}!;
+})!;
+let trigger log_price = Music.Track.after_update(.UnitPrice)
+  .when((old, new) => new.UnitPrice > old.UnitPrice)
+  .run((old, new) => {
+    Music.TrackLog.insert({ what: "price raised", track: new.TrackId })!;
+  })!;
 
 -- writes through the view
 live_tracks.where(.TrackId == 2).delete()!;
@@ -47,4 +49,4 @@ Music.TrackLog.all_rows().order_by(.id).select(.what, .track)!;
 fn hide(id: i64) = Music.live_tracks.where(.TrackId == id).delete()!;
 
 -- a trigger that is no longer wanted
-Music.drop trigger log_price!;
+log_price.drop()!;

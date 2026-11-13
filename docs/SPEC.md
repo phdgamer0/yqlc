@@ -1588,20 +1588,36 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 
 ## 28. Triggers and writable views
 
-**Syntax.** A trigger is a schema change of the script, fired like `create table`:
+**Syntax.** A trigger is built like a query, from its table, and named by `let trigger`. Like
+`let view`, it is a schema change of the script and is fired:
 
 ```
-Db.create trigger name before|after|instead of insert|update [of (col, …)]|delete on Target
-    [when condition] {
-  statement!;
-  …
-}!;
+let trigger name = Target.<timing>_<event>([.col, …])
+    [.when(rows => condition)]
+    .run(rows => {
+        statement!;
+        …
+    })!;
 
-Db.drop trigger name!;
+name.drop()!;
 ```
 
-`trigger`, `before`, `after`, `instead`, `of`, `on` and `when` are words only in this position; they
-stay usable as names elsewhere.
+- **Target** is `Db.Table` (or `Db.View`), or the name of a view alone (`live_tracks`), whose
+  database is the one that has a view of that name (E0201 if none, E0203 if several).
+- **Timing and event** are one method: `before_insert`, `after_insert`, `instead_of_insert`, and
+  the same with `update` and `delete`. Only the update ones take columns,
+  `.after_update(.Name, .Composer)` (SQL `UPDATE OF`); columns elsewhere are E0101.
+- **Rows.** `.when(...)` and `.run(...)` take lambdas whose parameters are the rows: one for an
+  insert (the new row) and a delete (the old row), two for an update (`(old, new)`, before and
+  after). The names are free; a wrong count is E0329, the same name twice E0205.
+- `.when(...)` is optional and comes before `.run(...)`, which ends the chain; anything else is
+  E0101. A `let trigger` must be fired (E0105). Its name is one of the file's names (E0205 with
+  an alias, fn, `let` … of the same name).
+- **Dropping.** `name.drop()!;` drops a trigger of the file or of the database (found by name,
+  ignoring letter case; E0203 if several databases have it). A name that is also something else
+  of the file, or the name of a table or view, is not taken as a trigger.
+- The SQL-like form of earlier versions (`Db.create trigger name after insert on T { … }`,
+  `Db.drop trigger name`) is E0101, with the chained form in the help.
 
 - **Target and timing.** `before` and `after` triggers are on tables; `instead of` triggers are on
   views (E0358 otherwise). A `let temp` view cannot have triggers (E0358): they would be temporary
@@ -1609,16 +1625,17 @@ stay usable as names elsewhere.
 - **Name.** Unique among the triggers of the database, ignoring letter case (E0346). A trigger
   may have the name of a table or an index: SQLite keeps those names apart. Names starting with
   `sqlite_` are reserved (E0347).
-- **Rows.** The body and the `when` condition see `old`, the row before the write (update, delete),
-  and `new`, the row after it (insert, update), with the target's columns: `old.TrackId`. Using
-  the one that does not exist for the event is E0358. Their values are read like any column: when
+- **Rows.** The body and the `when` condition see the rows their lambdas name: below, `old` is the
+  row before the write (update, delete) and `new` the row after it (insert, update), with the
+  target's columns: `old.TrackId`. Using
+  a row name for the event that has none (`old` in an insert trigger) is E0358. Their values are read like any column: when
   nothing in the database enforces a column's type, the value is checked at run time (§22), so a
   trigger never copies an invalid value. In SQL they are the tables `"OLD"` and `"NEW"`, so a real
   table named `old` or `new` (in any case) cannot be read or written in a trigger (E0358).
 - **The id of a new row.** In a `before insert` trigger, a rowid column of `new` (an
   `INTEGER PRIMARY KEY`) is E0358: the database chooses it when the row is stored, and SQLite reads
   it as -1 before that. An `after insert` trigger sees it.
-- **`when`** is a `bool` condition; the trigger runs for the rows where it is true. What applies
+- **`.when(...)`** is a `bool` condition; the trigger runs for the rows where it is true. What applies
   to the body's reads applies to it: no `let`, no `let temp` view.
 - **Body.** One or more fired statements, each an insert, update or delete on the trigger's
   database (E0204), under all the usual rules (`.all_rows()`, types, lints). Not allowed (E0358):
@@ -1656,7 +1673,7 @@ SQLite (§20), which also compiles each trigger's body.
 
 **What triggers are not part of.** Row-impact counts (§11) count the rows of the statement itself,
 not what triggers do because of it; creating or dropping a trigger does not make later counts on
-its table unavailable. `drop trigger` loses no data and has no lint.
+its table unavailable. Dropping a trigger loses no data and has no lint.
 
 **SQL.** `CREATE TRIGGER "name" BEFORE DELETE ON "T" FOR EACH ROW [WHEN …] BEGIN stmt; stmt; END;`
 on one line, so tools that split a script at `;` + line break keep it whole.

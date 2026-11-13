@@ -1084,7 +1084,7 @@ impl<'p> Checker<'p, '_> {
                 d.help("write to the underlying table instead")
             }
             else {
-                d.help(format!("write to the underlying table, or say what the write does with `Db.create trigger name instead of {} on {} {{ … }}!;`", event.text(), t.name))
+                d.help(format!("write to the underlying table, or say what the write does with `let trigger name = {}.instead_of_{}().run(…)!;`", t.name, event.text()))
             });
             return false;
         }
@@ -1792,8 +1792,10 @@ impl<'p> Checker<'p, '_> {
         match &expr.kind {
             ExprKind::CreateTable(ct) => return self.create_table(ct),
             ExprKind::CreateTrigger(ct) => return self.create_trigger(ct),
-            ExprKind::DropTrigger { db, name } => return self.drop_trigger(db, name, &expr.span),
             _ => {}
+        }
+        if let Some(name) = self.trigger_drop(expr) {
+            return self.drop_trigger(name, &expr.span);
         }
         let v = self.expr(expr, None);
         let q = match v {
