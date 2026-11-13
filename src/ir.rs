@@ -9,6 +9,9 @@ pub struct TExpr {
     pub kind: TKind,
     pub ty: Ty,
     pub span: Span,
+    /// Integer arithmetic (`+ - *`, negation, `/`, `//`) that the checker proved stays in the
+    /// range of its type, with every step of it (docs/SPEC.md §29): it needs no overflow check.
+    pub fits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +190,7 @@ impl TKind {
 }
 
 /// What a runtime guard checks (docs/SPEC.md §22).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     I32,
     Integer,
@@ -202,6 +205,8 @@ pub enum Check {
     DateTime,
     Uuid,
     Json,
+    /// one of these texts
+    Enum(Vec<String>),
     /// the value is not NULL (a date shifted out of the years 0000-9999)
     NotNull,
 }
@@ -223,6 +228,7 @@ impl Check {
             Base::DateTime => Check::DateTime,
             Base::Uuid => Check::Uuid,
             Base::Json => Check::Json,
+            Base::Enum(m) => Check::Enum(m.clone()),
             Base::Unmappable(_) | Base::Error => return None,
         })
     }
@@ -480,6 +486,8 @@ pub struct TableSpec {
     pub uniques: Vec<Vec<String>>,
     /// `@index(a, b)`: (index name, columns).
     pub indexes: Vec<(String, Vec<String>)>,
+    /// `@check(cond)` after the columns: table CHECK constraints.
+    pub checks: Vec<TExpr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -492,6 +500,8 @@ pub struct ColumnSpec {
     pub unique: bool,
     pub default: Option<DefaultValue>,
     pub refs: Option<ForeignRef>,
+    /// `@check(cond)` on the column: CHECK constraints on its non-NULL values.
+    pub checks: Vec<TExpr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

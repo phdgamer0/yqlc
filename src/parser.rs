@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::diag::{Applicability, Diagnostic};
+use crate::diag::{Applicability, Diagnostic, Span};
 use crate::tokenizer::{DocComment, Token, TokenType as T};
 
 /// Maximum depth of an expression tree (nesting plus operator/method chain length). Later passes
@@ -294,6 +294,15 @@ impl<'a> Parser<'a> {
             T::Type => {
                 self.bump();
                 let name = self.ident("a name for the type")?;
+                if self.peek_at(1).token_type == T::Identifier && self.peek_at(1).value == "enum" {
+                    return match self.enum_members() {
+                        Ok(members) => Ok(Some(ItemKind::EnumDef { name, members })),
+                        Err(Reported) => {
+                            self.recover();
+                            Ok(Some(ItemKind::Unsupported { name: Some(name) }))
+                        }
+                    };
+                }
                 match self.record_fields() {
                     Ok(fields) => Ok(Some(ItemKind::TypeDef { name, fields })),
                     Err(Reported) => {
@@ -1015,6 +1024,24 @@ impl<'a> Parser<'a> {
     }
 
     /// `= { field: T, … };` of a `type` item.
+    /// `= enum("a", "b");`
+    fn enum_members(&mut self) -> PResult<Vec<(String, Span)>> {
+        self.expect(T::Assign, "`=`")?;
+        self.bump();
+        self.expect(T::Lpar, "`(` after `enum`")?;
+        let mut members = Vec::new();
+        while !self.at(T::Rpar) {
+            let m = self.expect(T::String, "a value of the enum, as a string literal")?;
+            members.push((m.value.clone(), m.span.clone()));
+            if !self.eat(T::Comma) {
+                break;
+            }
+        }
+        self.expect(T::Rpar, "`,` or `)`")?;
+        self.expect_semi()?;
+        Ok(members)
+    }
+
     fn record_fields(&mut self) -> PResult<Vec<(Ident, TypeExpr)>> {
         self.expect(T::Assign, "`=`")?;
         self.expect(T::LBrace, "`{` starting the record's fields")?;

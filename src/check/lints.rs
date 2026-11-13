@@ -745,7 +745,7 @@ impl<'p> Checker<'p, '_> {
 }
 
 /// The direct subexpressions of `e` (method receivers and arguments included).
-fn expr_children(e: &Expr) -> Vec<&Expr> {
+pub(super) fn expr_children(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
         ExprKind::Member { recv, .. } => vec![recv],
         ExprKind::Method { recv, args, .. } => std::iter::once(&**recv).chain(args.iter().map(|a| &a.expr)).collect(),

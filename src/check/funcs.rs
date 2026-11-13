@@ -344,12 +344,10 @@ impl<'p> Checker<'p, '_> {
                     if !self.not_null(t, &format!("in `{n}`")) {
                         return None;
                     }
-                    if let (Base::Str(a), Base::Str(b)) = (&base, &t.ty.base) {
-                        base = Base::Str(match (a, b) {
-                            (Some(a), Some(b)) => Some(*a.max(b)),
-                            _ => None,
-                        });
-                    }
+                }
+                // text: the enum of every value, or a string as long as the longest
+                if let Some(b) = super::scalar::text_union(&vals.iter().collect::<Vec<_>>()) {
+                    base = b;
                 }
                 let func = if n == "greatest" { Func::Greatest } else { Func::Least };
                 Some(texpr(TKind::Func { func, args: vals }, Ty::new(base), sp))
@@ -646,11 +644,8 @@ impl<'p> Checker<'p, '_> {
                         );
                         return None;
                     }
-                    if let (Base::Str(a), Base::Str(b)) = (&ty.base, &d.ty.base) {
-                        ty.base = Base::Str(match (a, b) {
-                            (Some(a), Some(b)) => Some(*a.max(b)),
-                            _ => None,
-                        });
+                    if let Some(b) = super::scalar::text_union(&[&out[0], &d]) {
+                        ty.base = b;
                     }
                     ty.nullable |= d.ty.nullable;
                     out.push(d);

@@ -3,7 +3,7 @@ use crate::types::{Base, Ty, map_sqlite_type};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Column {
     pub name: String,
     pub ty: Ty,
@@ -26,6 +26,8 @@ pub struct Column {
     pub type_checked: bool,
     /// The declared collation (`BINARY`, `NOCASE`, `RTRIM` …), upper case.
     pub collation: String,
+    /// The integers a CHECK constraint allows in this column (when it is not NULL).
+    pub range: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +68,10 @@ pub struct Table {
     pub sql_name: Option<String>,
     /// The triggers on the table or view, in creation order.
     pub triggers: Vec<Trigger>,
+    /// The table's CHECK constraints, as far as the compiler reads them (docs/SPEC.md §29).
+    pub checks: Vec<crate::facts::CheckRule>,
+    /// A constraint of the table has its own `ON CONFLICT` clause (`UNIQUE ON CONFLICT REPLACE`).
+    pub conflict_clause: bool,
 }
 
 /// A trigger, as far as the compiler needs it: its name (trigger names share the database's
@@ -476,6 +482,8 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
         }
         let strict = conn.query_row("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'", [&name], |r| r.get::<_, bool>(0)).unwrap_or(false);
         let mut has_collate = false;
+        let mut checks = Vec::new();
+        let mut conflict_clause = false;
         if !is_view {
             let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
             if let Some(sql) = sql {
@@ -488,10 +496,13 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 }
                 let (flat, in_str) = flatten_sql(&sql);
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
+                conflict_clause = flat.match_indices("onconflict").any(|(i, _)| !in_str[i]);
+                checks = crate::facts::parse_checks(&sql, &columns);
+                crate::facts::apply(&mut columns, &checks);
             }
         }
         let triggers = triggers_of(conn, &name)?;
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers, checks, conflict_clause });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
@@ -542,7 +553,7 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
             let generated = hidden == 2 || hidden == 3;
             // `NOT NULL DEFAULT NULL` has a default in name only: inserting it fails
             let has_default = has_default && !(notnull && dflt_is_null);
-            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false, collation: "BINARY".into() });
+            columns.push(Column { name: cname, ty: Ty { base: map_sqlite_type(&decl), nullable: !notnull }, decl, pk, has_default, generated, rowid_alias: false, format_checked: false, length_checked: false, type_checked: false, collation: "BINARY".into(), range: None });
         }
     }
     Ok((columns, pk_count))

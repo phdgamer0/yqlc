@@ -103,9 +103,25 @@ impl<'p> Checker<'p, '_> {
             TriggerEvent::Delete => &[("old", OLD)],
             TriggerEvent::Update => &[("old", OLD), ("new", NEW)],
         };
+        // before the row is stored (and in place of storing it), SQLite has checked none of the
+        // table's constraints on `new`: its values are checked at run time, and no CHECK range applies
+        let unchecked_new = ct.timing != TriggerTiming::After;
         for (name, alias) in visible {
             row.lambda.push((name.to_string(), row.sources.len()));
-            row.sources.push(Source { name: name.to_string(), alias: alias.to_string(), table: target.clone(), nullable: false });
+            let table = if *name == "new" && unchecked_new {
+                let mut t = (*target).clone();
+                for c in &mut t.columns {
+                    c.type_checked = false;
+                    c.format_checked = false;
+                    c.length_checked = false;
+                    c.range = None;
+                }
+                Rc::new(t)
+            }
+            else {
+                target.clone()
+            };
+            row.sources.push(Source { name: name.to_string(), alias: alias.to_string(), table, nullable: false });
         }
         let saved_visible = std::mem::replace(&mut self.outer_visible, self.outer.len());
         self.outer.push(row);

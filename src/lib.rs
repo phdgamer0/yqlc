@@ -5,6 +5,7 @@ pub mod cli;
 pub mod decimal;
 pub mod diag;
 pub mod explain;
+pub mod facts;
 pub mod fix;
 pub mod ide;
 pub mod ir;
@@ -254,7 +255,7 @@ impl Importer<'_> {
                             *conn = mdir.join(&*conn).display().to_string();
                         }
                     }
-                    ast::ItemKind::Alias { .. } | ast::ItemKind::Fn(_) | ast::ItemKind::TypeDef { .. } | ast::ItemKind::Unsupported { .. } => {}
+                    ast::ItemKind::Alias { .. } | ast::ItemKind::Fn(_) | ast::ItemKind::TypeDef { .. } | ast::ItemKind::EnumDef { .. } | ast::ItemKind::Unsupported { .. } => {}
                     ast::ItemKind::Let { life: ast::LetLife::Cte, .. } => {}
                     _ => {
                         self.diags.push(
@@ -393,7 +394,11 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
                         };
                         sql.push_str(&format!("\n-- name: {} :{kind}\n", e.name));
                         if !e.params.is_empty() {
-                            let ps: Vec<String> = e.params.iter().enumerate().map(|(i, p)| format!("?{} {} {}", i + 1, p.name, p.ty)).collect();
+                            // an enum's values are in the manifest: the line stays split by `, ` and spaces
+                            let ps: Vec<String> = e.params.iter().enumerate().map(|(i, p)| {
+                                let ty = if p.ty.base.members().is_some() { format!("enum{}", if p.ty.nullable { "?" } else { "" }) } else { p.ty.to_string() };
+                                format!("?{} {} {ty}", i + 1, p.name)
+                            }).collect();
                             sql.push_str(&format!("-- params: {}\n", ps.join(", ")));
                         }
                         sql.push_str(&format!("{text}\n"));
@@ -459,7 +464,13 @@ fn ty_json(ty: &types::Ty) -> String {
         types::Base::Str(Some(n)) => n.to_string(),
         _ => "null".to_string(),
     };
-    format!("\"type\":{},\"nullable\":{},\"max_len\":{max_len}", json_str(&base), ty.nullable)
+    // an enum's values, which the application may bind
+    let values = match ty.base.members() {
+        Some(m) => format!(",\"values\":[{}]", m.iter().map(|v| json_str(v)).collect::<Vec<_>>().join(",")),
+        None => String::new(),
+    };
+    let base = if ty.base.members().is_some() { "enum".to_string() } else { base };
+    format!("\"type\":{},\"nullable\":{},\"max_len\":{max_len}{values}", json_str(&base), ty.nullable)
 }
 
 fn manifest_query(e: &ir::Export, kind: &str, sql: &str, result: &[ir::OutCol]) -> String {
