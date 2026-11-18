@@ -5,20 +5,20 @@
 
 -- create a genre and move a track into it
 Music.tx {
-  Music.Genre.insert({ GenreId: 40, Name: "New Wave" })!;
-  Music.Track.where(.TrackId == 1).update({ GenreId: 40 })!;
+    Music.Genre.insert({ GenreId: 40, Name: "New Wave" })!;
+    Music.Track.where(.TrackId == 1).update({ GenreId: 40 })!;
 }
 
 -- retire a genre: detach its tracks, then delete it
 Music.tx {
-  Music.Track.where((.GenreId ?? 0) == 25).update({ GenreId: null })!;
-  Music.Genre.where(.GenreId == 25).delete().returning(.GenreId, .Name)!;
+    Music.Track.where((.GenreId ?? 0) == 25).update({ GenreId: null })!;
+    Music.Genre.where(.GenreId == 25).delete().returning(.GenreId, .Name)!;
 }
 
 -- move an invoice line to another invoice and keep both totals consistent
 #allow(inexact_decimal, "totals have two decimals; SQLite's float arithmetic is exact enough here")
 Music.tx {
-  Music.InvoiceLine.where(.InvoiceLineId == 2).update({ InvoiceId: 2 })!;
-  Music.Invoice.where(.InvoiceId == 1).update({ Total: .Total - 0.99d })!;
-  Music.Invoice.where(.InvoiceId == 2).update({ Total: .Total + 0.99d })!;
+    Music.InvoiceLine.where(.InvoiceLineId == 2).update({ InvoiceId: 2 })!;
+    Music.Invoice.where(.InvoiceId == 1).update({ Total: .Total - 0.99d })!;
+    Music.Invoice.where(.InvoiceId == 2).update({ Total: .Total + 0.99d })!;
 }

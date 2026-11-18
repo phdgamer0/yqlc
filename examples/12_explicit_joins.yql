@@ -5,21 +5,26 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- every employee with their manager (a self-join needs a lambda to tell the copies apart)
-Music.Employee.all_rows()
-  .left_join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId)
-  .order_by((e, m) => e.EmployeeId)
-  .select((e, m) => (e.FirstName, e.LastName, (m.LastName ?? "(nobody)") as boss))!;
+Music.Employee
+    .all_rows()
+    .left_join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId)
+    .order_by((e, m) => e.EmployeeId)
+    .select((e, m) => (e.FirstName, e.LastName, (m.LastName ?? "(nobody)") as boss))!;
 
 -- colleagues: same manager and same title, but not the same person
 Music.Employee
-  .join(Music.Employee, (e, c) => e.ReportsTo == c.ReportsTo && e.Title == c.Title)
-  .where((e, c) => e.EmployeeId < c.EmployeeId)
-  .select((e, c) => (e.LastName, c.LastName as colleague))!;
+    .join(Music.Employee, (e, c) => e.ReportsTo == c.ReportsTo && e.Title == c.Title)
+    .where((e, c) => e.EmployeeId < c.EmployeeId)
+    .select((e, c) => (e.LastName, c.LastName as colleague))!;
 
 -- tracks with their genre, keeping tracks without one
-Music.Track.left_join(Music.Genre).where(.Track.TrackId < 20).select(.Track.Name, (.Genre.Name ?? "unknown") as genre)!;
+Music.Track
+    .left_join(Music.Genre)
+    .where(.Track.TrackId < 20)
+    .select(.Track.Name, (.Genre.Name ?? "unknown") as genre)!;
 
 -- customers handled by an employee from the same city (explicit, non-FK condition)
-Music.Customer.all_rows()
-  .join(Music.Employee, (c, e) => c.City == e.City)
-  .select((c, e) => (c.FirstName, c.LastName, e.LastName as employee, (c.City ?? "") as city))!;
+Music.Customer
+    .all_rows()
+    .join(Music.Employee, (c, e) => c.City == e.City)
+    .select((c, e) => (c.FirstName, c.LastName, e.LastName as employee, (c.City ?? "") as city))!;

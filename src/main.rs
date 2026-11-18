@@ -229,7 +229,8 @@ fn fmt(args: &cli::FmtArgs) -> ExitCode {
                 continue;
             }
             if args.check {
-                println!("would reformat {}", file.display());
+                // what would change, as a line diff
+                println!("would reformat {}:\n{}", file.display(), yqlc::fix::diff(&src, &out));
                 unformatted = true;
             }
             else if let Err(e) = std::fs::write(&file, out) {

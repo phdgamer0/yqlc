@@ -5,7 +5,9 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- change two columns of one track
-Music.Track.where(.TrackId == 5).update({ Name: "Princess of the Dawn (Remastered)", Milliseconds: .Milliseconds + 1000 })!;
+Music.Track
+    .where(.TrackId == 5)
+    .update({ Name: "Princess of the Dawn (Remastered)", Milliseconds: .Milliseconds + 1000 })!;
 
 -- the new name could exceed 200 characters, so it is cut explicitly
 Music.Track.where(.TrackId == 6).update({ Name: (.Name ++ " (live)").truncate(200) })!;

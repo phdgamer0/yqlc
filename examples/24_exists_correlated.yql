@@ -6,16 +6,26 @@
 
 -- albums that have a track longer than ten minutes
 Music.Album
-  .where(a => Music.Track.where(t => (t.AlbumId ?? 0) == a.AlbumId && t.Milliseconds > 600000).exists())
-  .select(.Title)!;
+    .where(a => Music.Track
+        .where(t => (t.AlbumId ?? 0) == a.AlbumId && t.Milliseconds > 600000)
+        .exists())
+    .select(.Title)!;
 
 -- artists without any album
-Music.Artist.where(ar => !Music.Album.where(.ArtistId == ar.ArtistId).exists()).order_by(.ArtistId).limit(10).select(.ArtistId, .Name)!;
+Music.Artist
+    .where(ar => !Music.Album.where(.ArtistId == ar.ArtistId).exists())
+    .order_by(.ArtistId)
+    .limit(10)
+    .select(.ArtistId, .Name)!;
 
 -- employees who manage somebody (the same table at two levels)
-Music.Employee.where(m => Music.Employee.where(e => (e.ReportsTo ?? 0) == m.EmployeeId).exists()).select(.FirstName, .LastName, .Title)!;
+Music.Employee
+    .where(m => Music.Employee.where(e => (e.ReportsTo ?? 0) == m.EmployeeId).exists())
+    .select(.FirstName, .LastName, .Title)!;
 
 -- customers with an invoice over 20, using `.in` with a correlated condition
 Music.Customer
-  .where(c => c.CustomerId.in(Music.Invoice.where(i => i.CustomerId == c.CustomerId && i.Total > 20d).select(.CustomerId)))
-  .select(.FirstName, .LastName)!;
+    .where(c => c.CustomerId.in(Music.Invoice
+        .where(i => i.CustomerId == c.CustomerId && i.Total > 20d)
+        .select(.CustomerId)))
+    .select(.FirstName, .LastName)!;

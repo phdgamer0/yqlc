@@ -7,21 +7,21 @@
 --- Tracks of an album sorted by a column the caller picks: 1 = name, 2 = length, 3 = price,
 --- anything else = track id.
 fn album_tracks_sorted(album: i64, sort: i64) = Music.Track
-  .where((.AlbumId ?? 0) == album)
-  .order_by(
-    match sort { 1 => .Name, _ => "" },
-    match sort { 2 => .Milliseconds, _ => 0 },
-    match sort { 3 => .UnitPrice, _ => 0d },
-    .TrackId
-  )
-  .select(.TrackId, .Name, .Milliseconds, .UnitPrice)!;
+    .where((.AlbumId ?? 0) == album)
+    .order_by(
+        match sort { 1 => .Name, _ => "" },
+        match sort { 2 => .Milliseconds, _ => 0 },
+        match sort { 3 => .UnitPrice, _ => 0d },
+        .TrackId,
+    )
+    .select(.TrackId, .Name, .Milliseconds, .UnitPrice)!;
 
 --- Customers in ascending or descending last-name order.
 fn customers_sorted(descending: bool) = Music.Customer
-  .all_rows()
-  .order_by(
-    (if descending { "" } else { .LastName }).asc(),
-    (if descending { .LastName } else { "" }).desc(),
-    .CustomerId
-  )
-  .select(.CustomerId, .LastName)!;
+    .all_rows()
+    .order_by(
+        (if descending { "" } else { .LastName }).asc(),
+        (if descending { .LastName } else { "" }).desc(),
+        .CustomerId,
+    )
+    .select(.CustomerId, .LastName)!;

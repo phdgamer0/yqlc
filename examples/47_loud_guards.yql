@@ -9,7 +9,13 @@
 #guards loud;
 
 -- customers without an invoice over 20: any invalid Total or CustomerId fails the statement
-Music.Customer.where(c => !Music.Invoice.where((.CustomerId == c.CustomerId) && .Total > 20d).exists()).order_by(.CustomerId).limit(5).select(.CustomerId, .LastName)!;
+Music.Customer
+    .where(c => !Music.Invoice.where((.CustomerId == c.CustomerId) && .Total > 20d).exists())
+    .order_by(.CustomerId)
+    .limit(5)
+    .select(.CustomerId, .LastName)!;
 
 --- How many invoices a customer has; an invalid CustomerId anywhere fails instead of being skipped.
-fn invoice_count(customer: i64) = Music.Invoice.where(.CustomerId == customer).select(count() as invoices)!;
+fn invoice_count(customer: i64) = Music.Invoice
+    .where(.CustomerId == customer)
+    .select(count() as invoices)!;

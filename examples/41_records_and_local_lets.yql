@@ -12,38 +12,48 @@ type TrackRow = { Name: String<200>, album: String<160>, ms: i64 };
 fn long_ones(q: Query<TrackRow>, min_ms: i64) -> Query<TrackRow> = q.where(.ms > min_ms);
 
 -- the argument chooses its rows itself (`.where` or `.all_rows()`), like a `let`
-long_ones(Music.Track.join(Music.Album).where(.Album.ArtistId == 1).select(.Track.Name, .Album.Title as album, .Track.Milliseconds as ms), 360000)
-  .order_by(.ms.desc())
-  .select(.Name, .album)!;
+long_ones(
+    Music.Track
+        .join(Music.Album)
+        .where(.Album.ArtistId == 1)
+        .select(.Track.Name, .Album.Title as album, .Track.Milliseconds as ms),
+    360000,
+)
+    .order_by(.ms.desc())
+    .select(.Name, .album)!;
 
 -- the same template on a different query: column order does not matter, and a `String<6>` fits
 -- the `String<160>` field
-long_ones(Music.Track.where(.TrackId < 100).select(.Milliseconds as ms, .Name, "single" as album), 400000)
-  .order_by(.Name)
-  .select(.Name)!;
+long_ones(
+    Music.Track.where(.TrackId < 100).select(.Milliseconds as ms, .Name, "single" as album),
+    400000,
+)
+    .order_by(.Name)
+    .select(.Name)!;
 
 --- One track with its album, checked against `TrackRow`.
-fn track_row(id: i64) -> TrackRow? = Music.Track.join(Music.Album)
-  .where(.Track.TrackId == id)
-  .select(.Track.Name, .Album.Title as album, .Track.Milliseconds as ms)
-  .first()!;
+fn track_row(id: i64) -> TrackRow? = Music.Track
+    .join(Music.Album)
+    .where(.Track.TrackId == id)
+    .select(.Track.Name, .Album.Title as album, .Track.Milliseconds as ms)
+    .first()!;
 
 --- Albums with at least `n` tracks longer than `min_ms`.
 fn albums_with_long_tracks(min_ms: i64, n: i64) {
-  let long = Music.Track.where(.Milliseconds > min_ms).select(.AlbumId);
-  let per_album = long.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks);
-  Music.Album
-    .join(per_album, (a, p) => a.AlbumId == (p.AlbumId ?? 0))
-    .where(.per_album.tracks >= n)
-    .order_by(.per_album.tracks.desc(), .Album.AlbumId)
-    .select(.Album.Title, .per_album.tracks)!
+    let long = Music.Track.where(.Milliseconds > min_ms).select(.AlbumId);
+    let per_album = long.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks);
+    Music.Album
+        .join(per_album, (a, p) => a.AlbumId == (p.AlbumId ?? 0))
+        .where(.per_album.tracks >= n)
+        .order_by(.per_album.tracks.desc(), .Album.AlbumId)
+        .select(.Album.Title, .per_album.tracks)!
 }
 
 -- a template with a local `let`: each call gets its own CTE (`ids`, then `ids_2`)
 fn tracks_of(albums: Query<Album>) {
-  let ids = albums.select(.AlbumId);
-  Music.Track.where((.AlbumId ?? 0).in(ids.all_rows().select(.AlbumId))).select(.Name)
+    let ids = albums.select(.AlbumId);
+    Music.Track.where((.AlbumId ?? 0).in(ids.all_rows().select(.AlbumId))).select(.Name)
 }
 tracks_of(Music.Album.where(.ArtistId == 1))
-  .union(tracks_of(Music.Album.where(.ArtistId == 2)))
-  .order_by(.Name)!;
+    .union(tracks_of(Music.Album.where(.ArtistId == 2)))
+    .order_by(.Name)!;

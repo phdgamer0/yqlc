@@ -5,7 +5,11 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 #allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
 
-Music.create table TrackLog { id: i64 @pk @auto, what: String<20>, track: i64 }!;
+Music.create table TrackLog {
+    id:    i64 @pk @auto,
+    what:  String<20>,
+    track: i64,
+}!;
 Music.Track.add_column(deleted_at: DateTime? = null)!;
 
 -- the tracks the application sees
@@ -13,29 +17,30 @@ let view live_tracks = Music.Track.where(.deleted_at.is_null()).select(.TrackId,
 
 -- deleting from the view hides the track and logs it; `old` is the row being deleted
 let trigger hide_track = live_tracks.instead_of_delete().run(old => {
-  Music.Track.where(.TrackId == old.TrackId).update({ deleted_at: now() })!;
-  Music.TrackLog.insert({ what: "hidden", track: old.TrackId })!;
+    Music.Track.where(.TrackId == old.TrackId).update({ deleted_at: now() })!;
+    Music.TrackLog.insert({ what: "hidden", track: old.TrackId })!;
 })!;
 
 -- only the name can be changed through the view; `new` is the row after the update
 let trigger rename_track = live_tracks.instead_of_update(.Name).run((old, new) => {
-  Music.Track.where(.TrackId == old.TrackId).update({ Name: new.Name })!;
+    Music.Track.where(.TrackId == old.TrackId).update({ Name: new.Name })!;
 })!;
 
 -- a real delete on the table is refused, whoever runs it
 let trigger keep_tracks = Music.Track.before_delete().run(old => {
-  fail("tracks are hidden, not deleted")!;
+    fail("tracks are hidden, not deleted")!;
 })!;
 
 -- `after` triggers on the table log what happened; `when` narrows the rows
 let trigger log_new_track = Music.Track.after_insert().run(new => {
-  Music.TrackLog.insert({ what: "added", track: new.TrackId })!;
+    Music.TrackLog.insert({ what: "added", track: new.TrackId })!;
 })!;
-let trigger log_price = Music.Track.after_update(.UnitPrice)
-  .when((old, new) => new.UnitPrice > old.UnitPrice)
-  .run((old, new) => {
-    Music.TrackLog.insert({ what: "price raised", track: new.TrackId })!;
-  })!;
+let trigger log_price = Music.Track
+    .after_update(.UnitPrice)
+    .when((old, new) => new.UnitPrice > old.UnitPrice)
+    .run((old, new) => {
+        Music.TrackLog.insert({ what: "price raised", track: new.TrackId })!;
+    })!;
 
 -- writes through the view
 live_tracks.where(.TrackId == 2).delete()!;

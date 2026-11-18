@@ -16,7 +16,11 @@ compiler binary. It speaks LSP over stdio and needs no initialization options. I
 - completion of table names (after `Music.`), the columns of the statement's tables (after `.`),
   methods, functions, keywords and the file's own aliases and fns, following in-file schema changes;
 - hover text for columns (their type), tables (their columns), fns (signature and doc comment),
-  diagnostics, error codes (`E0304`) and lint names (`leading_wildcard`), as from `yqlc explain`.
+  `let`s and views (definition and typed columns), statements (the rows they return, with types),
+  diagnostics, error codes (`E0304`) and lint names (`leading_wildcard`), as from `yqlc explain`;
+- inlay hints with the rows each statement of the script affects or returns, counted read-only on
+  SQLite when the file is opened or saved (`workspace/inlayHint/refresh` when the client supports it);
+- document formatting (`yqlc fmt`, with the nearest `yqlfmt.toml`, or the editor's tab size).
 
 The server needs the real path of each document, because database paths in
 `#Music = sqlite("./chinook.sqlite");` are relative to the `.yql` file, so both clients only attach

@@ -10,14 +10,26 @@ alias page_size = 10;
 alias first_invoices = .InvoiceId < 5;
 
 -- `.limit` needs an `.order_by`: otherwise which rows come back is up to the database
-Music.Track.where(long_track).order_by(.Milliseconds.desc(), .TrackId).select(.Name, .Milliseconds).limit(page_size)!;
+Music.Track
+    .where(long_track)
+    .order_by(.Milliseconds.desc(), .TrackId)
+    .select(.Name, .Milliseconds)
+    .limit(page_size)!;
 
 --- The tracks of one album, in order.
-fn album_tracks(album: i64) = Music.Track.where((.AlbumId ?? 0) == album).order_by(.TrackId).select(.TrackId, .Name)!;
+fn album_tracks(album: i64) = Music.Track
+    .where((.AlbumId ?? 0) == album)
+    .order_by(.TrackId)
+    .select(.TrackId, .Name)!;
 
 --- Renames a genre.
-fn rename_genre(id: i64, name: String<120>) = Music.Genre.where(.GenreId == id).update({ Name: name })!;
+fn rename_genre(id: i64, name: String<120>) = Music.Genre
+    .where(.GenreId == id)
+    .update({ Name: name })!;
 
 -- an exception to a strict rule is written down, with its reason (copied into the manifest)
 #allow(inexact_decimal, "prices are rounded to cents for display")
-Music.Invoice.where(first_invoices).order_by(.InvoiceId).select(.InvoiceId, .Total * 2d as doubled)!;
+Music.Invoice
+    .where(first_invoices)
+    .order_by(.InvoiceId)
+    .select(.InvoiceId, .Total * 2d as doubled)!;

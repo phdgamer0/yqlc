@@ -5,15 +5,33 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- one list of names from two tables
-Music.Genre.where(.GenreId < 4).select(.Name).union(Music.MediaType.where(.MediaTypeId < 3).select(.Name)).order_by(.Name)!;
+Music.Genre
+    .where(.GenreId < 4)
+    .select(.Name)
+    .union(Music.MediaType.where(.MediaTypeId < 3).select(.Name))
+    .order_by(.Name)!;
 
 -- every city that has a customer or an employee, with duplicates kept
-Music.Customer.where(.City.is_some()).select(.City).union_all(Music.Employee.where(.City.is_some()).select(.City)).order_by(.City)!;
+Music.Customer
+    .where(.City.is_some())
+    .select(.City)
+    .union_all(Music.Employee.where(.City.is_some()).select(.City))
+    .order_by(.City)!;
 
 -- countries with both customers and invoices billed there
-Music.Customer.all_rows().select(.Country).intersect(Music.Invoice.all_rows().select(.BillingCountry)).order_by(.Country)!;
+Music.Customer
+    .all_rows()
+    .select(.Country)
+    .intersect(Music.Invoice.all_rows().select(.BillingCountry))
+    .order_by(.Country)!;
 
 -- customer ids that never bought a track of genre 1 (Rock)
-Music.Customer.all_rows().select(.CustomerId)
-  .except(Music.Invoice.join(Music.InvoiceLine).join(Music.Track).where((.Track.GenreId ?? 0) == 1).select(.Invoice.CustomerId))
-  .order_by(.CustomerId)!;
+Music.Customer
+    .all_rows()
+    .select(.CustomerId)
+    .except(Music.Invoice
+        .join(Music.InvoiceLine)
+        .join(Music.Track)
+        .where((.Track.GenreId ?? 0) == 1)
+        .select(.Invoice.CustomerId))
+    .order_by(.CustomerId)!;

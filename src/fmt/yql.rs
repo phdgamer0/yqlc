@@ -524,6 +524,17 @@ impl Fmt {
             return concat(out);
         }
         let pad = if brace { Doc::Line } else { Doc::Soft };
+        // `name: value` elements of braces (columns, record fields): the values line up when the
+        // braces take several lines
+        let key = |e: &[Node]| -> Option<(usize, usize)> {
+            match e {
+                [Node::T(n), Node::T(c), _, ..] if self.toks[*c].tt == T::Colon && self.toks[*n].leading.is_empty() => Some((*n, *c)),
+                _ => None,
+            }
+        };
+        let keyed: Vec<usize> = elems.iter().filter_map(|e| key(e)).map(|(n, _)| unicode_width::UnicodeWidthStr::width(self.toks[n].text.as_str())).collect();
+        let align = brace && keyed.len() >= 2;
+        let widest = keyed.iter().copied().max().unwrap_or(0);
         let mut inner = Vec::new();
         for (k, e) in elems.iter().enumerate() {
             if e.is_empty() {
@@ -540,32 +551,33 @@ impl Fmt {
                 inner.extend(trail);
                 if ends_line || table { Doc::Hard } else { Doc::Line }
             };
+            inner.push(sep);
             // the element breaks on its own when it is too long
-            let mut el = Vec::new();
-            match sep {
-                Doc::Hard => {
-                    inner.push(Doc::Hard);
-                    el.extend(self.seq(e, text("")));
-                }
-                other => {
-                    inner.push(other);
-                    el.extend(self.seq(e, text("")));
-                }
+            if let Some((n, c)) = key(e).filter(|_| align) {
+                self.push_tok(n, text(""), &mut inner);
+                self.push_tok(c, text(""), &mut inner);
+                let fill = " ".repeat(widest - unicode_width::UnicodeWidthStr::width(self.toks[n].text.as_str()));
+                inner.push(if table { text(fill) } else { Doc::IfBreak(fill) });
+                inner.push(group(self.seq(&e[2..], text(" "))));
             }
-            inner.push(group(el));
+            else {
+                inner.push(group(self.seq(e, text(""))));
+            }
         }
         if had_trailing {
             // the source's trailing comma: kept where the layout keeps one
             let c = *commas.last().expect("a trailing comma");
-            let (trail, _) = self.take_trailing(c);
-            let _ = trail;
-            let mut tc = Vec::new();
-            self.push_tok(c, text(""), &mut tc);
             if trailing_ok {
+                // its comments stay (the comma itself is the layout's to place)
+                let (trail, ends) = self.take_trailing(c);
+                inner.extend(trail);
                 inner.push(Doc::IfBreak(",".into()));
+                if ends {
+                    inner.push(Doc::Hard);
+                }
             }
             else {
-                inner.extend(tc);
+                self.push_tok(c, text(""), &mut inner);
             }
         }
         else if trailing_ok {
@@ -628,7 +640,11 @@ mod tests {
             "Music.Track\n    .where(.Milliseconds > 300000 && .UnitPrice > 0.99d)\n    .join(Music.Album)\n    .order_by(.Track.Name)\n    .select(.Track.Name, .Album.Title as album)!;\n"
         );
         // a table: one column per line, with a trailing comma
-        assert_eq!(fmt("M.create table T { id: i64 @pk @auto, name: String<20> @unique }!;"), "M.create table T {\n    id: i64 @pk @auto,\n    name: String<20> @unique,\n}!;\n");
+        assert_eq!(fmt("M.create table T { id: i64 @pk @auto, name: String<20> @unique }!;"), "M.create table T {\n    id:   i64 @pk @auto,\n    name: String<20> @unique,\n}!;\n");
+        // records line their values up when they break, not on one line
+        assert_eq!(fmt("M.T.insert({ a: 1, bb: 2 })!;"), "M.T.insert({ a: 1, bb: 2 })!;\n");
+        let long = format!("M.T.insert({{ a: 1, {}: 2 }})!;", "b".repeat(90));
+        assert_eq!(fmt(&long), format!("M.T.insert({{\n    a:{} 1,\n    {}: 2,\n}})!;\n", " ".repeat(89), "b".repeat(90)));
         // blocks: one statement per line
         assert_eq!(
             fmt("let trigger t = M.T.after_insert().run(new => { M.Log.insert({ id: new.id })!; fail(\"x\")!; })!;"),

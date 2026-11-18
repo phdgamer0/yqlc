@@ -10,7 +10,11 @@ Music.Track.all_rows().order_by(.Milliseconds.desc()).limit(10).select(.Name, .M
 Music.Track.all_rows().order_by(.TrackId).offset(40).limit(20).select(.TrackId, .Name)!;
 
 -- several keys; nullable keys get NULLS LAST
-Music.Track.where(.AlbumId.is_some()).order_by(.Composer.desc(), .Name.asc()).limit(5).select(.Name, .Composer)!;
+Music.Track
+    .where(.AlbumId.is_some())
+    .order_by(.Composer.desc(), .Name.asc())
+    .limit(5)
+    .select(.Name, .Composer)!;
 
 -- distinct values
 Music.Customer.all_rows().distinct().order_by(.Country).select(.Country)!;
