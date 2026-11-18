@@ -385,7 +385,7 @@ fn abs_of_an_i32_is_checked_to_stay_an_i32() {
 #[test]
 fn enum_conversion_compares_as_binary() {
     let schema = "CREATE TABLE U (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE CHECK (typeof(name) = 'text'));";
-    let (p, c, src) = on_custom(schema, "type S = enum(\"open\", \"closed\");\nDb.U.all_rows().select(S(.name) as s, match (S(.name) ?? \"closed\") { \"open\" => 1, \"closed\" => 2 } as k)!;");
+    let (p, c, src) = on_custom(schema, "type S = enum(\"open\", \"closed\");\nDb.U.all_rows().select(S(.name) as s, match S(.name) ?? \"closed\" { \"open\" => 1, \"closed\" => 2 } as k)!;");
     assert!(c.diags.iter().all(|d| d.severity == yqlc::diag::Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
     let conn = Connection::open(&p).unwrap();
     conn.execute_batch("INSERT INTO U VALUES (1, 'OPEN'), (2, 'open')").unwrap();

@@ -83,6 +83,9 @@ pub enum Lint {
     MissingDoc,
     LongChain,
     MixedLogic,
+    UnusedParens,
+    SelfAssignment,
+    RedundantQuery,
     ImplicitOrder,
 }
 
@@ -137,6 +140,9 @@ pub const ALL_LINTS: &[Lint] = &[
     Lint::MissingDoc,
     Lint::LongChain,
     Lint::MixedLogic,
+    Lint::UnusedParens,
+    Lint::SelfAssignment,
+    Lint::RedundantQuery,
     Lint::ImplicitOrder,
 ];
 
@@ -184,6 +190,9 @@ impl Lint {
             Lint::MissingDoc => "missing_doc",
             Lint::LongChain => "long_chain",
             Lint::MixedLogic => "mixed_logic",
+            Lint::UnusedParens => "unused_parens",
+            Lint::SelfAssignment => "self_assignment",
+            Lint::RedundantQuery => "redundant_query",
             Lint::ImplicitOrder => "implicit_order",
         }
     }
@@ -232,6 +241,9 @@ impl Lint {
             Lint::MissingDoc => "an exported fn without a `---` doc comment",
             Lint::LongChain => "a method chain longer than 8 calls; split it with `let` or `alias`",
             Lint::MixedLogic => "`&&` and `||` mixed without parentheses",
+            Lint::UnusedParens => "parentheses that group nothing: around a whole argument, value or condition, around a single name, column or literal, or doubled",
+            Lint::SelfAssignment => "an update that sets a column to itself (`{ Name: .Name }`), which changes nothing",
+            Lint::RedundantQuery => "a condition repeated in the same filter, or a statement of the script repeated with nothing written in between, so it does the same again",
             Lint::ImplicitOrder => "`.limit` / `.first` without `.order_by`, so the result is nondeterministic",
         }
     }

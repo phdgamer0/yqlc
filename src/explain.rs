@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn every_lint_is_emitted() {
-        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("check/triggers.rs"), include_str!("lib.rs")].concat();
+        let sources = [include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("check/triggers.rs"), include_str!("check/constraints.rs"), include_str!("lib.rs")].concat();
         for l in crate::diag::ALL_LINTS {
             // `impact` is reported by the threshold check, not as a lint diagnostic
             let emitted = *l == crate::diag::Lint::Impact || sources.contains(&format!("Lint::{l:?},")) || sources.contains(&format!("Lint::{l:?})"));
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn every_emitted_code_is_explained() {
-        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("check/triggers.rs"), include_str!("lib.rs")];
+        let sources = [include_str!("tokenizer.rs"), include_str!("parser.rs"), include_str!("check/mod.rs"), include_str!("check/query.rs"), include_str!("check/scalar.rs"), include_str!("check/ddl.rs"), include_str!("check/funcs.rs"), include_str!("check/lints.rs"), include_str!("check/triggers.rs"), include_str!("check/constraints.rs"), include_str!("lib.rs")];
         let mut missing = Vec::new();
         for src in sources {
             let mut rest = src;

@@ -652,6 +652,8 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `tautology` / `contradiction` | warn | a part of a condition (`where`, a grouped `where`, a join condition) that is the same for every row; a whole `where` that is always true is the error E0321 instead; `.TrackId == .TrackId`, `.x > 5 && .x < 3` (contradictions: `&& false`, `x && !x`, `x != x`, comparisons of integer literals, `.between(hi, lo)`, and integer ranges that conjuncts make empty; text and floats are never judged; it assumes stored values have their declared type, which a non-STRICT SQLite table does not enforce, so integer-range reasoning only ever raises this lint, never the always-true error E0321) |
 | `like_param` | warn | a parameter in a `.like(...)` pattern, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
+| `self_assignment` | warn | an update that sets a column to itself (`{ Name: .Name }`); the fix removes the field (maybe incorrect: an `update of (col)` trigger still sees it set) |
+| `redundant_query` | warn | a condition that is already part of the same filter (joined with `&&`, or another `.where` of the query; a grouped `where` too), or a statement of the script that repeats an earlier one on the same database with nothing written to its tables or the schema in between: a query (it reads the same rows), a delete (its rows are gone), an update that sets only constants. Not judged: inserts, exported fns, statements that read the clock or call `random` |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
 | `useless_outer_join` | warn | a `left_join` / `right_join` whose condition is exactly a foreign key on NOT NULL columns, so every row has a match (while the foreign key holds; SQLite checks foreign keys only with `PRAGMA foreign_keys = ON`, so the optimizer never turns it into an inner join); or a later `.where(...)` conjunct that requires the optional side to be non-NULL (`.x.is_some()`, `(x ?? d) op r` where `d op r` is false), which drops every row the outer join added |
 | `unused_join` | warn | a joined table that nothing reads outside its own join condition (not judged on queries that group or aggregate, where a join may be there to count matches) |
@@ -680,6 +682,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `missing_doc` | pedantic | an exported fn without a `---` doc comment |
 | `long_chain` | pedantic | a method chain longer than 8 calls; suggests splitting with `let`/`alias` |
 | `mixed_logic` | pedantic | `&&` and `\|\|` mixed without parentheses |
+| `unused_parens` | warn | parentheses that group nothing: around a whole argument, value, condition, branch, lambda body or `match` scrutinee, around a single value (a name, column, literal, call or chain) anywhere, or doubled. Parentheses around an operand or a method's receiver that is not a single value group, and so do those before `as` (`(x ?? "") as name`). Machine-applicable fix: remove them |
 | `implicit_order` | pedantic | `.limit`/`.first` without `.order_by` (the result is nondeterministic), unless the query has at most one row anyway (a unique key fixed by the filter, or an aggregate) |
 
 **Large tables.** `unindexed_filter`, `unindexed_join` and `select_without_limit` judge the size of
