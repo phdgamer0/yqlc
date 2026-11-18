@@ -11,6 +11,11 @@ language that `yqlc` compiles to SQL. The language guide is `docs/BOOK.md` in th
   `.all_cols()`, `.Column` member access, the postfix fire `!`, `#directives` and
   `#allow(lint, "reason")` attributes, typed literals (`18i32`, `0.99d`, `date"…"`, `uuid"…"`, `b"…"`),
   `---` doc comments, nested `/* */` comments and operators (`?? ++ // => ->` …).
+- ```` ```yql ```` code blocks in Markdown files are highlighted with the YQL grammar (also with
+  attributes, as in ```` ```yql error=E0304 ````), in the editor and in the Markdown preview. The
+  preview renders code with highlight.js, so the extension contributes a markdown-it plugin with a
+  YQL highlighter that uses highlight.js classes (and so the preview theme's colors). The language
+  server starts only when a YQL file is open, not for the preview.
 - Comment toggling (`--`, `/* */`), bracket matching, auto-closing of quotes including the prefixed
   literals (`date"` → `date""`), and `---` doc-comment continuation on Enter.
 - A language client that starts `yqlc lsp` (LSP over stdio): diagnostics on open/change/save,

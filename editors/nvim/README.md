@@ -12,6 +12,9 @@ Filetype detection, syntax highlighting, filetype settings and language-server s
 
 The language server is the `lsp` subcommand of the `yqlc` compiler. It publishes diagnostics,
 offers quick fixes (`vim.lsp.buf.code_action()`), completion of tables, columns and methods, and
+`setup()` also adds `yql` to `g:markdown_fenced_languages`, so Vim's Markdown syntax highlights
+```` ```yql ```` code blocks (`markdown = false` turns that off; tree-sitter Markdown highlighting
+needs a YQL tree-sitter parser, which does not exist yet). The server offers
 hover text (`K`) for columns, tables, fns, `let`s, statements (the rows they return), error codes and lint names, row counts as inlay hints (`vim.lsp.inlay_hint.enable()`) and formatting (`vim.lsp.buf.format()`). Build it with `cargo build --release` and put `target/release/yqlc` on `PATH`, or pass its
 path as `cmd`.
 

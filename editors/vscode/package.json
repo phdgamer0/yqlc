@@ -1,7 +1,7 @@
 {
   "name": "yql",
   "displayName": "YQL",
-  "description": "Syntax highlighting and language server client for YQL, the typesafe query language compiled to SQL by yqlc.",
+  "description": "Syntax highlighting (also in Markdown code blocks and the Markdown preview) and language server client for YQL, the typesafe query language compiled to SQL by yqlc.",
   "version": "0.1.0",
   "publisher": "yqlc",
   "license": "UNLICENSED",
@@ -42,6 +42,16 @@
         "language": "yql",
         "scopeName": "source.yql",
         "path": "./syntaxes/yql.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.yql.codeblock",
+        "path": "./syntaxes/yql.markdown.tmLanguage.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.yql": "yql"
+        }
       }
     ],
     "configuration": {
@@ -71,15 +81,17 @@
         "title": "Restart Language Server",
         "category": "YQL"
       }
-    ]
+    ],
+    "markdown.markdownItPlugins": true
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "npm run test:grammar && npm run test:examples",
+    "test": "npm run test:grammar && npm run test:examples && npm run test:markdown",
     "test:grammar": "vscode-tmgrammar-test -g syntaxes/yql.tmLanguage.json \"test/*.test.yql\"",
-    "test:examples": "node test/tokenize-examples.js"
+    "test:examples": "node test/tokenize-examples.js",
+    "test:markdown": "npm run compile && node test/markdown.test.js"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
