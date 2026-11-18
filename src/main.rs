@@ -50,7 +50,7 @@ fn run() -> ExitCode {
     };
     let base_dir = args.in_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let loader = FsLoader { base_dir: base_dir.clone() };
-    let opts = Options { pedantic: args.pedantic, opt_level: args.opt_level, impact: args.impact.then_some(true), explain_opt: args.explain_opt };
+    let opts = Options { pedantic: args.pedantic, opt_level: args.opt_level, impact: args.impact.then_some(true), explain_opt: args.explain_opt, count_reads: false };
     let compiled = yqlc::compile(&src, &file_name, &loader, &opts);
 
     match args.format {

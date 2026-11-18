@@ -3600,7 +3600,15 @@ existing file is only replaced with `--force`. The database is opened read-only.
 `yqlc lsp` runs the language server that editors talk to over standard input and output. It
 shows the compiler's diagnostics as you type, offers suggestions as quick fixes, and completes
 table names (after `Music.`), the columns of the statement's tables (after `.`), methods,
-functions, keywords and your own aliases and fns, and formats the document (§17.7). Hovering shows a column's type, a table's
+functions, keywords and your own aliases and fns, and formats the document (§17.7).
+
+When a file is opened or saved, the editor shows after each statement of the script how many rows
+it affects or returns, as a hint at the end of the line (`3 of 3503 rows (0.1%)`,
+`returns 10 rows`). The counts are taken like the impact report (§14.8): read-only, on SQLite,
+not for statements whose tables the script changed before them, and never for exported fns,
+whose parameters are known only when they run. They stay in place while you edit and are taken
+again on the next save. Hovering the `!` of a statement shows the rows it returns, with their
+types (`returns at most one row` for `.first()` and the like). Hovering shows a column's type, a table's
 columns, an fn's signature and doc comment, or the explanation of an error code or lint. Row counts are skipped in the editor unless the file says
 `#impact on;`. Plugins for VS Code and Neovim are in `editors/`.
 
@@ -4524,6 +4532,9 @@ Every lint can be set with `#allow(lint, "reason")`, `#warn(lint)` and
 |---|---|---|---|
 | `float_equality` | warn | `==`, `!=` or `.in` on `f64` | `f64(.Milliseconds) == 1.5` |
 | `useless_default` | warn | `x ?? d` where `x` is never NULL | `.Name ?? ""` |
+| `self_assignment` | warn | an update that sets a column to itself | `.update({ Name: .Name })` |
+| `redundant_query` | warn | a condition already in the filter, or a statement repeated with nothing written in between | `.where(.a > 1 && .a > 1)` |
+| `unused_parens` | warn | parentheses that group nothing (`yqlc fix` removes them) | `.where((.TrackId == 1))` |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL | `.Name.is_null()` |
 | `contradiction` | warn | a condition, or a part of one, that is never true: it folds to `false`, or its integer conditions leave no value | `.TrackId > 5 && .TrackId < 3` |
 | `tautology` | warn | a part of a condition that is always true (a whole `.where` that is always true is E0321) | `.TrackId > 5 && 1 == 1` |

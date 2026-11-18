@@ -443,3 +443,68 @@ fn loud_guards_always_read_through_the_check() {
     assert!(codes_on(&db, "#guards loud;\n#guards silent;\nM.R.where(.k == 3).select(.id)!;").contains(&"E0338".to_string()));
     assert!(codes_on(&db, "#guards quiet;\nM.R.where(.k == 3).select(.id)!;").contains(&"E0101".to_string()));
 }
+
+#[test]
+fn unused_parens() {
+    for body in [
+        "M.Track.where((.TrackId == 1)).select(.Name)!;",
+        "M.Track.where(.TrackId == (1)).select(.Name)!;",
+        "M.Track.where(.TrackId == 1).select(((.Name)))!;",
+        "M.Track.where(!(.Composer.is_some())).select(.Name)!;",
+        "alias a = (.TrackId > 1);\nM.Track.where(a).select(.Name)!;",
+        "M.Track.where(.TrackId == 1).select(if (.TrackId > 1) { 1 } else { 2 } as x)!;",
+        "M.Track.where(.TrackId == 1).select(match (.TrackId) { 1 => 1, _ => 2 } as x)!;",
+        "M.Track.where(.TrackId == 1).select(t => (t.Name))!;",
+        "M.Track.where(.TrackId == 1).select(((.Composer ?? \"\")) as c)!;",
+    ] {
+        fires("unused_parens", body);
+    }
+    for body in [
+        // parentheses that group
+        "M.Track.where((.TrackId + 1) * 2 == 4).select(.Name)!;",
+        "M.Track.where(.TrackId == 1 || (.TrackId == 2 && .AlbumId.is_some())).select(.Name)!;",
+        "M.Track.where(.TrackId == 1).select((.Milliseconds // 1000).abs() as s)!;",
+        "M.Track.where(!(.TrackId == 1 && .TrackId == 2)).select(.Name)!;",
+        "M.Track.where((.Composer ?? \"\") == \"x\").select(.Name)!;",
+        // before `as`, they show what the name is for
+        "M.Track.where(.TrackId == 1).select((.Composer ?? \"\") as c)!;",
+        "M.Track.where(.TrackId == 1).select((t) => (t.Name, (t.Composer ?? \"\") as c))!;",
+    ] {
+        quiet("unused_parens", body);
+    }
+    // the fix removes them, and `yqlc fix` applies it
+    let c = comp_on(&chinook(), "#allow(unenforced_types, \"t\");\nM.Track.where((.TrackId == 1)).select(.Name)!;", 1);
+    let d = c.diags.iter().find(|d| d.code_str() == "unused_parens").unwrap();
+    let s = d.helps[0].suggestion.as_ref().unwrap();
+    assert_eq!(s.replacement, ".TrackId == 1");
+    assert_eq!(s.applicability, yqlc::diag::Applicability::MachineApplicable);
+}
+
+#[test]
+fn self_assignment() {
+    fires("self_assignment", "M.Genre.where(.GenreId == 1).update({ Name: .Name })!;");
+    let c = comp_on(&chinook(), "#allow(unenforced_types, \"t\");\nM.Track.where(.TrackId == 1).update({ Name: .Name, Bytes: 5 })!;", 1);
+    let d = c.diags.iter().find(|d| d.code_str() == "self_assignment").unwrap();
+    assert_eq!(d.helps[0].suggestion.as_ref().unwrap().replacement, "");
+    quiet("self_assignment", "M.Track.where(.TrackId == 1).update({ Bytes: .Bytes ?? 0 })!;");
+    quiet("self_assignment", "M.Genre.where(.GenreId == 1).insert({ GenreId: 99, Name: \"x\" })!;");
+}
+
+#[test]
+fn redundant_query() {
+    // a condition twice
+    fires("redundant_query", "M.Track.where(.TrackId > 5 && .TrackId > 5).select(.Name)!;");
+    fires("redundant_query", "M.Track.where(.TrackId > 5).where(.AlbumId.is_some() && .TrackId > 5).select(.Name)!;");
+    fires("redundant_query", "M.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as n).where(.n > 1).where(.n > 1)!;");
+    quiet("redundant_query", "M.Track.where(.TrackId > 5 && .TrackId > 6).select(.Name)!;");
+    // a statement twice, with nothing written in between
+    fires("redundant_query", "M.Genre.where(.GenreId == 1).select(.Name)!;\nM.Genre.where(.GenreId == 1).select(.Name)!;");
+    fires("redundant_query", "M.Genre.where(.GenreId > 30).delete()!;\nM.Genre.where(.GenreId > 30).delete()!;");
+    fires("redundant_query", "M.Genre.where(.GenreId == 1).update({ Name: \"x\" })!;\nM.Genre.where(.GenreId == 1).update({ Name: \"x\" })!;");
+    quiet("redundant_query", "M.Genre.where(.GenreId == 1).select(.Name)!;\nM.Genre.where(.GenreId == 1).update({ Name: \"x\" })!;\nM.Genre.where(.GenreId == 1).select(.Name)!;");
+    quiet("redundant_query", "M.Track.where(.TrackId == 1).update({ Milliseconds: .Milliseconds + 1 })!;\nM.Track.where(.TrackId == 1).update({ Milliseconds: .Milliseconds + 1 })!;");
+    quiet("redundant_query", "M.Genre.where(.GenreId == 1).select(.Name)!;\nM.Album.where(.AlbumId == 1).select(.Title)!;");
+    quiet("redundant_query", "M.Genre.where(.GenreId == 1).select(.Name, now() as t)!;\nM.Genre.where(.GenreId == 1).select(.Name, now() as t)!;");
+    // exported fns run when the application calls them
+    quiet("redundant_query", "--- a\nfn a() = M.Genre.where(.GenreId == 1).select(.Name)!;\n--- b\nfn b() = M.Genre.where(.GenreId == 1).select(.Name)!;");
+}

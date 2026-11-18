@@ -123,3 +123,43 @@ fn format_document() {
     c.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
     child.wait().unwrap();
 }
+
+#[test]
+fn row_counts_as_inlay_hints_and_results_on_hover() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yqlc")).args(["lsp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut c = Client { stdin: child.stdin.take().unwrap(), stdout: BufReader::new(child.stdout.take().unwrap()) };
+    c.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "capabilities": { "workspace": { "inlayHint": { "refreshSupport": true } } } } }));
+    assert_eq!(c.recv()["result"]["capabilities"]["inlayHintProvider"], true);
+    let uri = format!("file://{}/docs/hints.yql", env!("CARGO_MANIFEST_DIR"));
+    let text = "#Music = sqlite(\"../test_db/Chinook_Sqlite.sqlite\");\n#allow(unenforced_types, \"trusted\");\nMusic.Track.where(.TrackId <= 10).select(.Name, .Milliseconds // 1000 as secs)!;\nMusic.Genre.where(.GenreId > 20).delete()!;\n";
+    c.send(json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": { "uri": uri, "languageId": "yql", "version": 1, "text": text } } }));
+    let pd = c.recv();
+    // the counts are not diagnostics
+    assert_eq!(pd["params"]["diagnostics"], json!([]), "{pd}");
+    // the client is asked to fetch the hints again; its answer needs no reply
+    let refresh = c.recv();
+    assert_eq!(refresh["method"], "workspace/inlayHint/refresh");
+    c.send(json!({ "jsonrpc": "2.0", "id": refresh["id"], "result": null }));
+    c.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "textDocument/inlayHint", "params": { "textDocument": { "uri": uri }, "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 9, "character": 0 } } } }));
+    let hints = c.recv()["result"].clone();
+    assert_eq!(hints[0]["label"], "returns 10 rows", "{hints}");
+    let bang = text.lines().nth(2).unwrap().find("!;").unwrap();
+    assert_eq!(hints[0]["position"], json!({ "line": 2, "character": bang + 1 }));
+    assert_eq!(hints[1]["label"], "5 of 25 rows (20.0%)", "{hints}");
+    // an edit above keeps the hints, moved with their statements
+    let edited = format!("-- note\n{text}");
+    c.send(json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": edited }] } }));
+    let _ = c.recv();
+    c.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "textDocument/inlayHint", "params": { "textDocument": { "uri": uri }, "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 9, "character": 0 } } } }));
+    let hints = c.recv()["result"].clone();
+    assert_eq!(hints[0]["position"], json!({ "line": 3, "character": bang + 1 }), "{hints}");
+    // hovering the `!` shows the result
+    c.send(json!({ "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": { "textDocument": { "uri": uri }, "position": { "line": 3, "character": bang } } }));
+    let hv = c.recv();
+    let md = hv["result"]["contents"]["value"].as_str().unwrap().to_string();
+    assert!(md.contains("returns rows") && md.contains("Name: String<200>,") && md.contains("secs: i64,") && md.contains("returns 10 rows"), "{md}");
+    c.send(json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown" }));
+    let _ = c.recv();
+    c.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
+    child.wait().unwrap();
+}

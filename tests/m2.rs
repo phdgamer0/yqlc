@@ -426,7 +426,9 @@ fn fixes_inside_shared_bodies_are_not_machine_applicable() {
 #[test]
 fn diagnostics_from_the_reviews() {
     // a single parenthesized column keeps its name
-    assert!(codes("M.Track.all_rows().join(M.Genre).select((t, g) => (t.Name))!;").is_empty());
+    // (the parentheses group nothing; the lint says so, the name is kept)
+    assert_eq!(codes("M.Track.all_rows().join(M.Genre).select((t, g) => (t.Name))!;"), ["unused_parens"]);
+    assert!(codes("M.Track.all_rows().join(M.Genre).select((t, g) => t.Name)!;").is_empty());
     // recursion is called recursion
     let (c, _) = comp("fn f(x: i64) = f(x) + 1;\nM.Track.where(.TrackId > f(1)).select(.Name)!;", 1);
     assert!(c.diags[0].message.contains("cannot call itself"), "{}", c.diags[0].message);

@@ -191,6 +191,63 @@ impl<'p> Checker<'p, '_> {
         constant_parts(p, false, &mut parts);
         self.report_constant_parts(parts);
         self.null_rejecting_filters(q, p);
+        let earlier: Vec<&TExpr> = q.wheres.iter().collect();
+        self.repeated_conditions(&earlier, p);
+    }
+
+    /// `self_assignment`: field `i` of an update record sets its column to itself.
+    pub(super) fn lint_self_assignment(&mut self, fields: &[(crate::ast::Ident, Expr)], i: usize, col: &str) {
+        let (name, value) = &fields[i];
+        let at = name.span.start..value.span.end;
+        let mut d = Diagnostic::lint(Lint::SelfAssignment, format!("`{col}` is set to itself")).primary(at, "changes nothing");
+        // remove the field with its comma
+        let remove = if i + 1 < fields.len() {
+            Some(name.span.start..fields[i + 1].0.span.start)
+        }
+        else if i > 0 {
+            Some(fields[i - 1].1.span.end..value.span.end)
+        }
+        else {
+            None
+        };
+        d = match remove {
+            // an `update of (col)` trigger still sees the column as set: the fix may change that
+            Some(sp) => d.suggest("remove it", sp, "", Applicability::MaybeIncorrect),
+            None => d.note("it is the only column the update sets, so the update changes nothing"),
+        };
+        self.emit(d);
+    }
+
+    /// `redundant_query`: a part of a filter (joined with `&&`, or in another `.where`) that is
+    /// the same as an earlier part.
+    pub(super) fn repeated_conditions(&mut self, earlier: &[&TExpr], p: &TExpr) {
+        fn conjuncts<'e>(e: &'e TExpr, out: &mut Vec<&'e TExpr>) {
+            match &e.kind {
+                TKind::Binary { op: BinOp::And, lhs, rhs } => {
+                    conjuncts(lhs, out);
+                    conjuncts(rhs, out);
+                }
+                _ => out.push(e),
+            }
+        }
+        let mut seen: Vec<&TExpr> = Vec::new();
+        for e in earlier {
+            conjuncts(e, &mut seen);
+        }
+        let mut mine = Vec::new();
+        conjuncts(p, &mut mine);
+        for c in mine {
+            if let Some(first) = seen.iter().find(|s| s.same(c)) {
+                let mut d = Diagnostic::lint(Lint::RedundantQuery, "this condition is already part of the filter").primary(c.span.clone(), "the same condition again");
+                if first.span != c.span {
+                    d = d.secondary(first.span.clone(), "first here");
+                }
+                self.emit(d.note("rows that pass the first test pass this one too"));
+            }
+            else {
+                seen.push(c);
+            }
+        }
     }
 
     /// The name of the method in a call span `.name(…)`, if it is written right after the dot.
@@ -663,8 +720,22 @@ impl<'p> Checker<'p, '_> {
 
     // ----- syntax lints (pedantic) ------------------------------------------------------------
 
-    /// `long_chain`, `mixed_logic` and `magic_number`, judged on the code as written.
+    /// `long_chain`, `mixed_logic`, `magic_number` and `unused_parens`, judged on the code as written.
     pub(super) fn syntax_lints(&mut self, item: &'p Item) {
+        // parentheses: every expression of the item, aliases too
+        let mut all: Vec<&'p Expr> = Vec::new();
+        match &item.kind {
+            ItemKind::Fire { expr, .. } | ItemKind::Bare { expr } | ItemKind::Let { value: expr, .. } | ItemKind::Alias { value: expr, .. } => all.push(expr),
+            ItemKind::Fn(def) => {
+                all.extend(def.locals.iter().map(|l| &l.value));
+                all.push(&def.body);
+            }
+            ItemKind::Tx { stmts, .. } => all.extend(stmts.iter().map(|(e, _)| e)),
+            _ => {}
+        }
+        for r in all {
+            self.parens(r, Place::Whole);
+        }
         let mut roots: Vec<&'p Expr> = Vec::new();
         match &item.kind {
             ItemKind::Fire { expr, .. } | ItemKind::Bare { expr } | ItemKind::Let { value: expr, .. } => roots.push(expr),
@@ -678,6 +749,60 @@ impl<'p> Checker<'p, '_> {
         }
         for r in roots {
             self.walk_syntax(r, false, true);
+        }
+    }
+
+    /// `unused_parens`: parentheses that group nothing where they are.
+    fn parens(&mut self, e: &'p Expr, place: Place) {
+        if let ExprKind::Paren(inner) = &e.kind {
+            // the expression inside every pair of parentheses
+            let mut core: &Expr = inner;
+            while let ExprKind::Paren(x) = &core.kind {
+                core = x;
+            }
+            let doubled = !std::ptr::eq(core, &**inner);
+            let needed = !doubled && !atomic(core) && place != Place::Whole;
+            if !needed {
+                let what = if doubled { "doubled parentheses" } else if place == Place::Whole { "parentheses around a whole expression" } else { "parentheses around a single value" };
+                self.emit(
+                    Diagnostic::lint(Lint::UnusedParens, format!("unnecessary {what}"))
+                        .primary(e.span.clone(), "these parentheses group nothing")
+                        .suggest("remove them", e.span.clone(), self.text(&core.span).to_string(), Applicability::MachineApplicable),
+                );
+            }
+            // what is inside is judged where the parentheses stood
+            return self.parens(core, if needed { Place::Whole } else { place });
+        }
+        match &e.kind {
+            ExprKind::Method { recv, args, .. } => {
+                self.parens(recv, Place::Receiver);
+                for a in args {
+                    // `(x ?? "") as name`: the parentheses show what the name is for
+                    self.parens(&a.expr, if a.alias.is_some() { Place::Operand } else { Place::Whole });
+                }
+            }
+            ExprKind::Call { args, .. } | ExprKind::Tuple(args) => {
+                for a in args {
+                    self.parens(&a.expr, if a.alias.is_some() { Place::Operand } else { Place::Whole });
+                }
+            }
+            ExprKind::Member { recv, .. } => self.parens(recv, Place::Receiver),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.parens(lhs, Place::Operand);
+                self.parens(rhs, Place::Operand);
+            }
+            ExprKind::Unary { expr, .. } => self.parens(expr, Place::Operand),
+            ExprKind::AddColumn { recv, col, .. } => {
+                self.parens(recv, Place::Receiver);
+                for x in col.default.iter().chain(col.attrs.iter().flat_map(|a| a.args.iter())) {
+                    self.parens(x, Place::Whole);
+                }
+            }
+            _ => {
+                for c in expr_children(e) {
+                    self.parens(c, Place::Whole);
+                }
+            }
         }
     }
 
@@ -763,4 +888,39 @@ pub(super) fn expr_children(e: &Expr) -> Vec<&Expr> {
         ExprKind::CreateTable(t) => t.columns.iter().flat_map(|c| c.default.iter().chain(c.attrs.iter().flat_map(|a| a.args.iter()))).chain(t.attrs.iter().flat_map(|a| a.args.iter())).collect(),
         _ => Vec::new(),
     }
+}
+
+/// Where an expression stands, for `unused_parens`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// A whole argument, value, condition, branch or lambda body: parentheses never group here.
+    Whole,
+    /// An operand of an operator: parentheses may set the grouping.
+    Operand,
+    /// What a method is called on: `(a + b).abs()`.
+    Receiver,
+}
+
+/// An expression that parentheses never change: a name, column, literal, call or chain.
+fn atomic(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Number(_)
+            | ExprKind::Str(_)
+            | ExprKind::Date(_)
+            | ExprKind::Time(_)
+            | ExprKind::DateTime(_)
+            | ExprKind::Uuid(_)
+            | ExprKind::Bytes(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Column(_)
+            | ExprKind::Name(_)
+            | ExprKind::Member { .. }
+            | ExprKind::Method { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::List(_)
+            | ExprKind::Record(_)
+            | ExprKind::Raw { .. }
+    )
 }
