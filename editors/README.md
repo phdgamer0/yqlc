@@ -31,7 +31,10 @@ on `PATH`, or configure its path in the editor (`yql.serverPath` in VS Code, `cm
 
 ## Highlighting
 
-Both grammars follow the lexer in `src/tokenizer.rs`. Known limits of regex-based highlighting:
+Both grammars follow the lexer in `src/tokenizer.rs`. ```` ```yql ```` code blocks in Markdown are
+highlighted too: in VS Code by an injection grammar and, in the Markdown preview, by a markdown-it
+plugin; in Neovim through `g:markdown_fenced_languages`. GitHub highlights only languages its
+Linguist library knows, and YQL is not one, so on GitHub the blocks stay plain. Known limits of regex-based highlighting:
 
 - The postfix fire `!` is recognized by what follows it (`;`, `}`, a comment or the end of the
   line). A logical `!` at the very end of a line, with its operand on the next line, is shown as a fire.

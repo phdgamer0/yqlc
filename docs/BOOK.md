@@ -4515,11 +4515,14 @@ cp target/release/yqlc ~/.local/bin/
 
 **VS Code**: build the extension in `editors/vscode` (`npm install`, `npm run compile`,
 `npx vsce package`) and install the `.vsix` with *Extensions: Install from VSIX…*. If `yqlc` is not on
-`PATH`, set `yql.serverPath`.
+`PATH`, set `yql.serverPath`. The extension also highlights ```` ```yql ```` code blocks in
+Markdown files and in the Markdown preview, so notes and documentation about your queries are
+colored too.
 
 **Neovim**: add `editors/nvim` to the runtime path and call `require("yql").setup()`; with
 lazy.nvim, `{ dir = "~/src/yqlc/editors/nvim", name = "yql", ft = "yql", opts = {} }`. Turn on
-inlay hints with `vim.lsp.inlay_hint.enable()` and format with `vim.lsp.buf.format()`.
+inlay hints with `vim.lsp.inlay_hint.enable()` and format with `vim.lsp.buf.format()`. `setup()`
+also makes Vim's Markdown syntax highlight ```` ```yql ```` code blocks.
 
 Any other editor works the same way: run `yqlc lsp` for files of type `yql`.
 
