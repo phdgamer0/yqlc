@@ -14,6 +14,7 @@ pub struct CompileArgs {
     pub target: Option<String>,
     pub allow_warnings: bool,
     pub pedantic: bool,
+    pub strict: bool,
     pub opt_level: u8,
     pub format: Format,
     pub impact: bool,
@@ -25,6 +26,7 @@ pub struct FixArgs {
     pub in_path: PathBuf,
     pub dry_run: bool,
     pub pedantic: bool,
+    pub strict: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -65,7 +67,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn show_usage() -> &'static str {
     "YQLC - a type-safe, ahead-of-time compiler from YQL to SQL
 Usage: yqlc -c FILE [FLAGS]
-       yqlc fix FILE [--dry-run] [--pedantic]
+       yqlc fix FILE [--dry-run] [--pedantic] [--strict]
        yqlc fmt [--check] PATH...
        yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
        yqlc explain CODE|LINT
@@ -76,6 +78,8 @@ Usage: yqlc -c FILE [FLAGS]
     -t    --target   DIALECT   Override the dialect of every database (sqlite)
           --allow-warnings     Warnings no longer fail the build (by default they do)
           --pedantic           Enable the pedantic lint group
+          --strict             Pedantic lints on, and the lints about wrong results, slow queries
+                               and unsafe writes are errors (`--allow-warnings` does not relax them)
           --impact             Count the rows each write affects on server databases too
                                (always on for sqlite unless the file says `#impact off;`)
     -O0 | -O1 | -O2            Optimizer level (default -O1)
@@ -117,6 +121,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
     let mut target: Option<String> = None;
     let mut allow_warnings = false;
     let mut pedantic = false;
+    let mut strict = false;
     let mut opt_level: Option<u8> = None;
     let mut format: Option<Format> = None;
     let mut impact = false;
@@ -181,6 +186,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
             }
             "--allow-warnings" => allow_warnings = true,
             "--pedantic" => pedantic = true,
+            "--strict" => strict = true,
             "--impact" => impact = true,
             "--explain-opt" => explain_opt = true,
             "-O0" | "-O1" | "-O2" => {
@@ -221,6 +227,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
         target,
         allow_warnings,
         pedantic,
+        strict,
         opt_level: opt_level.unwrap_or(1),
         format: format.unwrap_or(Format::Human),
         impact,
@@ -264,11 +271,13 @@ fn parse_fix(it: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut in_path: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut pedantic = false;
+    let mut strict = false;
     for raw in it {
         let arg = raw.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())?;
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--pedantic" => pedantic = true,
+            "--strict" => strict = true,
             other if other.starts_with('-') => return Err(format!("unknown flag `{other}` for `fix`")),
             other => {
                 if in_path.is_some() {
@@ -281,7 +290,7 @@ fn parse_fix(it: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let Some(in_path) = in_path else {
         return Err("no input file; use `yqlc fix FILE`".to_string());
     };
-    Ok(Command::Fix(FixArgs { in_path, dry_run, pedantic }))
+    Ok(Command::Fix(FixArgs { in_path, dry_run, pedantic, strict }))
 }
 
 fn parse_fmt(mut it: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -364,7 +373,7 @@ mod tests {
     #[test]
     fn other_commands() {
         assert_eq!(p(&["explain", "E0304"]), Ok(Command::Explain("E0304".into())));
-        assert_eq!(p(&["fix", "a.yql", "--dry-run"]), Ok(Command::Fix(FixArgs { in_path: PathBuf::from("a.yql"), dry_run: true, pedantic: false })));
+        assert_eq!(p(&["fix", "a.yql", "--dry-run"]), Ok(Command::Fix(FixArgs { in_path: PathBuf::from("a.yql"), dry_run: true, pedantic: false, strict: false })));
         assert!(p(&["fix"]).is_err());
         assert_eq!(
             p(&["connect", "sqlite", "x.db", "-o", "a.yql", "--name", "Shop"]),

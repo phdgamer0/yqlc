@@ -260,6 +260,8 @@ pub struct Checked {
     pub impact: Option<bool>,
     /// `#pedantic;` was given.
     pub pedantic: bool,
+    /// `#strict;` was given.
+    pub strict: bool,
     /// Lints that apply only if their table is large, decided once its size is known.
     pub size_lints: Vec<SizeLint>,
     /// `#guards loud;`
@@ -336,6 +338,7 @@ pub struct Checker<'p, 'l> {
     thresholds: Vec<Threshold>,
     impact: Option<bool>,
     pedantic: bool,
+    strict: bool,
     /// Checking the statements of a `tx { … }` block.
     in_tx: bool,
     /// Checking the body of an exported fn.
@@ -448,6 +451,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             thresholds: Vec::new(),
             impact: None,
             pedantic: false,
+            strict: false,
             in_tx: false,
             exporting: false,
             emptied: Vec::new(),
@@ -616,6 +620,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                     }
                 }
                 ItemKind::Pedantic => self.pedantic = true,
+                ItemKind::Strict => self.strict = true,
                 ItemKind::Bare { expr } => self.bare(expr),
                 // replaced by the imported definitions before checking
                 ItemKind::Use { .. } => {}
@@ -721,7 +726,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         unused.sort_by_key(|(s, _)| *s);
         self.diags.extend(unused.into_iter().map(|(_, d)| d));
         let dbs = self.db_order.iter().map(|n| (n.clone(), self.dbs[n].dialect.clone(), self.dbs[n].conn.clone())).collect();
-        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, size_lints: self.pending_size, loud_guards: self.guards == Some(true) }
+        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, strict: self.strict, size_lints: self.pending_size, loud_guards: self.guards == Some(true) }
     }
 
     fn lint_attrs(&mut self, item: usize, attrs: &[LintAttr]) {
