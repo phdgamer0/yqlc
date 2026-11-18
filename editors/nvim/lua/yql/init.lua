@@ -21,6 +21,9 @@ M.defaults = {
   capabilities = nil,
   -- Warn once if the server binary is not executable.
   warn_missing = true,
+  -- Highlight ```yql code blocks in Markdown (adds "yql" to g:markdown_fenced_languages, which
+  -- Vim's Markdown syntax reads).
+  markdown = true,
 }
 
 M.name = "yqlc"
@@ -60,6 +63,13 @@ function M.setup(opts)
 
   vim.filetype.add({ extension = { yql = "yql" } })
   check_cmd(opts.cmd, opts.warn_missing)
+  if opts.markdown then
+    local fenced = vim.g.markdown_fenced_languages or {}
+    if not vim.tbl_contains(fenced, "yql") then
+      table.insert(fenced, "yql")
+      vim.g.markdown_fenced_languages = fenced
+    end
+  end
 
   local config = {
     cmd = opts.cmd,

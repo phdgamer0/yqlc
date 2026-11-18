@@ -14,6 +14,7 @@ import {
   ServerOptions,
   TransportKind,
 } from "vscode-languageclient/node";
+import { extendMarkdownIt } from "./highlight";
 
 let client: LanguageClient | undefined;
 
@@ -103,16 +104,26 @@ async function restartClient(): Promise<void> {
   await startClient();
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+// The Markdown preview activates the extension too (for `yql` code blocks); the language
+// server starts only once a YQL document is open.
+export async function activate(context: vscode.ExtensionContext): Promise<{ extendMarkdownIt: typeof extendMarkdownIt }> {
   context.subscriptions.push(
     vscode.commands.registerCommand("yql.restartServer", restartClient),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration("yql.serverPath")) {
+      if (event.affectsConfiguration("yql.serverPath") && client) {
         void restartClient();
       }
     }),
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (doc.languageId === "yql" && !client) {
+        void startClient();
+      }
+    }),
   );
-  await startClient();
+  if (vscode.workspace.textDocuments.some((doc) => doc.languageId === "yql")) {
+    await startClient();
+  }
+  return { extendMarkdownIt };
 }
 
 export async function deactivate(): Promise<void> {
