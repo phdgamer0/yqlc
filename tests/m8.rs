@@ -508,3 +508,51 @@ fn redundant_query() {
     // exported fns run when the application calls them
     quiet("redundant_query", "--- a\nfn a() = M.Genre.where(.GenreId == 1).select(.Name)!;\n--- b\nfn b() = M.Genre.where(.GenreId == 1).select(.Name)!;");
 }
+
+/// (code, severity) of a file compiled with or without `--strict`.
+fn strict_diags(body: &str, strict: bool) -> Vec<(String, yqlc::diag::Severity)> {
+    let src = format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"t\");\n{body}\n", chinook());
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options { strict, ..Options::default() });
+    c.diags.iter().filter(|d| d.severity != yqlc::diag::Severity::Info).map(|d| (d.code_str(), d.severity)).collect()
+}
+
+#[test]
+fn strict() {
+    use yqlc::diag::Severity::{Error, Warning};
+    let unordered = "M.Track.where(.TrackId > 1).select(.Name).limit(5)!;";
+    // without strict, `implicit_order` is pedantic: not reported
+    assert!(strict_diags(unordered, false).is_empty());
+    // `--strict` and `#strict;` make it an error
+    assert_eq!(strict_diags(unordered, true), [("implicit_order".to_string(), Error)]);
+    assert_eq!(strict_diags(&format!("#strict;\n{unordered}"), false), [("implicit_order".to_string(), Error)]);
+    // style lints of the pedantic group become warnings
+    assert_eq!(strict_diags("M.Track.where(.Milliseconds > 300000).select(.Name)!;", true), [("magic_number".to_string(), Warning)]);
+    // ordinary warnings about likely mistakes become errors; style stays a warning
+    assert_eq!(strict_diags("M.Genre.where(.GenreId == 1).update({ Name: .Name })!;", true), [("self_assignment".to_string(), Error)]);
+    assert_eq!(strict_diags("alias unused = .TrackId > 1;\nM.Track.where(.TrackId == 1).select(.Name)!;", true), [("unused_alias".to_string(), Warning)]);
+    // attributes still decide, with their reason
+    assert!(strict_diags(&format!("#strict;\n#allow(implicit_order, \"any five tracks will do\")\n{unordered}"), false).is_empty());
+    assert_eq!(strict_diags(&format!("#strict;\n#warn(implicit_order);\n{unordered}"), false), [("implicit_order".to_string(), Warning)]);
+    // a misspelled directive is caught
+    let c = codes("#stirct;\nM.Track.where(.TrackId == 1).select(.Name)!;");
+    assert_eq!(c, ["E0101"]);
+}
+
+#[test]
+fn strict_errors_are_not_relaxed_by_allow_warnings() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let f = dir.join(format!("strict_{}.yql", std::process::id()));
+    let run = |body: &str, args: &[&str]| {
+        std::fs::write(&f, format!("#M = sqlite(\"{}\");\n#allow(unenforced_types, \"t\");\n{body}\n", chinook())).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_yqlc")).arg("-c").arg(&f).args(args).output().unwrap().status.code()
+    };
+    let unordered = "M.Track.where(.TrackId > 1).select(.Name).limit(5)!;";
+    assert_eq!(run(unordered, &[]), Some(0));
+    assert_eq!(run(unordered, &["--strict"]), Some(1));
+    assert_eq!(run(unordered, &["--strict", "--allow-warnings"]), Some(1));
+    // a warning (style) is relaxed as usual
+    let magic = "M.Track.where(.Milliseconds > 300000).select(.Name)!;";
+    assert_eq!(run(magic, &["--strict"]), Some(1));
+    assert_eq!(run(magic, &["--strict", "--allow-warnings"]), Some(0));
+    let _ = std::fs::remove_file(f);
+}

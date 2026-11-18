@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct Options {
     pub pedantic: bool,
+    /// `--strict`: the strict lint levels (`Lint::strict_level`).
+    pub strict: bool,
     pub opt_level: u8,
     /// Whether to count affected rows when the file has no `#impact` directive: `None` counts on
     /// SQLite only, `Some(true)` (`--impact`) on servers too, `Some(false)` nowhere (the editor).
@@ -38,7 +40,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pedantic: false, opt_level: 1, impact: None, explain_opt: false, count_reads: false }
+        Self { pedantic: false, strict: false, opt_level: 1, impact: None, explain_opt: false, count_reads: false }
     }
 }
 
@@ -334,7 +336,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     // lint levels: default, then file-wide attributes, then item attributes (innermost wins)
     for mut d in checked.diags {
         if let Code::Lint(lint) = d.code {
-            let mut level = lint.default_level();
+            let mut level = if opts.strict || checked.strict { lint.strict_level() } else { lint.default_level() };
             if level == Level::Pedantic {
                 level = if opts.pedantic || checked.pedantic { Level::Warn } else { Level::Allow };
             }
@@ -443,11 +445,12 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
                 }
             }
             let manifest = format!(
-                "{{\"yqlc\":{},\"source\":{},\"database\":{},\"dialect\":{},\"queries\":[{}],\"allows\":[{}]}}\n",
+                "{{\"yqlc\":{},\"source\":{},\"database\":{},\"dialect\":{},\"strict\":{},\"queries\":[{}],\"allows\":[{}]}}\n",
                 json_str(cli::VERSION),
                 json_str(file_name),
                 json_str(name),
                 json_str(dialect),
+                opts.strict || checked.strict,
                 queries.join(","),
                 allows.join(",")
             );
