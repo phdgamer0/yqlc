@@ -33,10 +33,10 @@ Every value is what its type says or the statement fails: parameters, and column
 
 ## Documentation
 
-- **[The YQL Programming Language](docs/BOOK.md)**: the book. Start here. It covers the language from the first program to schema changes, the compiler, diagnostics and a cookbook.
+- **[The YQL Programming Language](docs/BOOK.md)**: the book. Start here. It covers the language from the first program to schema changes, the compiler, diagnostics, a cookbook and the tools (formatter, editor, strict builds).
 - [Language specification](docs/SPEC.md): the precise rules. It is the source of truth for the syntax.
-- [Examples](examples/README.md): 43 small programs, from beginner to advanced, all compiled and run by the test suite.
-- [Editor support](editors/README.md): VS Code extension and Neovim plugin (highlighting, plus a language server with diagnostics, quick fixes, completion and hover).
+- [Examples](examples/README.md): 52 small programs, from beginner to advanced, all compiled and run by the test suite.
+- [Editor support](editors/README.md): VS Code extension and Neovim plugin (highlighting, plus a language server with diagnostics, quick fixes, completion, hovers with result types, row counts as inlay hints, and formatting).
 
 ## Install
 
@@ -46,6 +46,9 @@ yqlc -c program.yql             # print the SQL
 yqlc -c program.yql -o out/     # one .sql file and one .json manifest per database
 yqlc connect sqlite app.db -o app.yql   # start a program for an existing database
 yqlc explain E0301              # explain an error code or lint
+yqlc fmt .                      # format every .yql and .sql file (--check for CI)
+yqlc fix program.yql            # apply the fixes that cannot change what the program does
+yqlc -c program.yql --strict    # the strictest checking (also `#strict;` in the file)
 ```
 
 ## Status
@@ -59,6 +62,9 @@ yqlc explain E0301              # explain an error code or lint
 - `if`/`match`, subqueries (also as values and in joins), set operations and recursive CTEs
 - record types, `let` inside functions, modules (`use`) and a checked `raw<T>` escape hatch
 - table changes: `create table`, `add_column`, `drop`, views, …
+- CHECK constraints (`@check`) and enums, read as facts: constant writes they reject are errors, and arithmetic they bound needs no run-time check
+- triggers (`let trigger … = Db.T.after_insert().run(…)!;`) and views made writable by `instead of` triggers
+- tools: a formatter for YQL and SQL, `yqlc fix`, strict builds, and a language server
 
 PostgreSQL, MySQL and T-SQL are designed in the spec but not built yet. The book's [Appendix E](docs/BOOK.md#appendix-e-what-is-not-implemented-yet) lists what is still missing.
 
