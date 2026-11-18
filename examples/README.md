@@ -63,3 +63,4 @@ of them and runs the SQL they produce on Chinook (programs that write run on a p
 | [49_triggers.yql](49_triggers.yql) | Triggers (`before` / `after` / `instead of`), `old` and `new`, `fail("…")`, and writing through a view to hide rows instead of deleting them |
 | [50_checks_and_enums.yql](50_checks_and_enums.yql) | `@check(...)` constraints and enums: typos and rejected constant writes caught at compile time, arithmetic on bounded columns without overflow checks |
 | [51_strict.yql](51_strict.yql) | `#strict;`: pedantic lints on, wrong-result / slow-query / unsafe-write lints as errors, exceptions with reasons |
+| [52_cookbook.yql](52_cookbook.yql) | Cookbook recipes: keyset pagination, an enum status column, an audit-log trigger, a recursive walk down a tree, CHECK-bounded arithmetic |
