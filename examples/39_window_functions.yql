@@ -9,61 +9,85 @@
 #allow(unenforced_types, "Chinook stores every date as canonical text, YYYY-MM-DD HH:MM:SS");
 
 -- position of each track within its album, and the album's size, without collapsing rows
-Music.Track.where(.TrackId <= 30).order_by(.TrackId).select(
-  .TrackId,
-  .Name,
-  row_number().over(partition_by: .AlbumId, order_by: [.Milliseconds.desc(), .TrackId]) as longest_pos,
-  count().over(partition_by: .AlbumId) as album_tracks
-)!;
+Music.Track
+    .where(.TrackId <= 30)
+    .order_by(.TrackId)
+    .select(
+        .TrackId,
+        .Name,
+        row_number().over(
+            partition_by: .AlbumId,
+            order_by: [.Milliseconds.desc(), .TrackId],
+        ) as longest_pos,
+        count().over(partition_by: .AlbumId) as album_tracks,
+    )!;
 
 -- ranks with ties: rank leaves gaps, dense_rank does not; ntile splits into buckets
-Music.Track.where(.TrackId <= 20).order_by(.TrackId).select(
-  .TrackId,
-  .Milliseconds // 60000 as minutes,
-  rank().over(order_by: .Milliseconds // 60000) as rank,
-  dense_rank().over(order_by: .Milliseconds // 60000) as dense,
-  ntile(4).over(order_by: .TrackId) as quartile,
-  percent_rank().over(order_by: .TrackId) as pct,
-  cume_dist().over(order_by: .TrackId) as cume
-)!;
+Music.Track
+    .where(.TrackId <= 20)
+    .order_by(.TrackId)
+    .select(
+        .TrackId,
+        .Milliseconds // 60000 as minutes,
+        rank().over(order_by: .Milliseconds // 60000) as rank,
+        dense_rank().over(order_by: .Milliseconds // 60000) as dense,
+        ntile(4).over(order_by: .TrackId) as quartile,
+        percent_rank().over(order_by: .TrackId) as pct,
+        cume_dist().over(order_by: .TrackId) as cume,
+    )!;
 
 -- a running total: an aggregate with `order_by:` adds up the rows so far
-Music.Track.where((.AlbumId ?? 0) == 1).order_by(.TrackId).select(
-  .Name,
-  .Milliseconds,
-  sum(.Milliseconds).over(order_by: .TrackId) as running_ms,
-  first_value(.Name).over(order_by: .TrackId) as opener
-)!;
+Music.Track
+    .where((.AlbumId ?? 0) == 1)
+    .order_by(.TrackId)
+    .select(
+        .Name,
+        .Milliseconds,
+        sum(.Milliseconds).over(order_by: .TrackId) as running_ms,
+        first_value(.Name).over(order_by: .TrackId) as opener,
+    )!;
 
 -- neighbouring rows: `lag` is nullable unless given a default
-Music.Track.where(.TrackId <= 10).order_by(.TrackId).select(
-  .TrackId,
-  lag(.Name).over(order_by: .TrackId) as previous,
-  (lag(.Name).over(order_by: .TrackId) ?? "(first)") as previous_or_first,
-  lead(.Milliseconds, 2, 0).over(order_by: .TrackId) as two_ahead_ms
-)!;
+Music.Track
+    .where(.TrackId <= 10)
+    .order_by(.TrackId)
+    .select(
+        .TrackId,
+        lag(.Name).over(order_by: .TrackId) as previous,
+        (lag(.Name).over(order_by: .TrackId) ?? "(first)") as previous_or_first,
+        lead(.Milliseconds, 2, 0).over(order_by: .TrackId) as two_ahead_ms,
+    )!;
 
 -- top 3 per group: number the rows in a `let`, then filter on the number
-let ranked = Music.Track.all_rows().join(Music.Album)
-  .select(
-    .Album.Title as album,
-    .Track.Name as track,
-    row_number().over(partition_by: .Album.AlbumId, order_by: [.Track.Milliseconds.desc(), .Track.TrackId]) as pos
-  );
+let ranked = Music.Track
+    .all_rows()
+    .join(Music.Album)
+    .select(
+        .Album.Title as album,
+        .Track.Name as track,
+        row_number().over(
+            partition_by: .Album.AlbumId,
+            order_by: [.Track.Milliseconds.desc(), .Track.TrackId],
+        ) as pos,
+    );
 ranked.where(.pos <= 3).order_by(.album, .pos).limit(30).select(.album, .pos, .track)!;
 
 -- windows over groups may use the group's aggregates, also in `.order_by`
-Music.Track.all_rows()
-  .group_by(.GenreId)
-  .order_by(rank().over(order_by: count().desc()), .GenreId)
-  .select(.GenreId, count() as tracks, rank().over(order_by: count().desc()) as place)!;
+Music.Track
+    .all_rows()
+    .group_by(.GenreId)
+    .order_by(rank().over(order_by: count().desc()), .GenreId)
+    .select(.GenreId, count() as tracks, rank().over(order_by: count().desc()) as place)!;
 
 --- A customer's invoices with the days since the previous one (0 for the first).
 fn invoice_gaps(customer: i64) = Music.Invoice
-  .where(.CustomerId == customer)
-  .order_by(.InvoiceDate, .InvoiceId)
-  .select(
-    .InvoiceId,
-    .InvoiceDate,
-    .InvoiceDate.diff_days(lag(.InvoiceDate, 1, .InvoiceDate).over(order_by: [.InvoiceDate, .InvoiceId])) as days_since_previous
-  )!;
+    .where(.CustomerId == customer)
+    .order_by(.InvoiceDate, .InvoiceId)
+    .select(
+        .InvoiceId,
+        .InvoiceDate,
+        .InvoiceDate.diff_days(lag(.InvoiceDate, 1, .InvoiceDate).over(order_by: [
+            .InvoiceDate,
+            .InvoiceId,
+        ])) as days_since_previous,
+    )!;

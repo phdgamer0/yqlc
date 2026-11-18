@@ -17,16 +17,20 @@ Music.Genre.insert({ Name: "Ambient" }).returning(.GenreId, .Name)!;
 Music.Artist.insert({ ArtistId: 1000, Name: null })!;
 
 -- copy rows from a query; output names are matched to columns, so rename with `as`
-Music.Genre.insert(Music.MediaType.where(.MediaTypeId < 3).select(.MediaTypeId + 100 as GenreId, .Name))!;
+Music.Genre.insert(Music.MediaType
+    .where(.MediaTypeId < 3)
+    .select(.MediaTypeId + 100 as GenreId, .Name))!;
 
 -- a full row with every kind of column
-Music.Track.insert({
-  Name: "Night Drive",
-  AlbumId: 1,
-  MediaTypeId: 1,
-  GenreId: 30,
-  Composer: "Unknown",
-  Milliseconds: 245000,
-  Bytes: null,
-  UnitPrice: 0.99d
-}).returning(.TrackId)!;
+Music.Track
+    .insert({
+        Name:         "Night Drive",
+        AlbumId:      1,
+        MediaTypeId:  1,
+        GenreId:      30,
+        Composer:     "Unknown",
+        Milliseconds: 245000,
+        Bytes:        null,
+        UnitPrice:    0.99d,
+    })
+    .returning(.TrackId)!;

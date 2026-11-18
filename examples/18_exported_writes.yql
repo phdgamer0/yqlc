@@ -8,18 +8,22 @@
 fn add_media_type(name: String) = Music.MediaType.insert({ Name: name.truncate(120) })!;
 
 --- Adds a genre and returns its new id.
-fn add_genre(name: String) -> i64 = Music.Genre.insert({ Name: name.truncate(120) }).returning(.GenreId)!;
+fn add_genre(name: String) -> i64 = Music.Genre
+    .insert({ Name: name.truncate(120) })
+    .returning(.GenreId)!;
 
 --- Renames a playlist; returns the number of changed rows.
-fn rename_playlist(id: i64, name: String) = Music.Playlist.where(.PlaylistId == id).update({ Name: name.truncate(120) })!;
+fn rename_playlist(id: i64, name: String) = Music.Playlist
+    .where(.PlaylistId == id)
+    .update({ Name: name.truncate(120) })!;
 
 --- Changes the price of every track of an album, returning what changed.
 fn reprice_album(album: i64, price: Decimal) = Music.Track
-  .where((.AlbumId ?? 0) == album)
-  .update({ UnitPrice: price })
-  .returning(.TrackId, .UnitPrice)!;
+    .where((.AlbumId ?? 0) == album)
+    .update({ UnitPrice: price })
+    .returning(.TrackId, .UnitPrice)!;
 
 --- Removes a track from a playlist.
 fn remove_from_playlist(playlist: i64, track: i64) = Music.PlaylistTrack
-  .where(.PlaylistId == playlist && .TrackId == track)
-  .delete()!;
+    .where(.PlaylistId == playlist && .TrackId == track)
+    .delete()!;

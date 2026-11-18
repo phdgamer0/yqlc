@@ -17,6 +17,26 @@ pub enum Encoding {
     Utf8,
 }
 
+/// What a statement returns, for a hover.
+fn result_md(st: &crate::StmtSummary, doc: &Doc) -> String {
+    let mut md = String::new();
+    if let Some(n) = &st.export {
+        md.push_str(&format!("exported as `{n}`\n\n"));
+    }
+    if st.cols.is_empty() {
+        md.push_str("returns no rows");
+    }
+    else {
+        let cols: Vec<String> = st.cols.iter().map(|(n, t)| format!("    {n}: {t},")).collect();
+        md.push_str(&format!("returns {}:\n\n```yql\n{{\n{}\n}}\n```", if st.one { "at most one row" } else { "rows" }, cols.join("\n")));
+    }
+    let stmt = &doc.text[st.span.clone()];
+    if let Some((_, c)) = doc.counts.iter().find(|(s, _)| s == stmt) {
+        md.push_str(&format!("\n\ncounted when the file was opened or saved: {c}"));
+    }
+    md
+}
+
 /// Converts between byte offsets and LSP positions in one text.
 pub struct Lines<'a> {
     text: &'a str,
@@ -108,6 +128,8 @@ struct Doc {
     /// Row counts from the last compile that counted (on open and save): the text of the
     /// statement and what was counted. Kept while the document is edited.
     counts: Vec<(String, String)>,
+    /// The columns of the `let`s and views of the last compile.
+    lets: Vec<(String, Vec<(String, crate::types::Ty)>)>,
 }
 
 pub struct Server {
@@ -190,7 +212,7 @@ impl Server {
             ("textDocument/didOpen", _) => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let text = params["textDocument"]["text"].as_str().unwrap_or("").to_string();
-                self.docs.insert(uri.clone(), Doc { text, diags: Vec::new(), stmts: Vec::new(), counts: Vec::new() });
+                self.docs.insert(uri.clone(), Doc { text, diags: Vec::new(), stmts: Vec::new(), counts: Vec::new(), lets: Vec::new() });
                 self.check(&uri, true);
             }
             ("textDocument/didChange", _) => {
@@ -317,6 +339,7 @@ impl Server {
         // positions in files imported with `use` are shown at the `use`
         let mut diags = compiled.modules.in_main_file(&compiled.diags, text.len());
         doc.stmts = compiled.statements.iter().filter(|s| s.span.end <= text.len()).cloned().collect();
+        doc.lets = compiled.lets.clone();
         // counts become inlay hints, not diagnostics (a count over a threshold stays one)
         let counted = |d: &Diagnostic| d.severity == Severity::Info && matches!(d.code_str().as_str(), "impact" | "rows");
         if count {
@@ -436,25 +459,30 @@ impl Server {
         if doc.text.get(at..).is_some_and(|t| t.starts_with('!'))
             && let Some(st) = doc.stmts.iter().find(|st| doc.text.get(st.span.end..at).is_some_and(|gap| gap.trim().is_empty()))
         {
-            let mut md = String::new();
-            if let Some(n) = &st.export {
-                md.push_str(&format!("exported as `{n}`\n\n"));
-            }
-            if st.cols.is_empty() {
-                md.push_str("returns no rows");
-            }
-            else {
-                let cols: Vec<String> = st.cols.iter().map(|(n, t)| format!("    {n}: {t},")).collect();
-                md.push_str(&format!("returns {}:\n\n```yql\n{{\n{}\n}}\n```", if st.one { "at most one row" } else { "rows" }, cols.join("\n")));
-            }
-            let stmt = &doc.text[st.span.clone()];
-            if let Some((_, c)) = doc.counts.iter().find(|(s, _)| s == stmt) {
-                md.push_str(&format!("\n\ncounted when the file was opened or saved: {c}"));
-            }
+            let md = result_md(st, doc);
             return json!({ "contents": { "kind": "markdown", "value": md }, "range": lines.range(&(at..at + 1)) });
         }
         // the meaning of the name under the cursor, then any diagnostic there
-        let info = ctx.as_ref().and_then(|c| crate::ide::hover(&doc.text, at, c));
+        let info = ctx.as_ref().and_then(|c| crate::ide::hover(&doc.text, at, c)).map(|(s, i)| {
+            // a `let` or view: also its columns, as the compiler typed them
+            let name = doc.text.get(s.clone()).unwrap_or("");
+            match doc.lets.iter().find(|(n, _)| n == name) {
+                Some((_, cols)) if !cols.is_empty() => {
+                    let cols: Vec<String> = cols.iter().map(|(n, t)| format!("    {n}: {t},")).collect();
+                    (s, format!("{i}\n\nits rows:\n\n```yql\n{{\n{}\n}}\n```", cols.join("\n")))
+                }
+                _ => (s, i),
+            }
+        });
+        // in a statement: what the statement returns (after the doc of a method called there)
+        let stmt = doc.stmts.iter().find(|st| st.span.start <= at && at < st.span.end);
+        let info = match (info, stmt) {
+            (Some((sp, i)), Some(st)) if sp.start > 0 && doc.text[..sp.start].ends_with('.') && doc.text[sp.end..].starts_with('(') => Some((sp, format!("{i}\n\n---\n\nthe statement {}", result_md(st, doc)))),
+            (Some(x), _) => Some(x),
+            (None, Some(st)) => Some((st.span.clone(), result_md(st, doc))),
+            (None, None) => None,
+        };
+
         // the innermost diagnostic under the cursor
         let hit = doc.diags.iter().filter_map(|d| d.primary_span().map(|s| (d, s))).filter(|(_, s)| s.start <= at && at <= s.end).min_by_key(|(_, s)| s.end - s.start);
         if let Some((d, s)) = hit {

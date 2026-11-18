@@ -5,28 +5,41 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- rename genre 1 if it exists, create it otherwise
-Music.Genre.insert({ GenreId: 1, Name: "Rock & Roll" }).on_conflict(.GenreId).update({ Name: "Rock & Roll" })!;
+Music.Genre
+    .insert({ GenreId: 1, Name: "Rock & Roll" })
+    .on_conflict(.GenreId)
+    .update({ Name: "Rock & Roll" })!;
 
 -- add a genre only if the id is free
 Music.Genre.insert({ GenreId: 2, Name: "Jazz" }).on_conflict(.GenreId).ignore()!;
 
 -- add a track to a playlist; adding it twice is harmless (composite key)
-Music.PlaylistTrack.insert({ PlaylistId: 1, TrackId: 1 }).on_conflict(.PlaylistId, .TrackId).ignore()!;
+Music.PlaylistTrack
+    .insert({ PlaylistId: 1, TrackId: 1 })
+    .on_conflict(.PlaylistId, .TrackId)
+    .ignore()!;
 
 -- the update may use the existing row's values
-Music.Track.insert({ TrackId: 1, Name: "For Those About To Rock", MediaTypeId: 1, Milliseconds: 343719, UnitPrice: 0.99d })
-  .on_conflict(.TrackId)
-  .update({ Milliseconds: .Milliseconds + 1 })
-  .returning(.TrackId, .Milliseconds)!;
+Music.Track
+    .insert({
+        TrackId:      1,
+        Name:         "For Those About To Rock",
+        MediaTypeId:  1,
+        Milliseconds: 343719,
+        UnitPrice:    0.99d,
+    })
+    .on_conflict(.TrackId)
+    .update({ Milliseconds: .Milliseconds + 1 })
+    .returning(.TrackId, .Milliseconds)!;
 
 --- Creates or renames a playlist.
 fn save_playlist(id: i64, name: String) = Music.Playlist
-  .insert({ PlaylistId: id, Name: name.truncate(120) })
-  .on_conflict(.PlaylistId)
-  .update({ Name: name.truncate(120) })!;
+    .insert({ PlaylistId: id, Name: name.truncate(120) })
+    .on_conflict(.PlaylistId)
+    .update({ Name: name.truncate(120) })!;
 
 --- Copies the media types into the genres, keeping genres that already exist.
 fn import_media_types() = Music.Genre
-  .insert(Music.MediaType.all_rows().select(.MediaTypeId + 200 as GenreId, .Name))
-  .on_conflict(.GenreId)
-  .ignore()!;
+    .insert(Music.MediaType.all_rows().select(.MediaTypeId + 200 as GenreId, .Name))
+    .on_conflict(.GenreId)
+    .ignore()!;

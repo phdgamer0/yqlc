@@ -10,7 +10,11 @@ alias long_track = .Milliseconds > 6 * 60 * 1000;
 alias cheap = .UnitPrice < 1.0d;
 
 -- mixed_logic: `&&` inside `||` needs parentheses
-Music.Track.where((long_track && cheap) || .TrackId == 1).order_by(.TrackId).limit(5).select(.Name)!;
+Music.Track
+    .where((long_track && cheap) || .TrackId == 1)
+    .order_by(.TrackId)
+    .limit(5)
+    .select(.Name)!;
 
 -- implicit_order: a limit needs an order, unless the query has at most one row anyway
 Music.Track.where(long_track).order_by(.Milliseconds.desc(), .TrackId).first().select(.Name)!;
@@ -19,5 +23,12 @@ Music.Track.where(long_track).order_by(.Milliseconds.desc(), .TrackId).first().s
 fn track(id: i64) = Music.Track.where(.TrackId == id).select(.Name).first()!;
 
 -- long_chain: more than 8 calls in a row are split with `let`
-let per_album = Music.Track.where(long_track).group_by(.AlbumId).select(.AlbumId, count() as long_tracks);
-per_album.where(.long_tracks > 1).order_by(.long_tracks.desc(), .AlbumId).limit(3).select(.AlbumId, .long_tracks)!;
+let per_album = Music.Track
+    .where(long_track)
+    .group_by(.AlbumId)
+    .select(.AlbumId, count() as long_tracks);
+per_album
+    .where(.long_tracks > 1)
+    .order_by(.long_tracks.desc(), .AlbumId)
+    .limit(3)
+    .select(.AlbumId, .long_tracks)!;

@@ -3,17 +3,33 @@
 -- required unless the arms are `true` and `false`, so every value is covered.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
-Music.Track.where(.TrackId < 30).select(
-  .Name,
-  match .MediaTypeId { 1 => "MPEG", 2 => "AAC (protected)", 5 => "AAC", _ => "video or other" } as format
-)!;
+Music.Track
+    .where(.TrackId < 30)
+    .select(
+        .Name,
+        match .MediaTypeId {
+            1 => "MPEG",
+            2 => "AAC (protected)",
+            5 => "AAC",
+            _ => "video or other",
+        } as format,
+    )!;
 
 -- matching on strings, with a nullable column defaulted first
-Music.Customer.all_rows().select(
-  .FirstName,
-  .LastName,
-  match .Country ?? "" { "USA" => "domestic", "Canada" => "domestic", "" => "unknown", _ => "international" } as market
-)!;
+Music.Customer
+    .all_rows()
+    .select(
+        .FirstName,
+        .LastName,
+        match .Country ?? "" {
+            "USA" => "domestic",
+            "Canada" => "domestic",
+            "" => "unknown",
+            _ => "international",
+        } as market,
+    )!;
 
 -- a bool match needs no `_` when both values are listed
-Music.Track.where(.TrackId < 10).select(.Name, match .Milliseconds > 300000 { true => 1, false => 0 } as is_long)!;
+Music.Track
+    .where(.TrackId < 10)
+    .select(.Name, match .Milliseconds > 300000 { true => 1, false => 0 } as is_long)!;

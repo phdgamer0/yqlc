@@ -8,25 +8,31 @@
 fn track_by_id(id: i64) -> Track? = Music.Track.where(.TrackId == id).all_cols().first()!;
 
 --- The composer of a track, if there is a track and it has a composer.
-fn composer_of(id: i64) -> String<220>? = Music.Track.where(.TrackId == id).select(.Composer).first()!;
+fn composer_of(id: i64) -> String<220>? = Music.Track
+    .where(.TrackId == id)
+    .select(.Composer)
+    .first()!;
 
 --- All track names of an album (`:many`).
-fn track_names(album: i64) -> String<200> = Music.Track.where((.AlbumId ?? 0) == album).order_by(.TrackId).select(.Name)!;
+fn track_names(album: i64) -> String<200> = Music.Track
+    .where((.AlbumId ?? 0) == album)
+    .order_by(.TrackId)
+    .select(.Name)!;
 
 --- The longest tracks of an album; the limit comes from the caller and is clamped at zero.
 fn album_top(album: i64, n: i64) = Music.Track
-  .where((.AlbumId ?? 0) == album)
-  .order_by(.Milliseconds.desc())
-  .limit(n)
-  .select(.Name, .Milliseconds)!;
+    .where((.AlbumId ?? 0) == album)
+    .order_by(.Milliseconds.desc())
+    .limit(n)
+    .select(.Name, .Milliseconds)!;
 
 --- A page of artists in name order.
 fn artist_page(size: i64, skip: i64) = Music.Artist
-  .where(.Name.is_some())
-  .order_by(.Name)
-  .offset(skip)
-  .limit(size)
-  .select(.ArtistId, .Name)!;
+    .where(.Name.is_some())
+    .order_by(.Name)
+    .offset(skip)
+    .limit(size)
+    .select(.ArtistId, .Name)!;
 
 --- Every genre (no parameters).
 fn all_genres() = Music.Genre.all_rows().order_by(.GenreId).all_cols()!;

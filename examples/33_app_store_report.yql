@@ -5,54 +5,72 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- one row per sold line, with what the report needs
-let sales = Music.InvoiceLine.all_rows()
-  .join(Music.Invoice)
-  .join(Music.Track)
-  .select(
-    .Invoice.CustomerId,
-    .Track.TrackId,
-    .Track.GenreId,
-    .InvoiceLine.Quantity,
-    .InvoiceLine.UnitPrice
-  );
+let sales = Music.InvoiceLine
+    .all_rows()
+    .join(Music.Invoice)
+    .join(Music.Track)
+    .select(
+        .Invoice.CustomerId,
+        .Track.TrackId,
+        .Track.GenreId,
+        .InvoiceLine.Quantity,
+        .InvoiceLine.UnitPrice,
+    );
 
 --- Revenue per genre, best first, for genres with more than 100 sales.
 #allow(inexact_decimal, "report values are rounded to cents for display")
-fn revenue_by_genre() = sales.all_rows()
-  .left_join(Music.Genre, (s, g) => s.GenreId == g.GenreId)
-  .group_by((s, g) => g.Name)
-  .select((s, g) => ((g.Name ?? "(none)") as genre, count() as lines, sum(s.UnitPrice * Decimal(s.Quantity)) as revenue))
-  .where(.lines > 100)
-  .order_by((s, g) => sum(s.UnitPrice * Decimal(s.Quantity)).desc())!;
+fn revenue_by_genre() = sales
+    .all_rows()
+    .left_join(Music.Genre, (s, g) => s.GenreId == g.GenreId)
+    .group_by((s, g) => g.Name)
+    .select((s, g) => (
+        (g.Name ?? "(none)") as genre,
+        count() as lines,
+        sum(s.UnitPrice * Decimal(s.Quantity)) as revenue
+    ))
+    .where(.lines > 100)
+    .order_by((s, g) => sum(s.UnitPrice * Decimal(s.Quantity)).desc())!;
 
 --- Revenue per billing country in a period.
 #allow(inexact_decimal, "report values are rounded to cents for display")
 fn revenue_by_country(from: DateTime, until: DateTime) = Music.Invoice
-  .where(.InvoiceDate >= from && .InvoiceDate < until)
-  .group_by(.BillingCountry)
-  .select((.BillingCountry ?? "(unknown)") as country, count() as invoices, sum(.Total) as revenue)
-  .order_by(sum(.Total).desc())!;
+    .where(.InvoiceDate >= from && .InvoiceDate < until)
+    .group_by(.BillingCountry)
+    .select(
+        (.BillingCountry ?? "(unknown)") as country,
+        count() as invoices,
+        sum(.Total) as revenue,
+    )
+    .order_by(sum(.Total).desc())!;
 
 --- The best customers by number of tracks bought.
-fn top_customers(n: i64) = sales.all_rows()
-  .join(Music.Customer, (s, c) => s.CustomerId == c.CustomerId)
-  .group_by((s, c) => (c.CustomerId, c.FirstName, c.LastName))
-  .select((s, c) => (c.FirstName, c.LastName, sum(s.Quantity) as tracks_bought))
-  .order_by((s, c) => (sum(s.Quantity).desc(), c.CustomerId))
-  .limit(n)!;
+fn top_customers(n: i64) = sales
+    .all_rows()
+    .join(Music.Customer, (s, c) => s.CustomerId == c.CustomerId)
+    .group_by((s, c) => (c.CustomerId, c.FirstName, c.LastName))
+    .select((s, c) => (c.FirstName, c.LastName, sum(s.Quantity) as tracks_bought))
+    .order_by((s, c) => (sum(s.Quantity).desc(), c.CustomerId))
+    .limit(n)!;
 
 --- Tracks that sold at least `min_sales` times, with their album.
-fn best_sellers(min_sales: i64) = Music.Track.all_rows()
-  .join(Music.Album)
-  .join(Music.InvoiceLine)
-  .group_by(.Track.TrackId, .Track.Name, .Album.Title)
-  .select(.Track.Name, .Album.Title as album, count() as sold)
-  .where(.sold >= min_sales)
-  .order_by(count().desc(), .Track.Name)!;
+fn best_sellers(min_sales: i64) = Music.Track
+    .all_rows()
+    .join(Music.Album)
+    .join(Music.InvoiceLine)
+    .group_by(.Track.TrackId, .Track.Name, .Album.Title)
+    .select(.Track.Name, .Album.Title as album, count() as sold)
+    .where(.sold >= min_sales)
+    .order_by(count().desc(), .Track.Name)!;
 
 -- a one-off summary for the report header
 #allow(inexact_decimal, "summary figure, rounded for display")
-Music.Invoice.all_rows().select(count() as invoices, (sum(.Total) ?? 0d) as revenue, (min(.InvoiceDate) ?? datetime"2000-01-01 00:00:00") as first_sale)!;
+Music.Invoice
+    .all_rows()
+    .select(
+        count() as invoices,
+        (sum(.Total) ?? 0d) as revenue,
+        (min(.InvoiceDate) ?? datetime"2000-01-01 00:00:00") as first_sale,
+    )!;
 
 -- tracks that never sold
 Music.Track.where(!.TrackId.in(sales.all_rows().select(.TrackId))).select(count() as never_sold)!;

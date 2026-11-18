@@ -5,14 +5,14 @@
 
 --- A review of a track by a customer.
 Music.create table Review {
-    id: i64 @pk @auto,
-    track: i64 @ref(Music.Track.TrackId) @on_delete(cascade),
+    id:       i64 @pk @auto,
+    track:    i64 @ref(Music.Track.TrackId) @on_delete(cascade),
     customer: i64? @ref(Music.Customer.CustomerId) @on_delete(set_null),
-    stars: i64,
-    title: String<80>,
-    body: String?,
+    stars:    i64,
+    title:    String<80>,
+    body:     String?,
     verified: bool = false,
-    created: DateTime = now(),
+    created:  DateTime = now(),
     @index(track, stars),
 }!;
 
@@ -28,7 +28,9 @@ Music.Track.add_column(featured: bool = false)!;
 Music.Track.add_index(.rating)!;
 
 -- Fill the new column from the reviews.
-Music.Track.where(.TrackId.in(Music.Review.where(.stars >= 4).select(.track))).update({ featured: true })!;
+Music.Track
+    .where(.TrackId.in(Music.Review.where(.stars >= 4).select(.track)))
+    .update({ featured: true })!;
 
 --- Featured tracks with their best review.
 fn featured_tracks(min_stars: i64) = Music.Track

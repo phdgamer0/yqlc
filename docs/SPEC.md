@@ -653,7 +653,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 | `like_param` | warn | a parameter in a `.like(...)` pattern, where the caller controls the wildcards |
 | `useless_default` | warn | `x ?? d` where `x` is not nullable |
 | `self_assignment` | warn | an update that sets a column to itself (`{ Name: .Name }`); the fix removes the field (maybe incorrect: an `update of (col)` trigger still sees it set) |
-| `redundant_query` | warn | a condition that is already part of the same filter (joined with `&&`, or another `.where` of the query; a grouped `where` too), or a statement of the script that repeats an earlier one on the same database with nothing written to its tables or the schema in between: a query (it reads the same rows), a delete (its rows are gone), an update that sets only constants. Not judged: inserts, exported fns, statements that read the clock or call `random` |
+| `redundant_query` | warn | a condition that is already part of the same filter (joined with `&&`, or another `.where` of the query; a grouped `where` too), or a statement of the script that repeats an earlier one on the same database with nothing written to its tables or the schema in between: a query (it reads the same rows), a delete (its rows are gone), an update that sets only constants. Not judged: inserts, exported fns, statements that read the clock or call `random`. Also a `.select(...)` / `.all_cols()` before `.exists()`, which reads no column (not with grouping, set operations, aggregates or `.distinct()`; machine-applicable fix: remove it) |
 | `useless_null_check` | warn | `.is_null()` / `.is_some()` on a value that is never NULL |
 | `useless_outer_join` | warn | a `left_join` / `right_join` whose condition is exactly a foreign key on NOT NULL columns, so every row has a match (while the foreign key holds; SQLite checks foreign keys only with `PRAGMA foreign_keys = ON`, so the optimizer never turns it into an inner join); or a later `.where(...)` conjunct that requires the optional side to be non-NULL (`.x.is_some()`, `(x ?? d) op r` where `d op r` is false), which drops every row the outer join added |
 | `unused_join` | warn | a joined table that nothing reads outside its own join condition (not judged on queries that group or aggregate, where a join may be there to count matches) |
@@ -1779,7 +1779,7 @@ ignore_check_constraints`, which the data must not have been written with.
 files in place (by extension; directories are searched recursively, skipping hidden directories,
 `target` and `node_modules`). `-` reads standard input and prints the result; its language is
 `--lang` (default `yql`). With `--check` nothing is written: unformatted files are listed and the exit
-code is 1. Errors (an unreadable file, an invalid setting, code that cannot be formatted) exit 2;
+code is 1, and a line diff of each shows what would change. Errors (an unreadable file, an invalid setting, code that cannot be formatted) exit 2;
 other files are still formatted.
 
 **Settings** come from `yqlfmt.toml`, in the file's directory or the nearest one above it (for
@@ -1805,7 +1805,9 @@ idempotent.
   lines while the chain stays on one.
 - Brackets that do not fit get one element per line, indented, and a trailing comma (in braces,
   lists and call arguments; not in lambda parameters or tuples). A sole argument that ends with a
-  bracket hugs it (`.insert({` … `})`). `create table` columns are always one per line.
+  bracket hugs it (`.insert({` … `})`). `create table` columns are always one per line. In braces
+  with two or more `name: value` elements (columns, record fields), the values line up (spaces after
+  the `:`) whenever the braces take several lines.
 - Blocks of statements (`fn` bodies, `.run(…)`, `tx`) are one statement per line; the branches of
   `if … else …` break together.
 - Items are separated by one line break; one empty line in the source is kept, more become one.

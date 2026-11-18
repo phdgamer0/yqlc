@@ -5,9 +5,10 @@
 
 let long_tracks = Music.Track.where(.Milliseconds > 600000).select(.Name, .Milliseconds);
 
-let album_sizes = Music.Track.all_rows()
-  .group_by(.AlbumId)
-  .select(.AlbumId, count() as tracks, sum(.Milliseconds) as total_ms);
+let album_sizes = Music.Track
+    .all_rows()
+    .group_by(.AlbumId)
+    .select(.AlbumId, count() as tracks, sum(.Milliseconds) as total_ms);
 
 -- use a `let` like a table
 long_tracks.all_rows().order_by(.Milliseconds.desc()).limit(5).select(.Name, .Milliseconds)!;
@@ -18,6 +19,6 @@ big_albums.all_rows().order_by(.tracks.desc()).all_cols()!;
 
 -- a `let` joined to a table needs an explicit condition
 Music.Album
-  .join(album_sizes, (a, s) => a.AlbumId == s.AlbumId)
-  .where((a, s) => s.total_ms > 7200000)
-  .select((a, s) => (a.Title, s.tracks, s.total_ms))!;
+    .join(album_sizes, (a, s) => a.AlbumId == s.AlbumId)
+    .where((a, s) => s.total_ms > 7200000)
+    .select((a, s) => (a.Title, s.tracks, s.total_ms))!;

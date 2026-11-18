@@ -11,24 +11,28 @@
 
 -- parts of a date are `i32`, so compare them with `i32` literals
 Music.Invoice
-  .where(.InvoiceDate.year() == 2022i32 && .InvoiceDate.month() == 3i32)
-  .order_by(.InvoiceId)
-  .select(.InvoiceId, .InvoiceDate.day() as day, .InvoiceDate.hour() as hour)!;
+    .where(.InvoiceDate.year() == 2022i32 && .InvoiceDate.month() == 3i32)
+    .order_by(.InvoiceId)
+    .select(.InvoiceId, .InvoiceDate.day() as day, .InvoiceDate.hour() as hour)!;
 
 -- invoices per year, grouped by an expression
-Music.Invoice.all_rows()
-  .group_by(.InvoiceDate.year())
-  .order_by(.InvoiceDate.year())
-  .select(.InvoiceDate.year() as year, count() as invoices)!;
+Music.Invoice
+    .all_rows()
+    .group_by(.InvoiceDate.year())
+    .order_by(.InvoiceDate.year())
+    .select(.InvoiceDate.year() as year, count() as invoices)!;
 
 -- interval arithmetic: a `DateTime` takes any interval, a `Date` only days, months and years
-Music.Invoice.where(.InvoiceId <= 3).order_by(.InvoiceId).select(
-  .InvoiceId,
-  .InvoiceDate + days(30) as due,
-  .InvoiceDate - hours(6) as six_hours_earlier,
-  .InvoiceDate.date() + months(1) as next_month,
-  .InvoiceDate.date() + years(1) as next_year
-)!;
+Music.Invoice
+    .where(.InvoiceId <= 3)
+    .order_by(.InvoiceId)
+    .select(
+        .InvoiceId,
+        .InvoiceDate + days(30) as due,
+        .InvoiceDate - hours(6) as six_hours_earlier,
+        .InvoiceDate.date() + months(1) as next_month,
+        .InvoiceDate.date() + years(1) as next_year,
+    )!;
 
 -- SQLite lets the day overflow: Jan 31 + 1 month is Mar 2
 Music.Genre.where(.GenreId == 1).select(date"2024-01-31" + months(1) as overflowed)!;
@@ -37,30 +41,32 @@ Music.Genre.where(.GenreId == 1).select(date"2024-01-31" + months(1) as overflow
 Music.Invoice.where(.InvoiceDate < now()).select(count() as past_invoices)!;
 
 -- days between two dates, and conversions between Date, DateTime and Time
-Music.Invoice.where(.InvoiceId == 1).select(
-  date"2025-12-31".diff_days(.InvoiceDate.date()) as days_to_new_year,
-  Date(.InvoiceDate) as day,
-  Time(.InvoiceDate) as time_of_day,
-  DateTime(date"2024-05-06") as midnight
-)!;
+Music.Invoice
+    .where(.InvoiceId == 1)
+    .select(
+        date"2025-12-31".diff_days(.InvoiceDate.date()) as days_to_new_year,
+        Date(.InvoiceDate) as day,
+        Time(.InvoiceDate) as time_of_day,
+        DateTime(date"2024-05-06") as midnight,
+    )!;
 
 -- text to a date may fail (SQLite gives NULL), so the result is nullable
 Music.Genre.where(.GenreId == 1).select((Date("2024-05-06") ?? date"1970-01-01") as parsed)!;
 
 --- Invoices of the week before a moment chosen by the application.
 fn week_before(since: DateTime) = Music.Invoice
-  .where(.InvoiceDate >= since - days(7) && .InvoiceDate < since)
-  .order_by(.InvoiceDate, .InvoiceId)
-  .select(.InvoiceId, .InvoiceDate, .Total)!;
+    .where(.InvoiceDate >= since - days(7) && .InvoiceDate < since)
+    .order_by(.InvoiceDate, .InvoiceId)
+    .select(.InvoiceId, .InvoiceDate, .Total)!;
 
 --- Invoices of one year and month.
 fn invoices_in(year: i32, month: i32) = Music.Invoice
-  .where(.InvoiceDate.year() == year && .InvoiceDate.month() == month)
-  .order_by(.InvoiceId)
-  .select(.InvoiceId, .CustomerId, .Total)!;
+    .where(.InvoiceDate.year() == year && .InvoiceDate.month() == month)
+    .order_by(.InvoiceId)
+    .select(.InvoiceId, .CustomerId, .Total)!;
 
 --- Invoices older than a number of days, counted from now.
 fn older_than(n: i64) = Music.Invoice
-  .where(.InvoiceDate + days(n) < now())
-  .order_by(.InvoiceId)
-  .select(.InvoiceId)!;
+    .where(.InvoiceDate + days(n) < now())
+    .order_by(.InvoiceId)
+    .select(.InvoiceId)!;

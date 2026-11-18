@@ -4,56 +4,79 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- shared building blocks
-fn in_playlist(q: Query<PlaylistTrack>, playlist: i64) -> Query<PlaylistTrack> = q.where(.PlaylistId == playlist);
+fn in_playlist(q: Query<PlaylistTrack>, playlist: i64) -> Query<PlaylistTrack> = q.where(
+    .PlaylistId == playlist
+);
 fn display_name(name: String<120>?) = name ?? "(untitled)";
 
 --- Every playlist with its number of tracks (empty playlists included).
 #allow(count_nullable, "counts the matches of the left join, so empty playlists show 0")
-fn playlists() = Music.Playlist.all_rows()
-  .left_join(Music.PlaylistTrack)
-  .group_by(.Playlist.PlaylistId, .Playlist.Name)
-  .select(.Playlist.PlaylistId, display_name(.Playlist.Name) as name, count(.PlaylistTrack.TrackId) as tracks)
-  .order_by(.Playlist.PlaylistId)!;
+fn playlists() = Music.Playlist
+    .all_rows()
+    .left_join(Music.PlaylistTrack)
+    .group_by(.Playlist.PlaylistId, .Playlist.Name)
+    .select(
+        .Playlist.PlaylistId,
+        display_name(.Playlist.Name) as name,
+        count(.PlaylistTrack.TrackId) as tracks,
+    )
+    .order_by(.Playlist.PlaylistId)!;
 
 --- One page of a playlist's tracks, with album and artist.
 fn playlist_tracks(playlist: i64, size: i64, skip: i64) = Music.PlaylistTrack
-  .join(Music.Track)
-  .left_join(Music.Album)
-  .left_join(Music.Artist)
-  .where(.PlaylistTrack.PlaylistId == playlist)
-  .order_by(.Track.Name, .Track.TrackId)
-  .offset(skip)
-  .limit(size)
-  .select(.Track.TrackId, .Track.Name, (.Album.Title ?? "") as album, (.Artist.Name ?? "") as artist, .Track.Milliseconds)!;
+    .join(Music.Track)
+    .left_join(Music.Album)
+    .left_join(Music.Artist)
+    .where(.PlaylistTrack.PlaylistId == playlist)
+    .order_by(.Track.Name, .Track.TrackId)
+    .offset(skip)
+    .limit(size)
+    .select(
+        .Track.TrackId,
+        .Track.Name,
+        (.Album.Title ?? "") as album,
+        (.Artist.Name ?? "") as artist,
+        .Track.Milliseconds,
+    )!;
 
 --- Tracks matching a search text that are not yet on the playlist.
 fn addable_tracks(playlist: i64, text: String, max_rows: i64) = Music.Track
-  .where(.Name.contains(text))
-  .where(t => !Music.PlaylistTrack.where(p => p.PlaylistId == playlist && p.TrackId == t.TrackId).exists())
-  .order_by(.Name)
-  .limit(max_rows)
-  .select(.TrackId, .Name)!;
+    .where(.Name.contains(text))
+    .where(t => !Music.PlaylistTrack
+        .where(p => p.PlaylistId == playlist && p.TrackId == t.TrackId)
+        .exists())
+    .order_by(.Name)
+    .limit(max_rows)
+    .select(.TrackId, .Name)!;
 
 --- Creates a playlist and returns its id.
-fn create_playlist(name: String) -> i64 = Music.Playlist.insert({ Name: name.truncate(120) }).returning(.PlaylistId)!;
+fn create_playlist(name: String) -> i64 = Music.Playlist
+    .insert({ Name: name.truncate(120) })
+    .returning(.PlaylistId)!;
 
 --- Renames a playlist.
-fn rename_playlist(playlist: i64, name: String) = Music.Playlist.where(.PlaylistId == playlist).update({ Name: name.truncate(120) })!;
+fn rename_playlist(playlist: i64, name: String) = Music.Playlist
+    .where(.PlaylistId == playlist)
+    .update({ Name: name.truncate(120) })!;
 
 --- Adds a track; adding it twice does nothing.
 fn add_track(playlist: i64, track: i64) = Music.PlaylistTrack
-  .insert({ PlaylistId: playlist, TrackId: track })
-  .on_conflict(.PlaylistId, .TrackId)
-  .ignore()!;
+    .insert({ PlaylistId: playlist, TrackId: track })
+    .on_conflict(.PlaylistId, .TrackId)
+    .ignore()!;
 
 --- Removes a track.
-fn remove_track(playlist: i64, track: i64) = in_playlist(Music.PlaylistTrack, playlist).where(.TrackId == track).delete()!;
+fn remove_track(playlist: i64, track: i64) = in_playlist(Music.PlaylistTrack, playlist)
+    .where(.TrackId == track)
+    .delete()!;
 
 --- Empties a playlist and returns the removed track ids.
-fn clear_playlist(playlist: i64) = in_playlist(Music.PlaylistTrack, playlist).delete().returning(.TrackId)!;
+fn clear_playlist(playlist: i64) = in_playlist(Music.PlaylistTrack, playlist)
+    .delete()
+    .returning(.TrackId)!;
 
 --- Copies all tracks of an album into a playlist.
 fn add_album(playlist: i64, album: i64) = Music.PlaylistTrack
-  .insert(Music.Track.where((.AlbumId ?? 0) == album).select(playlist as PlaylistId, .TrackId))
-  .on_conflict(.PlaylistId, .TrackId)
-  .ignore()!;
+    .insert(Music.Track.where((.AlbumId ?? 0) == album).select(playlist as PlaylistId, .TrackId))
+    .on_conflict(.PlaylistId, .TrackId)
+    .ignore()!;
