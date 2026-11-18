@@ -9,8 +9,13 @@ fn track_by_id(id: i64) -> Track? = DB.Track.where(.TrackId == id).all_cols().fi
 
 --- The longest tracks of an album.
 fn album_tracks(album: i64, n: i64) {
-  alias of_album = (.AlbumId ?? 0) == album;
-  DB.Track.where(of_album && long(300000)).order_by(.Milliseconds.desc()).limit(n).select(.Name, .Milliseconds)!
+    alias of_album = (.AlbumId ?? 0) == album;
+    DB.Track
+        .where(of_album
+        && long(300000))
+        .order_by(.Milliseconds.desc())
+        .limit(n)
+        .select(.Name, .Milliseconds)!
 }
 
 gmail(DB.Customer).select(.FirstName, .Email)!;

@@ -11,9 +11,10 @@ Music.Album.where(.AlbumId == 1).select(.Title, .ArtistId * 10 as artist_x10)!;
 
 -- two filters, combined with AND; the word operators `and`/`or`/`not` work too
 Music.Track
-  .where(.Milliseconds > 300000)
-  .where(.MediaTypeId == 1 and not (.TrackId < 100))
-  .select(.TrackId, .Name)!;
+    .where(.Milliseconds > 300000)
+    .where(.MediaTypeId == 1
+    and not (.TrackId < 100))
+    .select(.TrackId, .Name)!;
 
 -- the column `UnitPrice` is a Decimal, so the literal must be one too (`d` suffix)
 Music.Track.where(.UnitPrice > 0.99d).select(.Name, .UnitPrice)!;

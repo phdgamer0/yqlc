@@ -521,6 +521,18 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0204", format!("a subquery on `{}` cannot be used in a query on `{db}`", q.db)).primary(q.source_span.clone(), format!("this runs on `{}`", q.db)).note("a query runs on one database"));
             return Val::Error;
         }
+        // `.exists()` reads no column: a projection before it is work for nothing. (Not with
+        // grouping, set operations, aggregates or `.distinct()`, where it decides which rows
+        // there are: `.select(.x).distinct().offset(1).exists()` asks for two different x.)
+        let plain = q.group.is_none() && q.compound.is_none() && q.distinct.is_none() && !q.select_has_agg();
+        if let Some(sp) = q.select.as_ref().map(|s| s.1.clone()).or_else(|| q.all_cols.clone()).filter(|_| plain) {
+            let what = if q.select.is_some() { "`.select(...)`" } else { "`.all_cols()`" };
+            self.emit(
+                Diagnostic::lint(Lint::RedundantQuery, format!("{what} before `.exists()` chooses columns nothing reads"))
+                    .primary(sp.clone(), "`.exists()` only asks whether there is a row")
+                    .suggest("remove it", sp, "", Applicability::MachineApplicable),
+            );
+        }
         if q.select.is_none() && q.all_cols.is_none() && q.compound.is_none() {
             q.select = Some((vec![OutCol { expr: texpr(TKind::Int(1), Ty::new(Base::I64), call.clone()), name: "one".to_string() }], call.clone()));
         }

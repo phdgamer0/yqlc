@@ -4,7 +4,9 @@
 -- length-checked and nullable parameters.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
-fn of_customer(q: Query<Invoice>, customer: i64) -> Query<Invoice> = q.where(.CustomerId == customer);
+fn of_customer(q: Query<Invoice>, customer: i64) -> Query<Invoice> = q.where(
+    .CustomerId == customer
+);
 
 --- One invoice header.
 fn get_invoice(id: i64) -> Invoice? = Music.Invoice.where(.InvoiceId == id).all_cols().first()!;
@@ -12,36 +14,66 @@ fn get_invoice(id: i64) -> Invoice? = Music.Invoice.where(.InvoiceId == id).all_
 --- The lines of an invoice with track names and line totals.
 #allow(inexact_decimal, "line totals are shown with two decimals")
 fn invoice_lines(id: i64) = Music.InvoiceLine
-  .join(Music.Track)
-  .where(.InvoiceLine.InvoiceId == id)
-  .order_by(.InvoiceLine.InvoiceLineId)
-  .select(.InvoiceLine.InvoiceLineId, .Track.Name as track, .InvoiceLine.UnitPrice, .InvoiceLine.Quantity,
-          .InvoiceLine.UnitPrice * Decimal(.InvoiceLine.Quantity) as line_total)!;
+    .join(Music.Track)
+    .where(.InvoiceLine.InvoiceId == id)
+    .order_by(.InvoiceLine.InvoiceLineId)
+    .select(
+        .InvoiceLine.InvoiceLineId,
+        .Track.Name as track,
+        .InvoiceLine.UnitPrice,
+        .InvoiceLine.Quantity,
+        .InvoiceLine.UnitPrice * Decimal(.InvoiceLine.Quantity) as line_total,
+    )!;
 
 --- A customer's invoices, newest first, optionally only since a date.
-fn customer_invoices(customer: i64, since: DateTime?, size: i64) = of_customer(Music.Invoice, customer)
-  .where(since.is_null() || .InvoiceDate >= (since ?? datetime"1900-01-01 00:00:00"))
-  .order_by(.InvoiceDate.desc(), .InvoiceId.desc())
-  .limit(size)
-  .select(.InvoiceId, .InvoiceDate, .Total)!;
+fn customer_invoices(customer: i64, since: DateTime?, size: i64) = of_customer(
+    Music.Invoice,
+    customer,
+)
+    .where(since.is_null()
+    || .InvoiceDate >= (since ?? datetime"1900-01-01 00:00:00"))
+    .order_by(.InvoiceDate.desc(), .InvoiceId.desc())
+    .limit(size)
+    .select(.InvoiceId, .InvoiceDate, .Total)!;
 
 --- Number of invoices and spending of a customer.
 #allow(inexact_decimal, "summary figure, rounded for display")
-fn customer_summary(customer: i64) = of_customer(Music.Invoice, customer)
-  .select(count() as invoices, (sum(.Total) ?? 0d) as spent)!;
+fn customer_summary(customer: i64) = of_customer(Music.Invoice, customer).select(
+    count() as invoices,
+    (sum(.Total) ?? 0d) as spent,
+)!;
 
 --- Creates an invoice with the customer's address and returns its id.
-fn create_invoice(customer: i64, at: DateTime, address: String<70>?, city: String<40>?, country: String<40>?, total: Decimal) -> i64 = Music.Invoice
-  .insert({ CustomerId: customer, InvoiceDate: at, BillingAddress: address, BillingCity: city, BillingCountry: country, Total: total })
-  .returning(.InvoiceId)!;
+fn create_invoice(
+    customer: i64,
+    at: DateTime,
+    address: String<70>?,
+    city: String<40>?,
+    country: String<40>?,
+    total: Decimal,
+) -> i64 = Music.Invoice
+    .insert({
+        CustomerId:     customer,
+        InvoiceDate:    at,
+        BillingAddress: address,
+        BillingCity:    city,
+        BillingCountry: country,
+        Total:          total,
+    })
+    .returning(.InvoiceId)!;
 
 --- Adds a line to an invoice.
 fn add_line(invoice: i64, track: i64, price: Decimal, quantity: i64) = Music.InvoiceLine
-  .insert({ InvoiceId: invoice, TrackId: track, UnitPrice: price, Quantity: quantity })
-  .returning(.InvoiceLineId)!;
+    .insert({ InvoiceId: invoice, TrackId: track, UnitPrice: price, Quantity: quantity })
+    .returning(.InvoiceLineId)!;
 
 --- Corrects the total of an invoice.
-fn set_total(id: i64, total: Decimal) = Music.Invoice.where(.InvoiceId == id).update({ Total: total })!;
+fn set_total(id: i64, total: Decimal) = Music.Invoice
+    .where(.InvoiceId == id)
+    .update({ Total: total })!;
 
 --- Deletes an invoice's lines, returning them for an audit log.
-fn delete_lines(invoice: i64) = Music.InvoiceLine.where(.InvoiceId == invoice).delete().returning(.InvoiceLineId, .TrackId, .UnitPrice, .Quantity)!;
+fn delete_lines(invoice: i64) = Music.InvoiceLine
+    .where(.InvoiceId == invoice)
+    .delete()
+    .returning(.InvoiceLineId, .TrackId, .UnitPrice, .Quantity)!;

@@ -4,52 +4,59 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- every employee with their level below the top
-let rec org = Music.Employee.where(.ReportsTo.is_null())
-  .select(.EmployeeId, .FirstName, .LastName, (.Title ?? "") as title, 0 as depth)
-  .union_all(
-    Music.Employee.all_rows()
-      .join(org, (e, o) => e.ReportsTo == o.EmployeeId)
-      .select((e, o) => (e.EmployeeId, e.FirstName, e.LastName, (e.Title ?? "") as title, o.depth + 1 as depth))
-  );
+let rec org = Music.Employee
+    .where(.ReportsTo.is_null())
+    .select(.EmployeeId, .FirstName, .LastName, (.Title ?? "") as title, 0 as depth)
+    .union_all(Music.Employee
+        .all_rows()
+        .join(org, (e, o) => e.ReportsTo == o.EmployeeId)
+        .select((e, o) => (
+            e.EmployeeId,
+            e.FirstName,
+            e.LastName,
+            (e.Title ?? "") as title,
+            o.depth + 1 as depth
+        )));
 
 -- every (manager, report) pair, at any distance
-let rec reports = Music.Employee.where(.ReportsTo.is_some())
-  .select((.ReportsTo ?? 0) as ManagerId, .EmployeeId, 1 as distance)
-  .union_all(
-    Music.Employee.all_rows()
-      .join(reports, (e, r) => e.ReportsTo == r.EmployeeId)
-      .select((e, r) => (r.ManagerId, e.EmployeeId, r.distance + 1 as distance))
-  );
+let rec reports = Music.Employee
+    .where(.ReportsTo.is_some())
+    .select((.ReportsTo ?? 0) as ManagerId, .EmployeeId, 1 as distance)
+    .union_all(Music.Employee
+        .all_rows()
+        .join(reports, (e, r) => e.ReportsTo == r.EmployeeId)
+        .select((e, r) => (r.ManagerId, e.EmployeeId, r.distance + 1 as distance)));
 
 -- the chart, top-down
 org.all_rows().order_by(.depth, .LastName).all_cols()!;
 
 --- Everybody below a manager, nearest first.
 fn team_of(manager: i64) = reports
-  .join(Music.Employee, (r, e) => r.EmployeeId == e.EmployeeId)
-  .where((r, e) => r.ManagerId == manager)
-  .order_by((r, e) => (r.distance, e.LastName))
-  .select((r, e) => (e.EmployeeId, e.FirstName, e.LastName, r.distance))!;
+    .join(Music.Employee, (r, e) => r.EmployeeId == e.EmployeeId)
+    .where((r, e) => r.ManagerId == manager)
+    .order_by((r, e) => (r.distance, e.LastName))
+    .select((r, e) => (e.EmployeeId, e.FirstName, e.LastName, r.distance))!;
 
 --- Team sizes of every manager.
-fn team_sizes() = reports.all_rows()
-  .join(Music.Employee, (r, m) => r.ManagerId == m.EmployeeId)
-  .group_by((r, m) => (m.EmployeeId, m.LastName))
-  .select((r, m) => (m.LastName as manager, count() as team, max(r.distance) as levels))
-  .order_by((r, m) => count().desc())!;
+fn team_sizes() = reports
+    .all_rows()
+    .join(Music.Employee, (r, m) => r.ManagerId == m.EmployeeId)
+    .group_by((r, m) => (m.EmployeeId, m.LastName))
+    .select((r, m) => (m.LastName as manager, count() as team, max(r.distance) as levels))
+    .order_by((r, m) => count().desc())!;
 
 --- Customers per support agent, including agents with none.
 #allow(count_nullable, "counts the matches of the left join, so agents without customers show 0")
 fn agent_load() = Music.Employee
-  .left_join(Music.Customer)
-  .where((.Employee.Title ?? "") == "Sales Support Agent")
-  .group_by(.Employee.EmployeeId, .Employee.LastName)
-  .select(.Employee.LastName as agent, count(.Customer.CustomerId) as customers)
-  .order_by(.Employee.LastName)!;
+    .left_join(Music.Customer)
+    .where((.Employee.Title ?? "") == "Sales Support Agent")
+    .group_by(.Employee.EmployeeId, .Employee.LastName)
+    .select(.Employee.LastName as agent, count(.Customer.CustomerId) as customers)
+    .order_by(.Employee.LastName)!;
 
 --- The direct manager of an employee, if any.
 fn manager_of(employee: i64) = Music.Employee
-  .join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId)
-  .where((e, m) => e.EmployeeId == employee)
-  .select((e, m) => (m.EmployeeId, m.FirstName, m.LastName))
-  .first()!;
+    .join(Music.Employee, (e, m) => e.ReportsTo == m.EmployeeId)
+    .where((e, m) => e.EmployeeId == employee)
+    .select((e, m) => (m.EmployeeId, m.FirstName, m.LastName))
+    .first()!;

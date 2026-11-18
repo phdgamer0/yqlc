@@ -262,6 +262,8 @@ pub struct Checked {
     pub pedantic: bool,
     /// `#strict;` was given.
     pub strict: bool,
+    /// The columns of every `let`, `let view` and `let temp` of the file, for the editor.
+    pub lets: Vec<(String, Vec<(String, Ty)>)>,
     /// Lints that apply only if their table is large, decided once its size is known.
     pub size_lints: Vec<SizeLint>,
     /// `#guards loud;`
@@ -726,7 +728,16 @@ impl<'p, 'l> Checker<'p, 'l> {
         unused.sort_by_key(|(s, _)| *s);
         self.diags.extend(unused.into_iter().map(|(_, d)| d));
         let dbs = self.db_order.iter().map(|n| (n.clone(), self.dbs[n].dialect.clone(), self.dbs[n].conn.clone())).collect();
-        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, strict: self.strict, size_lints: self.pending_size, loud_guards: self.guards == Some(true) }
+        let cols = |t: &Table| t.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect::<Vec<_>>();
+        // a `let` inside a fn has a name of its own per expansion (`fn.name`): not listed
+        let mut lets: Vec<(String, Vec<(String, Ty)>)> = self.ctes.iter().filter(|(n, _)| !n.contains('.')).map(|(n, c)| (n.clone(), cols(&c.table))).collect();
+        for (n, (db, _, _)) in &self.views {
+            if let Some(t) = self.dbs.get(db).and_then(|d| d.tables.as_ref()).and_then(|m| m.get(n)) {
+                lets.push((n.clone(), cols(t)));
+            }
+        }
+        lets.sort_by(|a, b| a.0.cmp(&b.0));
+        Checked { stmts, dbs, diags: self.diags, file_lints: self.file_lints, item_lints: self.item_lints, allows: self.allows, thresholds: self.thresholds, impact: self.impact, pedantic: self.pedantic, strict: self.strict, lets, size_lints: self.pending_size, loud_guards: self.guards == Some(true) }
     }
 
     fn lint_attrs(&mut self, item: usize, attrs: &[LintAttr]) {
