@@ -11,8 +11,9 @@ opt.comments = "b:---,b:--,s1:/*,mb:*,ex:*/"
 opt.formatoptions:remove("t")
 opt.formatoptions:append("croqlj")
 opt.expandtab = true
-opt.shiftwidth = 2
-opt.softtabstop = 2
+-- as `yqlc fmt` lays code out
+opt.shiftwidth = 4
+opt.softtabstop = 4
 opt.suffixesadd = ".yql"
 opt.iskeyword = "@,48-57,_,192-255"
 

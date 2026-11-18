@@ -7,12 +7,12 @@ Filetype detection, syntax highlighting, filetype settings and language-server s
 |---|---|
 | `ftdetect/yql.lua` | `*.yql` → filetype `yql` |
 | `syntax/yql.vim` | classic Vim syntax: keywords, types, methods, the `.all_rows()` / `.all_cols()` markers, `.Column` access, the postfix fire `!`, directives and `#allow(lint, "reason")` attributes, typed literals, `---` doc comments and nested `/* */` comments |
-| `ftplugin/yql.lua` | `commentstring=-- %s`, `comments` (so `---` doc comments continue), 2-space indentation |
+| `ftplugin/yql.lua` | `commentstring=-- %s`, `comments` (so `---` doc comments continue), 4-space indentation (as `yqlc fmt`) |
 | `lua/yql/init.lua` | `require("yql").setup()` registers the `yqlc lsp` language server |
 
 The language server is the `lsp` subcommand of the `yqlc` compiler. It publishes diagnostics,
 offers quick fixes (`vim.lsp.buf.code_action()`), completion of tables, columns and methods, and
-hover text (`K`) for columns, tables, fns, error codes and lint names. Build it with `cargo build --release` and put `target/release/yqlc` on `PATH`, or pass its
+hover text (`K`) for columns, tables, fns, `let`s, statements (the rows they return), error codes and lint names, row counts as inlay hints (`vim.lsp.inlay_hint.enable()`) and formatting (`vim.lsp.buf.format()`). Build it with `cargo build --release` and put `target/release/yqlc` on `PATH`, or pass its
 path as `cmd`.
 
 ## Install with lazy.nvim

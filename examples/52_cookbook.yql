@@ -1,0 +1,80 @@
+-- 52: recipes from the cookbook (BOOK §19.12-19.16): keyset pagination, a status column, an audit
+-- log, a tree walked from one row down, and arithmetic that CHECK constraints keep in range.
+#Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+--- The next page of tracks after the last one shown.
+fn tracks_after(last_id: i64, page: i64) = Music.Track
+    .where(.TrackId > last_id)
+    .order_by(.TrackId)
+    .limit(page)
+    .select(.TrackId, .Name)!;
+
+type Status = enum("draft", "sent", "paid");
+
+Music.create table Bill {
+    id:     i64 @pk @auto,
+    status: Status = "draft",
+    total:  Decimal @check(.total >= 0d),
+}!;
+
+Music.Bill.insert([{ total: 10d }, { total: 25d }])!;
+
+--- Moves a bill to its next status.
+fn advance(id: i64) = Music.Bill
+    .where(.id == id)
+    .update({ status: match .status { "draft" => "sent", "sent" => "paid", "paid" => "paid" } })!;
+
+--- The bills in one status, given as text by the application ("draft" for anything else).
+fn bills_in(state: String) = Music.Bill
+    .where(.status == (Status(state) ?? "draft"))
+    .order_by(.id)
+    .select(.id, .total)!;
+
+Music.create table PriceChange {
+    id:        i64 @pk @auto,
+    track:     i64,
+    old_price: Decimal,
+    new_price: Decimal,
+    changed:   DateTime = now(),
+}!;
+
+-- every price change is recorded, whoever makes it
+let trigger log_prices = Music.Track
+    .after_update(.UnitPrice)
+    .when((old, new) => new.UnitPrice != old.UnitPrice)
+    .run((old, new) => {
+        Music.PriceChange.insert({
+            track:     new.TrackId,
+            old_price: old.UnitPrice,
+            new_price: new.UnitPrice,
+        })!;
+    })!;
+
+Music.Track.where(.TrackId == 1).update({ UnitPrice: 1.29d })!;
+Music.PriceChange.all_rows().order_by(.id).select(.track, .old_price, .new_price)!;
+
+--- Everyone who reports to a manager, directly or not, and how far below.
+fn reports(manager: i64) {
+    let rec below = Music.Employee
+        .where((.ReportsTo ?? 0) == manager)
+        .select(.EmployeeId, .LastName, 1 as depth)
+        .union_all(
+            Music.Employee
+                .all_rows()
+                .join(below, (e, b) => e.ReportsTo == b.EmployeeId)
+                .select((e, b) => (e.EmployeeId, e.LastName, b.depth + 1 as depth)),
+        );
+    below.all_rows().order_by(.depth, .EmployeeId).all_cols()!
+}
+
+Music.create table Stock {
+    id:    i64 @pk @auto,
+    units: i64 @check(.units.between(0, 1000000)),
+    cents: i64 @check(.cents.between(0, 100000)),
+}!;
+
+Music.Stock.insert([{ units: 3, cents: 250 }, { units: 1000000, cents: 100000 }])!;
+
+-- both factors are bounded, so the product needs no overflow check
+Music.Stock.all_rows().order_by(.id).select(.id, .units * .cents as value)!;

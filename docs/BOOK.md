@@ -26,6 +26,7 @@
 - [17. The Compiler](#17-the-compiler)
 - [18. Notes on SQLite](#18-notes-on-sqlite)
 - [19. Cookbook](#19-cookbook)
+- [20. Tooling](#20-tooling)
 - [Appendix A. Grammar](#appendix-a-grammar)
 - [Appendix B. Operator Precedence](#appendix-b-operator-precedence)
 - [Appendix C. Error Codes](#appendix-c-error-codes)
@@ -3572,6 +3573,41 @@ Music.Track.where(long_track).order_by(.Milliseconds.desc(), .TrackId).select(.N
 The manifest records `"strict": true`, so a build pipeline can require it. See
 `examples/51_strict.yql`.
 
+
+### 16.6 Leftovers
+
+Three lints catch code that does nothing, usually left behind by an edit. Parentheses that group
+nothing:
+
+```yql error=unused_parens
+Music.Track.where((.TrackId == 1)).select(.Name)!;
+```
+
+`yqlc fix` removes them. Parentheses before `as` are kept, because they show what the name is for:
+`(.Composer ?? "") as composer`.
+
+An update that sets a column to itself:
+
+```yql error=self_assignment
+Music.Genre.where(.GenreId == 1).update({ Name: .Name })!;
+```
+
+And work done twice, which `redundant_query` reports: a condition already in the filter, a statement
+that repeats an earlier one with nothing written in between, and columns chosen for `.exists()`,
+which reads none:
+
+```yql error=redundant_query
+Music.Track.where(.TrackId > 5 && .TrackId > 5).select(.Name)!;
+```
+
+```yql error=redundant_query
+Music.Album
+    .where(a => Music.Track.where((.AlbumId ?? 0) == a.AlbumId).select(.Name).exists())
+    .select(.Title)!;
+```
+
+---
+
 ## 17. The Compiler
 
 ### 17.1 Command line
@@ -4344,6 +4380,211 @@ fn invoice_gaps(customer: i64) = Music.Invoice
     .InvoiceDate.diff_days(lag(.InvoiceDate, 1, .InvoiceDate).over(order_by: .InvoiceDate)) as days_since_previous
   )!;
 ```
+
+
+### 19.12 Pages that stay fast
+
+`.offset(n)` makes the database read and skip `n` rows, so late pages get slower (the
+`large_offset` lint warns past 1000). Keyset pagination remembers the last row shown instead:
+
+```yql
+--- The next page of tracks after the last one shown.
+fn tracks_after(last_id: i64, page: i64) = Music.Track
+    .where(.TrackId > last_id)
+    .order_by(.TrackId)
+    .limit(page)
+    .select(.TrackId, .Name)!;
+```
+
+The filter on the key uses its index, so every page costs the same.
+
+### 19.13 A status column
+
+An enum names the states a row can be in; `match` moves between them and covers every state
+without a `_` arm:
+
+```yql
+type Status = enum("draft", "sent", "paid");
+
+Music.create table Bill {
+    id:     i64 @pk @auto,
+    status: Status = "draft",
+    total:  Decimal @check(.total >= 0d),
+}!;
+
+--- Moves a bill to its next status.
+fn advance(id: i64) = Music.Bill
+    .where(.id == id)
+    .update({ status: match .status { "draft" => "sent", "sent" => "paid", "paid" => "paid" } })!;
+
+--- The bills in one status, given as text by the application ("draft" for anything else).
+fn bills_in(state: String) = Music.Bill
+    .where(.status == (Status(state) ?? "draft"))
+    .order_by(.id)
+    .select(.id, .total)!;
+```
+
+A misspelled state anywhere in the file is a compile error (E0359), and the database refuses one
+written by any other program.
+
+### 19.14 An audit log
+
+A trigger records every price change, whoever makes it:
+
+```yql
+Music.create table PriceChange {
+    id:        i64 @pk @auto,
+    track:     i64,
+    old_price: Decimal,
+    new_price: Decimal,
+    changed:   DateTime = now(),
+}!;
+
+let trigger log_prices = Music.Track
+    .after_update(.UnitPrice)
+    .when((old, new) => new.UnitPrice != old.UnitPrice)
+    .run((old, new) => {
+        Music.PriceChange.insert({
+            track:     new.TrackId,
+            old_price: old.UnitPrice,
+            new_price: new.UnitPrice,
+        })!;
+    })!;
+```
+
+`.after_update(.UnitPrice)` runs the trigger only for updates that set the price, and `.when`
+skips the ones that set it to what it was.
+
+### 19.15 Everyone below a manager
+
+A recursive `let` inside a function walks a tree from one row down:
+
+```yql
+--- Everyone who reports to a manager, directly or not, and how far below.
+fn reports(manager: i64) {
+    let rec below = Music.Employee
+        .where((.ReportsTo ?? 0) == manager)
+        .select(.EmployeeId, .LastName, 1 as depth)
+        .union_all(
+            Music.Employee
+                .all_rows()
+                .join(below, (e, b) => e.ReportsTo == b.EmployeeId)
+                .select((e, b) => (e.EmployeeId, e.LastName, b.depth + 1 as depth)),
+        );
+    below.all_rows().order_by(.depth, .EmployeeId).all_cols()!
+}
+```
+
+### 19.16 Arithmetic without overflow checks
+
+SQLite turns an integer overflow into a real number, so yqlc checks the result of integer
+arithmetic when the statement runs (§18.5). When CHECK constraints bound the operands, the result
+cannot overflow, and the check is left out:
+
+```yql
+Music.create table Stock {
+    id:    i64 @pk @auto,
+    units: i64 @check(.units.between(0, 1000000)),
+    cents: i64 @check(.cents.between(0, 100000)),
+}!;
+
+Music.Stock.all_rows().order_by(.id).select(.id, .units * .cents as value)!;
+```
+
+```sql
+SELECT "Stock"."id", "Stock"."units" * "Stock"."cents" AS "value" FROM "Stock" ORDER BY "Stock"."id";
+```
+
+The bounds are the database's, so they also hold for rows other programs write.
+
+---
+
+## 20. Tooling
+
+The compiler is one binary, `yqlc`, and everything around the language is a subcommand of it: the
+formatter, the fixer, the language server and the explanations. This chapter puts them together.
+
+### 20.1 Setting up an editor
+
+Build the compiler and put it on your `PATH`:
+
+```text
+cargo build --release
+cp target/release/yqlc ~/.local/bin/
+```
+
+**VS Code**: build the extension in `editors/vscode` (`npm install`, `npm run compile`,
+`npx vsce package`) and install the `.vsix` with *Extensions: Install from VSIX…*. If `yqlc` is not on
+`PATH`, set `yql.serverPath`.
+
+**Neovim**: add `editors/nvim` to the runtime path and call `require("yql").setup()`; with
+lazy.nvim, `{ dir = "~/src/yqlc/editors/nvim", name = "yql", ft = "yql", opts = {} }`. Turn on
+inlay hints with `vim.lsp.inlay_hint.enable()` and format with `vim.lsp.buf.format()`.
+
+Any other editor works the same way: run `yqlc lsp` for files of type `yql`.
+
+### 20.2 What the editor shows
+
+- **Errors and lints as you type**, the same as `yqlc` prints, with their codes; hover one for its
+  explanation.
+- **Quick fixes** for the suggestions `yqlc fix` would apply, and for the ones only you should decide.
+- **Completion** of tables after `Music.`, of the statement's columns after `.`, of methods,
+  functions and your own names, following the schema changes earlier in the file.
+- **Hovers**: a column's type, a table's columns, an fn's signature and doc comment, a `let`'s
+  columns, and for any statement the rows it returns, with their types.
+- **Row counts** after each statement of the script: `3 of 3503 rows (0.1%)` for a write,
+  `returns 10 rows` for a query, counted read-only when the file is opened or saved.
+- **Format Document**, the same as `yqlc fmt`.
+
+### 20.3 Keeping a project formatted
+
+`yqlc fmt .` formats every `.yql` and `.sql` file under a directory. A `yqlfmt.toml` at the top of the
+project fixes the style for everyone:
+
+```text
+max_width = 100
+indent_width = 4
+sql_keyword_case = "upper"
+```
+
+`yqlc fmt --check .` changes nothing, prints a diff of what it would change, and exits with 1 when
+something is not formatted, which is what a CI job wants (§17.7).
+
+### 20.4 Fixing what can be fixed
+
+`yqlc fix app.yql` applies every fix that cannot change what the program does: a misspelled column
+with one match, a missing `;`, a redundant marker, parentheses that group nothing, columns chosen
+for `.exists()`, … It checks the file again after each round and lists what it changed;
+`--dry-run` shows the changes as a diff instead. The fixes that may change rows or types are only
+offered in the editor.
+
+### 20.5 A strict build
+
+`#strict;` (§16.5) at the top of every file, or `--strict` in the build, turns the warnings that
+point at wrong results and slow queries into errors that `--allow-warnings` cannot relax. A CI job
+for a YQL project:
+
+```text
+name: yql
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install --git https://github.com/phdgamer0/yqlc yqlc
+      - run: yqlc fmt --check .
+      - run: yqlc -c app.yql --strict -o out/
+```
+
+The manifest it writes (`out/Music.json`) records `"strict": true` and every `#allow` with its
+reason, so a review can see each exception and why it was made.
+
+### 20.6 Asking the compiler
+
+`yqlc explain E0304` prints the long explanation of an error, and `yqlc explain implicit_order`
+explains a lint, with its default and strict levels. The same texts appear when you hover a
+diagnostic in the editor.
 
 ---
 
