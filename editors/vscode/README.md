@@ -15,7 +15,8 @@ language that `yqlc` compiles to SQL. The language guide is `docs/BOOK.md` in th
   literals (`date"` → `date""`), and `---` doc-comment continuation on Enter.
 - A language client that starts `yqlc lsp` (LSP over stdio): diagnostics on open/change/save,
   quick fixes for machine-applicable suggestions, completion of tables, columns, methods and
-  functions, and hover text for columns, tables, fns, error codes and lint names.
+  functions, hover text for columns, tables, fns, `let`s, statements (the rows they return), error
+  codes and lint names, row counts as inlay hints (on open and save), and Format Document (`yqlc fmt`).
   Only `file:` documents are sent to the server, because database paths such as
   `#Music = sqlite("./chinook.sqlite");` are resolved relative to the `.yql` file.
 
