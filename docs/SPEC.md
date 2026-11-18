@@ -776,7 +776,19 @@ Rules:
 - **Warnings are errors by default.** Any warning gives exit code 1 and writes no output.
   `--allow-warnings` turns this off for local iteration.
 - Opt-in **pedantic** group (`#pedantic;` / `--pedantic`) on top: `missing_doc`, `magic_number`,
-  `long_chain`, `implicit_order`.
+  `long_chain`, `mixed_logic`, `implicit_order`, `unenforced_types`.
+- Opt-in **strict** levels (`#strict;` / `--strict`): every pedantic lint is on (warn), and these
+  lints are **deny**, so they are errors that `--allow-warnings` does not relax: `non_sargable`,
+  `leading_wildcard`, `unindexed_filter`, `unindexed_join`, `large_offset`, `select_without_limit`,
+  `implicit_order`, `float_equality`, `float_money`, `distinct_after_join`, `order_by_in_subquery`,
+  `count_nullable`, `tautology`, `contradiction`, `like_param`, `useless_outer_join`, `unused_join`,
+  `inexact_decimal`, `ascii_case_mapping`, `update_pk`, `drop_in_script`,
+  `delete_without_returning_in_tx`, `raw_sql`, `self_assignment`, `redundant_query` (besides the
+  default-deny `plaintext_secret`, `cross_join`, `shadowed_builtin`). The other lints keep their
+  default level (style and unused names stay warnings). Lint attributes still decide over the strict
+  level, so an exception is an `#allow(lint, "reason")`, with its reason in the manifest. The manifest
+  records `"strict": true`. `yqlc explain LINT` shows both levels. `yqlc fix --strict` checks with
+  the strict levels.
 - Silencing is explicit and auditable: `#allow(lint, "reason")` only, with reasons copied into the manifest.
 - The always-on rules (strict typing, null rules, safety markers, injection guarantees) are
   **errors, not lints**, and cannot be allowed.

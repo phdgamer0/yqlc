@@ -492,6 +492,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(Some(ItemKind::Pedantic))
             }
+            "strict" if self.at(T::Semicolon) => {
+                self.bump();
+                Ok(Some(ItemKind::Strict))
+            }
             "allow" | "warn" | "deny" if self.at(T::Lpar) => {
                 self.bump();
                 let parsed = (|| -> PResult<(Ident, Option<String>)> {
@@ -544,8 +548,8 @@ impl<'a> Parser<'a> {
                 let span = hash.start..name.span.end;
                 let mut d = Diagnostic::error("E0101", format!("unknown directive `#{}`", name.name))
                     .primary(span, "not a directive")
-                    .note("directives: `#allow(…)`, `#warn(…)`, `#deny(…)`, `#warn rows > N;`, `#deny ratio > R;`, `#impact on;`, `#guards loud;`, `#pedantic;`; a database is `#Name = sqlite(\"path\");`");
-                if let Some(s) = crate::diag::did_you_mean(&name.name, ["allow", "warn", "deny", "impact", "guards", "pedantic"]) {
+                    .note("directives: `#allow(…)`, `#warn(…)`, `#deny(…)`, `#warn rows > N;`, `#deny ratio > R;`, `#impact on;`, `#guards loud;`, `#pedantic;`, `#strict;`; a database is `#Name = sqlite(\"path\");`");
+                if let Some(s) = crate::diag::did_you_mean(&name.name, ["allow", "warn", "deny", "impact", "guards", "pedantic", "strict"]) {
                     let s = s.to_string();
                     d = d.suggest(format!("did you mean `#{s}`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
                 }
