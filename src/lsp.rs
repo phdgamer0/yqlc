@@ -103,6 +103,11 @@ struct Doc {
     text: String,
     /// The diagnostics of the last compile of `text`.
     diags: Vec<Diagnostic>,
+    /// The fired statements of the last compile of `text`.
+    stmts: Vec<crate::StmtSummary>,
+    /// Row counts from the last compile that counted (on open and save): the text of the
+    /// statement and what was counted. Kept while the document is edited.
+    counts: Vec<(String, String)>,
 }
 
 pub struct Server {
@@ -110,6 +115,10 @@ pub struct Server {
     enc: Encoding,
     out: Box<dyn Write>,
     snippets: bool,
+    /// The client re-asks for inlay hints when told (`workspace/inlayHint/refresh`).
+    hint_refresh: bool,
+    /// Requests sent to the client so far.
+    requests: u64,
     /// Introspected schemas by database file, with the modification time they were read at.
     schemas: HashMap<PathBuf, (Option<std::time::SystemTime>, crate::schema::Schema)>,
 }
@@ -124,7 +133,7 @@ fn severity(s: Severity) -> u8 {
 
 impl Server {
     pub fn new(out: Box<dyn Write>) -> Self {
-        Server { docs: HashMap::new(), enc: Encoding::Utf16, out, snippets: false, schemas: HashMap::new() }
+        Server { docs: HashMap::new(), enc: Encoding::Utf16, out, snippets: false, hint_refresh: false, requests: 0, schemas: HashMap::new() }
     }
 
     fn send(&mut self, msg: Value) {
@@ -144,6 +153,10 @@ impl Server {
 
     /// Handles one message. Returns false after `exit`.
     pub fn handle(&mut self, msg: &Value) -> bool {
+        // a response to a request of ours (`workspace/inlayHint/refresh`): nothing to do
+        if msg.get("method").is_none() {
+            return true;
+        }
         let method = msg["method"].as_str().unwrap_or("");
         let id = msg.get("id").cloned();
         let params = &msg["params"];
@@ -155,6 +168,7 @@ impl Server {
                 }
                 let enc = if self.enc == Encoding::Utf8 { "utf-8" } else { "utf-16" };
                 self.snippets = params["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"] == true;
+                self.hint_refresh = params["capabilities"]["workspace"]["inlayHint"]["refreshSupport"] == true;
                 self.reply(
                     &id,
                     json!({
@@ -165,6 +179,7 @@ impl Server {
                             "hoverProvider": true,
                             "completionProvider": { "triggerCharacters": [".", "#", "("] },
                             "documentFormattingProvider": true,
+                            "inlayHintProvider": true,
                         },
                         "serverInfo": { "name": "yqlc", "version": crate::cli::VERSION },
                     }),
@@ -175,15 +190,16 @@ impl Server {
             ("textDocument/didOpen", _) => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let text = params["textDocument"]["text"].as_str().unwrap_or("").to_string();
-                self.docs.insert(uri.clone(), Doc { text, diags: Vec::new() });
-                self.check(&uri);
+                self.docs.insert(uri.clone(), Doc { text, diags: Vec::new(), stmts: Vec::new(), counts: Vec::new() });
+                self.check(&uri, true);
             }
             ("textDocument/didChange", _) => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 // full sync: the last change holds the whole text
                 if let (Some(doc), Some(text)) = (self.docs.get_mut(&uri), params["contentChanges"].as_array().and_then(|c| c.last()).and_then(|c| c["text"].as_str())) {
                     doc.text = text.to_string();
-                    self.check(&uri);
+                    // counting queries the database: not on every keystroke
+                    self.check(&uri, false);
                 }
             }
             ("textDocument/didSave", _) => {
@@ -193,7 +209,7 @@ impl Server {
                         doc.text = text.to_string();
                     }
                     // the database may have changed, so check again even if the text did not
-                    self.check(&uri);
+                    self.check(&uri, true);
                 }
             }
             ("textDocument/didClose", _) => {
@@ -211,6 +227,10 @@ impl Server {
             }
             ("textDocument/hover", Some(id)) => {
                 let r = self.hover(params);
+                self.reply(&id, r);
+            }
+            ("textDocument/inlayHint", Some(id)) => {
+                let r = self.inlay_hints(params);
                 self.reply(&id, r);
             }
             ("textDocument/formatting", Some(id)) => match self.formatting(params) {
@@ -250,15 +270,42 @@ impl Server {
         Ok(json!([{ "range": { "start": { "line": 0, "character": 0 }, "end": end }, "newText": out }]))
     }
 
-    /// Compiles a document and publishes its diagnostics.
-    fn check(&mut self, uri: &str) {
+    /// The row counts of the statements, after their `!`: `3 of 3503 rows`.
+    fn inlay_hints(&self, params: &Value) -> Value {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+        let Some(doc) = self.docs.get(uri) else { return json!([]) };
+        let lines = Lines::new(&doc.text, self.enc);
+        let mut out = Vec::new();
+        // a statement written twice has a count per place, in order
+        let mut from: HashMap<&str, usize> = HashMap::new();
+        for (stmt, label) in &doc.counts {
+            let start = from.get(stmt.as_str()).copied().unwrap_or(0);
+            let Some(i) = doc.text.get(start..).and_then(|t| t.find(stmt.as_str())).map(|i| i + start) else { continue };
+            let mut end = i + stmt.len();
+            from.insert(stmt, end);
+            if doc.text[end..].starts_with('!') {
+                end += 1;
+            }
+            out.push(json!({
+                "position": lines.position(end),
+                "label": label,
+                "paddingLeft": true,
+                "tooltip": "counted on the database as it is now, when the file was opened or saved",
+            }));
+        }
+        Value::Array(out)
+    }
+
+    /// Compiles a document and publishes its diagnostics. `count`: also count the rows each
+    /// statement of the script reads or writes (on SQLite), for the inlay hints.
+    fn check(&mut self, uri: &str, count: bool) {
         let Some(doc) = self.docs.get_mut(uri) else { return };
         let path = uri_to_path(uri);
         let file_name = path.as_ref().map_or_else(|| uri.to_string(), |p| p.display().to_string());
         // database paths are relative to the .yql file; an unsaved file has no directory
         let base_dir = path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
-        // row counts query the database; they are left to the command line unless the file asks
-        let opts = Options { impact: Some(false), ..Options::default() };
+        // row counts query the database: only when asked (open, save), on SQLite unless the file asks
+        let opts = if count { Options { impact: None, count_reads: true, ..Options::default() } } else { Options { impact: Some(false), ..Options::default() } };
         let text = doc.text.clone();
         let compiled = match std::panic::catch_unwind(|| compile(&text, &file_name, &FsLoader { base_dir }, &opts)) {
             Ok(c) => c,
@@ -268,10 +315,31 @@ impl Server {
             }
         };
         // positions in files imported with `use` are shown at the `use`
-        doc.diags = compiled.modules.in_main_file(&compiled.diags, text.len());
+        let mut diags = compiled.modules.in_main_file(&compiled.diags, text.len());
+        doc.stmts = compiled.statements.iter().filter(|s| s.span.end <= text.len()).cloned().collect();
+        // counts become inlay hints, not diagnostics (a count over a threshold stays one)
+        let counted = |d: &Diagnostic| d.severity == Severity::Info && matches!(d.code_str().as_str(), "impact" | "rows");
+        if count {
+            doc.counts = diags
+                .iter()
+                .filter(|d| counted(d))
+                .filter_map(|d| {
+                    let sp = d.primary_span()?;
+                    let label = d.labels.iter().find(|l| l.primary).map(|l| l.msg.clone())?;
+                    Some((text.get(sp.clone())?.to_string(), label))
+                })
+                .collect();
+        }
+        diags.retain(|d| !counted(d));
+        doc.diags = diags;
         let lines = Lines::new(&doc.text, self.enc);
         let out: Vec<Value> = doc.diags.iter().map(|d| to_lsp(d, &lines, uri)).collect();
         self.send(json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": { "uri": uri, "diagnostics": out } }));
+        if count && self.hint_refresh {
+            self.requests += 1;
+            let id = format!("yqlc-{}", self.requests);
+            self.send(json!({ "jsonrpc": "2.0", "id": id, "method": "workspace/inlayHint/refresh" }));
+        }
     }
 
     fn code_actions(&self, params: &Value) -> Value {
@@ -364,6 +432,27 @@ impl Server {
         let Some(doc) = self.docs.get(&uri) else { return Value::Null };
         let lines = Lines::new(&doc.text, self.enc);
         let at = lines.offset(&params["position"]);
+        // the `!` of a statement: what it returns
+        if doc.text.get(at..).is_some_and(|t| t.starts_with('!'))
+            && let Some(st) = doc.stmts.iter().find(|st| doc.text.get(st.span.end..at).is_some_and(|gap| gap.trim().is_empty()))
+        {
+            let mut md = String::new();
+            if let Some(n) = &st.export {
+                md.push_str(&format!("exported as `{n}`\n\n"));
+            }
+            if st.cols.is_empty() {
+                md.push_str("returns no rows");
+            }
+            else {
+                let cols: Vec<String> = st.cols.iter().map(|(n, t)| format!("    {n}: {t},")).collect();
+                md.push_str(&format!("returns {}:\n\n```yql\n{{\n{}\n}}\n```", if st.one { "at most one row" } else { "rows" }, cols.join("\n")));
+            }
+            let stmt = &doc.text[st.span.clone()];
+            if let Some((_, c)) = doc.counts.iter().find(|(s, _)| s == stmt) {
+                md.push_str(&format!("\n\ncounted when the file was opened or saved: {c}"));
+            }
+            return json!({ "contents": { "kind": "markdown", "value": md }, "range": lines.range(&(at..at + 1)) });
+        }
         // the meaning of the name under the cursor, then any diagnostic there
         let info = ctx.as_ref().and_then(|c| crate::ide::hover(&doc.text, at, c));
         // the innermost diagnostic under the cursor
