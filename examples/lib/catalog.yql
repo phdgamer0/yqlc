@@ -13,4 +13,6 @@ let catalog = Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Albu
 fn by_artist(q: Query<Album>, artist: i64) -> Query<Album> = q.where(.ArtistId == artist);
 
 --- Number of tracks of an album.
-fn album_size(album: i64) -> i64 = Music.Track.where((.AlbumId ?? 0) == album).select(count() as n)!;
+fn album_size(album: i64) -> i64 = Music.Track
+    .where((.AlbumId ?? 0) == album)
+    .select(count() as n)!;

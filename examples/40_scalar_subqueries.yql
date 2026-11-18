@@ -7,40 +7,68 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- one value per row: the artist (a primary-key lookup) and the number of tracks (an aggregate)
-Music.Album.where(.AlbumId <= 5).order_by(.AlbumId).select((a) => (
-  a.Title,
-  Music.Artist.where(.ArtistId == a.ArtistId).select(.Name) as artist,
-  Music.Track.where((.AlbumId ?? 0) == a.AlbumId).select(count() as n) as tracks
-))!;
+Music.Album
+    .where(.AlbumId <= 5)
+    .order_by(.AlbumId)
+    .select((a) => (
+        a.Title,
+        Music.Artist.where(.ArtistId == a.ArtistId).select(.Name) as artist,
+        Music.Track.where((.AlbumId ?? 0) == a.AlbumId).select(count() as n) as tracks
+    ))!;
 
 -- the longest track of each album: `.first()` keeps one row of many
-Music.Album.where(.ArtistId == 1).order_by(.AlbumId).select((a) => (
-  a.Title,
-  Music.Track.where((.AlbumId ?? 0) == a.AlbumId).order_by(.Milliseconds.desc(), .TrackId).select(.Name).first() as longest
-))!;
+Music.Album
+    .where(.ArtistId == 1)
+    .order_by(.AlbumId)
+    .select((a) => (
+        a.Title,
+        Music.Track
+            .where((.AlbumId ?? 0) == a.AlbumId)
+            .order_by(.Milliseconds.desc(), .TrackId)
+            .select(.Name)
+            .first() as longest
+    ))!;
 
 -- a whole-table aggregate in a filter: tracks more than ten times as long as the average
-Music.Track.where((t) => f64(t.Milliseconds) > (Music.Track.all_rows().select(avg(f64(.Milliseconds)) as a) ?? 0.0) * 10.0)
-  .order_by(.TrackId)
-  .select(.TrackId, .Name)!;
+Music.Track
+    .where(
+        (t) => f64(t.Milliseconds) > (
+            Music.Track.all_rows().select(avg(f64(.Milliseconds)) as a) ?? 0.0
+        ) * 10.0
+    )
+    .order_by(.TrackId)
+    .select(.TrackId, .Name)!;
 
 -- a unique key fixed by every column (PlaylistTrack's key is PlaylistId + TrackId); the value is
 -- `i64?`, because the track may not be in the playlist
-Music.Track.where(.TrackId <= 5).order_by(.TrackId).select((t) => (
-  t.Name,
-  (Music.PlaylistTrack.where(.PlaylistId == 1 && .TrackId == t.TrackId).select(.PlaylistId) ?? 0) as playlist
-))!;
+Music.Track
+    .where(.TrackId <= 5)
+    .order_by(.TrackId)
+    .select((t) => (
+        t.Name,
+        (
+            Music.PlaylistTrack
+                .where(.PlaylistId == 1 && .TrackId == t.TrackId)
+                .select(.PlaylistId) ?? 0
+        ) as playlist
+    ))!;
 
 -- a customer's support representative: a nullable key looked up through `??`
-Music.Customer.where(.CustomerId <= 3).order_by(.CustomerId).select((c) => (
-  c.FirstName,
-  Music.Employee.where(.EmployeeId == (c.SupportRepId ?? 0)).select(.LastName) as rep
-))!;
+Music.Customer
+    .where(.CustomerId <= 3)
+    .order_by(.CustomerId)
+    .select((c) => (
+        c.FirstName,
+        Music.Employee.where(.EmployeeId == (c.SupportRepId ?? 0)).select(.LastName) as rep
+    ))!;
 
 --- The track count of every album that has more than `min` tracks, biggest first.
 fn big_albums(min: i64) = Music.Album
-  .join(Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks), (a, t) => a.AlbumId == t.AlbumId)
-  .where(.Track.tracks > min)
-  .order_by(.Track.tracks.desc(), .Album.AlbumId)
-  .select(.Album.Title, .Track.tracks)
-  .limit(10)!;
+    .join(
+        Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, count() as tracks),
+        (a, t) => a.AlbumId == t.AlbumId,
+    )
+    .where(.Track.tracks > min)
+    .order_by(.Track.tracks.desc(), .Album.AlbumId)
+    .select(.Album.Title, .Track.tracks)
+    .limit(10)!;

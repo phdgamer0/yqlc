@@ -3647,8 +3647,10 @@ it affects or returns, as a hint at the end of the line (`3 of 3503 rows (0.1%)`
 `returns 10 rows`). The counts are taken like the impact report (§14.8): read-only, on SQLite,
 not for statements whose tables the script changed before them, and never for exported fns,
 whose parameters are known only when they run. They stay in place while you edit and are taken
-again on the next save. Hovering the `!` of a statement shows the rows it returns, with their
-types (`returns at most one row` for `.first()` and the like). Hovering shows a column's type, a table's
+again on the next save. Hovering a statement (its `!`, a method of it, or any part without a
+meaning of its own) shows the rows it returns, with their types (`returns at most one row` for
+`.first()` and the like); hovering a `let` or a view shows its definition and its typed columns.
+Hovering shows a column's type, a table's
 columns, an fn's signature and doc comment, or the explanation of an error code or lint. Row counts are skipped in the editor unless the file says
 `#impact on;`. Plugins for VS Code and Neovim are in `editors/`.
 
@@ -3837,7 +3839,7 @@ and identifiers are always static, so a YQL program cannot produce an injectable
 ```text
 yqlc fmt app.yql            # format one file in place
 yqlc fmt .                  # every .yql and .sql file under the directory
-yqlc fmt --check .          # change nothing; list what is not formatted (exit 1), for CI
+yqlc fmt --check .          # change nothing; show what is not formatted, as a diff (exit 1), for CI
 yqlc -c app.yql | yqlc fmt --lang sql -     # format SQL on its way through
 ```
 
@@ -3853,7 +3855,7 @@ Music.Track
 ```
 
 Lists that do not fit get one item per line and a trailing comma; a table's columns are always one
-per line; the statements of a block (a trigger's `.run`, a `tx`) are one per line; and a block, a
+per line, with their types lined up (and so are the values of a record that takes several lines); the statements of a block (a trigger's `.run`, a `tx`) are one per line; and a block, a
 record or a list at the end of a chain stays on the line that starts it (`.run(new => {`,
 `.insert({`). Comments stay where they are, and one empty line between statements is kept.
 

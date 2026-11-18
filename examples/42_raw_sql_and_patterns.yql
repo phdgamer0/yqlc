@@ -13,18 +13,35 @@ Music.Track.where(raw<bool>("{} GLOB '[XYZ]*'", .Name)).order_by(.TrackId).selec
 
 -- slots take any YQL expression, emitted in parentheses
 #allow(raw_sql, "bit operations have no YQL form")
-Music.Track.where(.TrackId <= 5).order_by(.TrackId).select(.TrackId, raw<i64>("{} & {}", .Milliseconds, 1023) as low_bits)!;
+Music.Track
+    .where(.TrackId <= 5)
+    .order_by(.TrackId)
+    .select(.TrackId, raw<i64>("{} & {}", .Milliseconds, 1023) as low_bits)!;
 
 --- Tracks whose name matches a pattern typed by a user (`%` and `_` are wildcards).
 #allow(like_param, "the search box documents % and _ to its users")
-fn search(pattern: String<50>) = Music.Track.where(.Name.like(pattern)).order_by(.TrackId).select(.TrackId, .Name).limit(20)!;
+fn search(pattern: String<50>) = Music.Track
+    .where(.Name.like(pattern))
+    .order_by(.TrackId)
+    .select(.TrackId, .Name)
+    .limit(20)!;
 
 -- a pattern computed from the row: title tracks, whose name starts with their album's title
 -- (a `\` in a title not followed by `%`, `_` or `\` would fail the statement)
-Music.Track.join(Music.Album).where(.Track.Name.like(.Album.Title ++ "%")).order_by(.Track.TrackId).select(.Track.Name).limit(5)!;
+Music.Track
+    .join(Music.Album)
+    .where(.Track.Name.like(.Album.Title ++ "%"))
+    .order_by(.Track.TrackId)
+    .select(.Track.Name)
+    .limit(5)!;
 
 -- narrowing to i32 is checked when the statement runs
 Music.Track.where(.TrackId <= 3).order_by(.TrackId).select(.TrackId, i32(.Milliseconds) as ms)!;
 
 --- One page of tracks: the offset is computed from the page number.
-fn page(n: i64, size: i64) = Music.Track.all_rows().order_by(.TrackId).select(.TrackId, .Name).limit(size).offset(n * size)!;
+fn page(n: i64, size: i64) = Music.Track
+    .all_rows()
+    .order_by(.TrackId)
+    .select(.TrackId, .Name)
+    .limit(size)
+    .offset(n * size)!;

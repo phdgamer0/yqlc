@@ -4,13 +4,15 @@
 -- non-null strings. Matching is always case-sensitive and never treats its argument as a pattern.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
-Music.Track.where(.TrackId < 10).select(
-  .Name,
-  .Name.len() as name_len,
-  .Name.truncate(10) as short_name,
-  ("  " ++ .Name ++ "  ").trim() as trimmed,
-  .Name ++ " (" ++ String(.TrackId) ++ ")" as label
-)!;
+Music.Track
+    .where(.TrackId < 10)
+    .select(
+        .Name,
+        .Name.len() as name_len,
+        .Name.truncate(10) as short_name,
+        ("  " ++ .Name ++ "  ").trim() as trimmed,
+        .Name ++ " (" ++ String(.TrackId) ++ ")" as label,
+    )!;
 
 Music.Track.where(.Name.contains("Love")).select(.Name)!;
 Music.Album.where(.Title.starts_with("Greatest")).select(.Title)!;

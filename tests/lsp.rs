@@ -163,3 +163,30 @@ fn row_counts_as_inlay_hints_and_results_on_hover() {
     c.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
     child.wait().unwrap();
 }
+
+#[test]
+fn hovers_show_what_queries_return() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yqlc")).args(["lsp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut c = Client { stdin: child.stdin.take().unwrap(), stdout: BufReader::new(child.stdout.take().unwrap()) };
+    c.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "capabilities": {} } }));
+    let _ = c.recv();
+    let uri = format!("file://{}/docs/hovers.yql", env!("CARGO_MANIFEST_DIR"));
+    let text = "#Music = sqlite(\"../test_db/Chinook_Sqlite.sqlite\");\n#allow(unenforced_types, \"trusted\");\nlet long = Music.Track.where(.Milliseconds > 300000).select(.TrackId, .Name);\nlong.all_rows().order_by(.TrackId).select(.Name).first()!;\n";
+    c.send(json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": { "uri": uri, "languageId": "yql", "version": 1, "text": text } } }));
+    let _ = c.recv();
+    let hover = |c: &mut Client, id: i64, line: usize, character: usize| -> String {
+        c.send(json!({ "jsonrpc": "2.0", "id": id, "method": "textDocument/hover", "params": { "textDocument": { "uri": uri }, "position": { "line": line, "character": character } } }));
+        c.recv()["result"]["contents"]["value"].as_str().unwrap_or("").to_string()
+    };
+    // a `let`: its source and its typed columns
+    let md = hover(&mut c, 2, 3, 1);
+    assert!(md.contains("let long =") && md.contains("TrackId: i64,") && md.contains("Name: String<200>,"), "{md}");
+    // a method of a statement: what the statement returns
+    let at = text.lines().nth(3).unwrap().find("order_by").unwrap() + 2;
+    let md = hover(&mut c, 3, 3, at);
+    assert!(md.contains("returns at most one row") && md.contains("Name: String<200>,"), "{md}");
+    c.send(json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown" }));
+    let _ = c.recv();
+    c.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
+    child.wait().unwrap();
+}

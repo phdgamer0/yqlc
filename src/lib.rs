@@ -80,6 +80,8 @@ pub struct Compiled {
     pub outputs: Vec<DbOutput>,
     /// The statements that checked, in order.
     pub statements: Vec<StmtSummary>,
+    /// The columns of the file's `let`s and views.
+    pub lets: Vec<(String, Vec<(String, types::Ty)>)>,
     /// Sorted by position, deduplicated, with lint levels applied.
     pub diags: Vec<Diagnostic>,
     /// Files imported with `use`, whose text follows the main file's in diagnostic positions.
@@ -327,6 +329,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             export: s.export.as_ref().map(|e| e.name.clone()),
         })
         .collect();
+    let lets = std::mem::take(&mut checked.lets);
     let repeated = repeated_statements(&checked.stmts);
     checked.diags.extend(repeated);
     let pending = std::mem::take(&mut checked.size_lints);
@@ -366,7 +369,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
 
     let mut outputs = Vec::new();
     if diags.iter().any(|d| d.severity == Severity::Error) {
-        return Compiled { outputs, statements, diags, modules };
+        return Compiled { outputs, statements, lets, diags, modules };
     }
     let mut stmts = checked.stmts;
     let rewrites = optimizer::optimize(&mut stmts, opts.opt_level);
@@ -462,7 +465,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             outputs.push(DbOutput { name: name.clone(), dialect: dialect.clone(), conn: conn.clone(), sql, manifest });
         }
     }
-    Compiled { outputs, statements, diags, modules }
+    Compiled { outputs, statements, lets, diags, modules }
 }
 
 /// Renders all diagnostics plus a summary line, rustc style.

@@ -4,12 +4,13 @@
 -- starting at the employee who reports to nobody.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
-let rec chain = Music.Employee.where(.ReportsTo.is_null()).select(.EmployeeId, .LastName, 0 as depth)
-  .union_all(
-    Music.Employee.all_rows()
-      .join(chain, (e, c) => e.ReportsTo == c.EmployeeId)
-      .select((e, c) => (e.EmployeeId, e.LastName, c.depth + 1 as depth))
-  );
+let rec chain = Music.Employee
+    .where(.ReportsTo.is_null())
+    .select(.EmployeeId, .LastName, 0 as depth)
+    .union_all(Music.Employee
+        .all_rows()
+        .join(chain, (e, c) => e.ReportsTo == c.EmployeeId)
+        .select((e, c) => (e.EmployeeId, e.LastName, c.depth + 1 as depth)));
 
 -- the whole tree, level by level
 chain.all_rows().order_by(.depth, .EmployeeId).all_cols()!;
@@ -18,6 +19,8 @@ chain.all_rows().order_by(.depth, .EmployeeId).all_cols()!;
 chain.all_rows().group_by(.depth).select(.depth, count() as people).order_by(.depth)!;
 
 -- a counter: the numbers 1 to 10 (recursion ends via the filter in the step)
-let rec numbers = Music.Genre.where(.GenreId == 1).select(1 as n)
-  .union_all(numbers.where(.n < 10).select(.n + 1 as n));
+let rec numbers = Music.Genre
+    .where(.GenreId == 1)
+    .select(1 as n)
+    .union_all(numbers.where(.n < 10).select(.n + 1 as n));
 numbers.all_rows().all_cols()!;

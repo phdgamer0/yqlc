@@ -505,6 +505,12 @@ fn redundant_query() {
     quiet("redundant_query", "M.Track.where(.TrackId == 1).update({ Milliseconds: .Milliseconds + 1 })!;\nM.Track.where(.TrackId == 1).update({ Milliseconds: .Milliseconds + 1 })!;");
     quiet("redundant_query", "M.Genre.where(.GenreId == 1).select(.Name)!;\nM.Album.where(.AlbumId == 1).select(.Title)!;");
     quiet("redundant_query", "M.Genre.where(.GenreId == 1).select(.Name, now() as t)!;\nM.Genre.where(.GenreId == 1).select(.Name, now() as t)!;");
+    // columns chosen for `.exists()`, which reads none
+    fires("redundant_query", "M.Album.where(a => M.Track.where((.AlbumId ?? 0) == a.AlbumId).select(.Name).exists()).select(.Title)!;");
+    fires("redundant_query", "M.Album.where(a => M.Track.where((.AlbumId ?? 0) == a.AlbumId).all_cols().exists()).select(.Title)!;");
+    quiet("redundant_query", "M.Album.where(a => M.Track.where((.AlbumId ?? 0) == a.AlbumId).exists()).select(.Title)!;");
+    quiet("redundant_query", "M.Album.where(a => M.Track.where((.AlbumId ?? 0) == a.AlbumId).select(.MediaTypeId).distinct().offset(1).exists()).order_by(.AlbumId).select(.AlbumId)!;");
+    quiet("redundant_query", "M.Album.where(a => M.Track.where((.AlbumId ?? 0) == a.AlbumId).group_by(.GenreId).select(.GenreId, count() as n).where(.n > 1).exists()).select(.Title)!;");
     // exported fns run when the application calls them
     quiet("redundant_query", "--- a\nfn a() = M.Genre.where(.GenreId == 1).select(.Name)!;\n--- b\nfn b() = M.Genre.where(.GenreId == 1).select(.Name)!;");
 }

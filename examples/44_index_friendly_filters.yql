@@ -8,7 +8,10 @@
 Music.InvoiceLine.where(.InvoiceId == 5).order_by(.InvoiceLineId).select(.TrackId, .Quantity)!;
 
 -- ranges and lists too
-Music.InvoiceLine.where(.InvoiceId.between(10, 12)).order_by(.InvoiceLineId).select(.InvoiceId, .TrackId)!;
+Music.InvoiceLine
+    .where(.InvoiceId.between(10, 12))
+    .order_by(.InvoiceLineId)
+    .select(.InvoiceId, .TrackId)!;
 Music.Invoice.where(.CustomerId.in([1, 2, 3])).order_by(.InvoiceId).select(.InvoiceId, .Total)!;
 
 -- the NULL idiom: `(.AlbumId ?? 0) == 1` becomes `"Track"."AlbumId" = 1 AND (COALESCE(…) = 1)`,
@@ -17,7 +20,10 @@ Music.Track.where((.AlbumId ?? 0) == 1).order_by(.TrackId).select(.Name)!;
 
 --- The tracks of one album. With a parameter, NULL can match (when `album` is 0), so the bare
 --- test is `("Track"."AlbumId" = ?1 OR "Track"."AlbumId" IS NULL)`: two index searches.
-fn album_tracks(album: i64) = Music.Track.where((.AlbumId ?? 0) == album).order_by(.TrackId).select(.TrackId, .Name)!;
+fn album_tracks(album: i64) = Music.Track
+    .where((.AlbumId ?? 0) == album)
+    .order_by(.TrackId)
+    .select(.TrackId, .Name)!;
 
 -- a literal prefix compiles to GLOB (`"Track"."Name" GLOB 'Love*'`), which SQLite can answer from
 -- an index on the column when there is one

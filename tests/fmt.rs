@@ -171,3 +171,13 @@ fn the_command_line() {
     assert_eq!(std::fs::read_to_string(dir.join("a.yql")).unwrap(), "M.T.where(.a == 1!;\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_repository_is_formatted() {
+    // CI runs `yqlc fmt --check examples docs`; this says so before pushing
+    for p in yql_files() {
+        let src = std::fs::read_to_string(&p).unwrap();
+        let cfg = yqlc::fmt::Config::find(&p).map(|c| Config::parse(&std::fs::read_to_string(c).unwrap()).unwrap()).unwrap_or_default();
+        assert_eq!(format(&src, Lang::Yql, &cfg).unwrap(), src, "{} is not formatted: run `cargo run -- fmt {}`", p.display(), p.display());
+    }
+}

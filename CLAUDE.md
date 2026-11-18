@@ -9,7 +9,7 @@ tokenizer/parser/transpiler. If the syntax changes, update SPEC.md (and this fil
 ## Commands
 - `cargo build`, `cargo test` (tokenizer unit tests live in `src/tokenizer.rs`)
 - `cargo run -- -c docs/where.yql` (prints SQL; `-o out/` writes one file per DB)
-- `cargo run -- fmt FILE_OR_DIR` (formats .yql / .sql in place; `--check` for CI; settings in `yqlfmt.toml`)
+- `cargo run -- fmt FILE_OR_DIR` (formats .yql / .sql in place; `--check` prints a diff; settings in `yqlfmt.toml`). The repository's `examples/` and `docs/*.yql` are formatted (CI and `tests/fmt.rs` check it): run `cargo run -- fmt examples docs` after editing them
 - Sample DB: `test_db/Chinook_Sqlite.sqlite` (`sqlite3 test_db/Chinook_Sqlite.sqlite '.schema Track'`)
 
 ## Layout

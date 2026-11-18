@@ -8,29 +8,36 @@
 type Status = enum("open", "closed", "on hold");
 
 Music.create table Ticket {
-  id: i64 @pk @auto,
-  status: Status = "open",
-  seats: i64 @check(.seats.between(1, 20)),
-  price: i64 @check(.price >= 0 && .price <= 100000),
-  first: i64,
-  last: i64,
-  note: String? @check(.note.len() > 0),
-  @check(.first <= .last),
+    id:     i64 @pk @auto,
+    status: Status = "open",
+    seats:  i64 @check(.seats.between(1, 20)),
+    price:  i64 @check(.price >= 0 && .price <= 100000),
+    first:  i64,
+    last:   i64,
+    note:   String? @check(.note.len() > 0),
+    @check(.first <= .last),
 }!;
 
 Music.Ticket.insert([
-  { status: "open", seats: 2, price: 1500, first: 1, last: 2, note: null },
-  { status: "on hold", seats: 4, price: 900, first: 3, last: 3, note: "group" },
+    { status: "open", seats: 2, price: 1500, first: 1, last: 2, note: null },
+    { status: "on hold", seats: 4, price: 900, first: 3, last: 3, note: "group" },
 ])!;
 
 -- both operands are bounded, so neither product gets an overflow check
-Music.Ticket.where(.status != "closed").select(.id, .seats * .price as total, .seats * 100 as cents)!;
+Music.Ticket
+    .where(.status != "closed")
+    .select(.id, .seats * .price as total, .seats * 100 as cents)!;
 
 -- every value is covered, so no `_` arm is needed
-Music.Ticket.all_rows().order_by(match .status { "open" => 1, "on hold" => 2, "closed" => 3 }).select(.id, .status)!;
+Music.Ticket
+    .all_rows()
+    .order_by(match .status { "open" => 1, "on hold" => 2, "closed" => 3 })
+    .select(.id, .status)!;
 
 --- Tickets with one status; the argument is checked to be a value of `Status`.
 fn by_status(s: Status) = Music.Ticket.where(.status == s).select(.id, .seats)!;
 
 --- Sets a status from text: anything that is not a value keeps the ticket open.
-fn set_status(id: i64, s: String) = Music.Ticket.where(.id == id).update({ status: Status(s) ?? "open" })!;
+fn set_status(id: i64, s: String) = Music.Ticket
+    .where(.id == id)
+    .update({ status: Status(s) ?? "open" })!;

@@ -3,17 +3,33 @@
 -- fall through to NULL by accident. All branches have one type.
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
-Music.Track.where(.TrackId < 20).select(
-  .Name,
-  if .Milliseconds > 300000 { "long" } else if .Milliseconds > 200000 { "medium" } else { "short" } as length
-)!;
+Music.Track
+    .where(.TrackId < 20)
+    .select(
+        .Name,
+        if .Milliseconds > 300000 {
+            "long"
+        } else if .Milliseconds > 200000 {
+            "medium"
+        } else {
+            "short"
+        } as length,
+    )!;
 
 -- branches may compute values; a `null` branch makes the result nullable
-Music.Track.where(.AlbumId.is_some() && .TrackId < 20).select(
-  .Name,
-  if .UnitPrice > 0.99d { .UnitPrice } else { null } as premium_price,
-  if .Composer.is_some() { .Composer ?? "" } else { "unknown" } as credit
-)!;
+Music.Track
+    .where(.AlbumId.is_some() && .TrackId < 20)
+    .select(
+        .Name,
+        if .UnitPrice > 0.99d { .UnitPrice } else { null } as premium_price,
+        if .Composer.is_some() { .Composer ?? "" } else { "unknown" } as credit,
+    )!;
 
 -- an `if` inside a filter
-Music.Invoice.where(if (.BillingCountry ?? "") == "USA" { .Total > 15d } else { .Total > 20d }).select(.InvoiceId, .BillingCountry, .Total)!;
+Music.Invoice
+    .where(if (.BillingCountry ?? "") == "USA" {
+        .Total > 15d
+    } else {
+        .Total > 20d
+    })
+    .select(.InvoiceId, .BillingCountry, .Total)!;
