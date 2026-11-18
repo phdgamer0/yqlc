@@ -734,6 +734,8 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         self.lint_condition(&p);
+        let earlier: Vec<&TExpr> = q.having.iter().map(|(h, _)| h).collect();
+        self.repeated_conditions(&earlier, &p);
         q.having.push((p, call.clone()));
         true
     }
@@ -1219,7 +1221,14 @@ impl<'p> Checker<'p, '_> {
                 );
             }
             match self.write_value(table, col, value, row) {
-                Some(v) => out.push((col.name.clone(), v)),
+                Some(v) => {
+                    // `{ Name: .Name }` sets the column to what it is
+                    let alias = row.and_then(|r| r.sources.first()).map(|s| s.alias.as_str());
+                    if is_update && matches!(&v.unguarded().kind, TKind::Column { table: t, name: n } if Some(t.as_str()) == alias && *n == col.name) {
+                        self.lint_self_assignment(fields, i, &col.name);
+                    }
+                    out.push((col.name.clone(), v));
+                }
                 None => ok = false,
             }
         }

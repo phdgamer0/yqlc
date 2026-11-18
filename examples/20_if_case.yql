@@ -16,4 +16,4 @@ Music.Track.where(.AlbumId.is_some() && .TrackId < 20).select(
 )!;
 
 -- an `if` inside a filter
-Music.Invoice.where((if (.BillingCountry ?? "") == "USA" { .Total > 15d } else { .Total > 20d })).select(.InvoiceId, .BillingCountry, .Total)!;
+Music.Invoice.where(if (.BillingCountry ?? "") == "USA" { .Total > 15d } else { .Total > 20d }).select(.InvoiceId, .BillingCountry, .Total)!;

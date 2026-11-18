@@ -31,11 +31,14 @@ pub struct Options {
     pub impact: Option<bool>,
     /// `--explain-opt`: report each optimizer rewrite as an `info` diagnostic.
     pub explain_opt: bool,
+    /// Also count the rows each query of the script returns (`info[rows]`), where writes are
+    /// counted (the editor's inlay hints).
+    pub count_reads: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pedantic: false, opt_level: 1, impact: None, explain_opt: false }
+        Self { pedantic: false, opt_level: 1, impact: None, explain_opt: false, count_reads: false }
     }
 }
 
@@ -56,9 +59,25 @@ pub fn comment_safe(s: &str) -> String {
     s.chars().map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { '?' } else { c }).collect()
 }
 
+/// A fired statement of the main file, for the editor: where it is and what it returns.
+#[derive(Debug, Clone)]
+pub struct StmtSummary {
+    /// The fired expression (the `!` follows it).
+    pub span: diag::Span,
+    pub db: String,
+    /// The result columns (of the query, or of `.returning(...)`).
+    pub cols: Vec<(String, types::Ty)>,
+    /// At most one row.
+    pub one: bool,
+    /// The name of an exported fn.
+    pub export: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Compiled {
     pub outputs: Vec<DbOutput>,
+    /// The statements that checked, in order.
+    pub statements: Vec<StmtSummary>,
     /// Sorted by position, deduplicated, with lint levels applied.
     pub diags: Vec<Diagnostic>,
     /// Files imported with `use`, whose text follows the main file's in diagnostic positions.
@@ -295,6 +314,19 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             loud_guards(s);
         }
     }
+    let statements: Vec<StmtSummary> = checked
+        .stmts
+        .iter()
+        .map(|s| StmtSummary {
+            span: s.span.clone(),
+            db: s.db.clone(),
+            cols: s.kind.result_cols().iter().map(|c| (c.name.clone(), c.expr.ty.clone())).collect(),
+            one: s.one,
+            export: s.export.as_ref().map(|e| e.name.clone()),
+        })
+        .collect();
+    let repeated = repeated_statements(&checked.stmts);
+    checked.diags.extend(repeated);
     let pending = std::mem::take(&mut checked.size_lints);
     let sized = size_lints(pending, &checked, checked.impact.or(opts.impact), loader);
     checked.diags.extend(sized);
@@ -332,7 +364,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
 
     let mut outputs = Vec::new();
     if diags.iter().any(|d| d.severity == Severity::Error) {
-        return Compiled { outputs, diags, modules };
+        return Compiled { outputs, statements, diags, modules };
     }
     let mut stmts = checked.stmts;
     let rewrites = optimizer::optimize(&mut stmts, opts.opt_level);
@@ -344,7 +376,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     let allows_impact = |ls: &[(diag::Lint, Level)]| ls.iter().any(|(l, lv)| *l == diag::Lint::Impact && *lv == Level::Allow);
     let file_exempt = allows_impact(&checked.file_lints);
     let exempt = |item: usize| file_exempt || checked.item_lints.get(&item).is_some_and(|ls| allows_impact(ls));
-    diags.extend(impact(&stmts, &checked.dbs, &checked.thresholds, checked.impact.or(opts.impact), loader, &exempt));
+    diags.extend(impact(&stmts, &checked.dbs, &checked.thresholds, checked.impact.or(opts.impact), loader, &exempt, opts.count_reads));
     diags.sort_by_key(|d| d.primary_span().map(|s| s.start).unwrap_or(usize::MAX));
     let has_errors = diags.iter().any(|d| d.severity == Severity::Error);
     if !has_errors {
@@ -427,7 +459,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             outputs.push(DbOutput { name: name.clone(), dialect: dialect.clone(), conn: conn.clone(), sql, manifest });
         }
     }
-    Compiled { outputs, diags, modules }
+    Compiled { outputs, statements, diags, modules }
 }
 
 /// Renders all diagnostics plus a summary line, rustc style.
@@ -640,6 +672,58 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
     out
 }
 
+/// `redundant_query`: a statement of the script that is the same as an earlier one, with nothing
+/// written to the tables it reads in between, so it reads the same rows (a query), finds nothing
+/// left to delete (a delete), or sets what is already set (an update of constants).
+fn repeated_statements(stmts: &[ir::Stmt]) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let script: Vec<&ir::Stmt> = stmts.iter().filter(|s| s.export.is_none()).collect();
+    let texts: Vec<String> = script.iter().map(|s| transpiler::statement(s)).collect();
+    let repeatable = |s: &ir::Stmt, text: &str| {
+        // the clock and raw SQL may give another result each time
+        !text.contains("'now'")
+            && !text.contains("random")
+            && match &s.kind {
+                ir::StmtKind::Select(_) | ir::StmtKind::Delete(_) => true,
+                ir::StmtKind::Update(u) => u.sets.iter().all(|(_, e)| !e.has_column()),
+                _ => false,
+            }
+    };
+    let writes = |s: &ir::Stmt| -> Option<String> {
+        match &s.kind {
+            ir::StmtKind::Insert(i) => Some(i.table.clone()),
+            ir::StmtKind::Update(u) => Some(u.table.clone()),
+            ir::StmtKind::Delete(d) => Some(d.table.clone()),
+            // a schema change may change what any statement does
+            ir::StmtKind::Ddl(_) => Some(String::new()),
+            ir::StmtKind::Select(_) => None,
+        }
+    };
+    for k in 0..script.len() {
+        let s = script[k];
+        if !repeatable(s, &texts[k]) {
+            continue;
+        }
+        let Some(j) = (0..k).rev().find(|&j| script[j].db == s.db && texts[j] == texts[k]) else { continue };
+        let tables = s.tables();
+        // writes in between (a statement's own write counts: a delete repeated finds nothing)
+        let changed = script[j + 1..k].iter().filter(|x| x.db == s.db).filter_map(|x| writes(x)).any(|t| t.is_empty() || tables.contains(&t));
+        if changed {
+            continue;
+        }
+        let what = match &s.kind {
+            ir::StmtKind::Select(_) => "it reads the same rows again",
+            ir::StmtKind::Delete(_) => "the rows it deletes are gone already",
+            _ => "it sets the same values again",
+        };
+        let mut d = Diagnostic::lint(diag::Lint::RedundantQuery, "this statement repeats an earlier one").primary(s.span.clone(), what).secondary(script[j].span.clone(), "the same statement");
+        d = d.note("nothing is written to its tables in between");
+        d.item = Some(s.item);
+        out.push(d);
+    }
+    out
+}
+
 /// `#guards loud;`: marks every run-time guard in the statement, so no filter tests the bare value
 /// first (`transpiler::prefilter`).
 fn loud_guards(s: &mut ir::Stmt) {
@@ -701,7 +785,7 @@ fn size_lints(pending: Vec<check::SizeLint>, checked: &check::Checked, explicit:
 
 /// Counts the rows each write would touch, on databases where that is allowed, and turns the
 /// counts into `info` diagnostics, or warnings/errors when they cross a threshold.
-fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[check::Threshold], explicit: Option<bool>, loader: &dyn SchemaLoader, exempt: &dyn Fn(usize) -> bool) -> Vec<Diagnostic> {
+fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[check::Threshold], explicit: Option<bool>, loader: &dyn SchemaLoader, exempt: &dyn Fn(usize) -> bool, count_reads: bool) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     // tables the script changes (shape or rows): the live database does not show the change
     let mut changed: Vec<(String, String)> = Vec::new();
@@ -724,7 +808,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
         if on_new {
             continue;
         }
-        if let Some(t) = stale.filter(|_| is_write) {
+        if let Some(t) = stale.clone().filter(|_| is_write) {
             // the count would describe the database as it is now, not as the script leaves it
             let guarded = !exempt(s.item) && !thresholds.is_empty();
             let severity = if guarded { Severity::Warning } else { Severity::Info };
@@ -742,6 +826,20 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
         // on by default for local SQLite files; servers are only queried when asked to
         let enabled = explicit.unwrap_or(dialect == "sqlite");
         if !enabled {
+            continue;
+        }
+        if count_reads && matches!(s.kind, ir::StmtKind::Select(_)) && stale.is_none() {
+            let mut kind = s.kind.clone();
+            if kind.exprs_mut().into_iter().any(|e| e.has_param()) {
+                continue;
+            }
+            let sql = transpiler::statement(s);
+            let count = format!("SELECT COUNT(*) FROM ({})", sql.trim_end().trim_end_matches(';'));
+            if let Ok(n) = loader.count(dialect, conn, &count) {
+                let mut d = Diagnostic::named(Severity::Info, "rows", format!("this query returns {n} row{}", if n == 1 { "" } else { "s" })).primary(s.span.clone(), format!("returns {n} row{}", if n == 1 { "" } else { "s" }));
+                d.item = Some(s.item);
+                out.push(d);
+            }
             continue;
         }
         let Some((count_sql, total_sql)) = transpiler::impact_count(s) else { continue };
