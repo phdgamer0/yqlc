@@ -252,6 +252,43 @@ impl Lint {
         ALL_LINTS.iter().copied().find(|l| l.name() == s)
     }
 
+    /// The level under `--strict` / `#strict;` (docs/SPEC.md §14.3): the pedantic lints are on,
+    /// and the lints that point at wrong results, slow queries or unsafe data handling are errors
+    /// that `--allow-warnings` does not relax. `#allow` / `#warn` attributes still decide.
+    pub fn strict_level(self) -> Level {
+        match self {
+            Lint::NonSargable
+            | Lint::LeadingWildcard
+            | Lint::UnindexedFilter
+            | Lint::UnindexedJoin
+            | Lint::LargeOffset
+            | Lint::SelectWithoutLimit
+            | Lint::ImplicitOrder
+            | Lint::FloatEquality
+            | Lint::FloatMoney
+            | Lint::DistinctAfterJoin
+            | Lint::OrderByInSubquery
+            | Lint::CountNullable
+            | Lint::Tautology
+            | Lint::Contradiction
+            | Lint::LikeParam
+            | Lint::UselessOuterJoin
+            | Lint::UnusedJoin
+            | Lint::InexactDecimal
+            | Lint::AsciiCaseMapping
+            | Lint::UpdatePk
+            | Lint::DropInScript
+            | Lint::DeleteWithoutReturningInTx
+            | Lint::RawSql
+            | Lint::SelfAssignment
+            | Lint::RedundantQuery => Level::Deny,
+            l => match l.default_level() {
+                Level::Pedantic => Level::Warn,
+                other => other,
+            },
+        }
+    }
+
     pub fn default_level(self) -> Level {
         match self {
             Lint::PlaintextSecret | Lint::CrossJoin | Lint::ShadowedBuiltin => Level::Deny,

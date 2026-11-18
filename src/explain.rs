@@ -108,7 +108,12 @@ pub fn explain_lint(name: &str) -> Option<String> {
         Level::Deny => "deny",
         Level::Pedantic => "off; enabled by `#pedantic;` or --pedantic",
     };
-    let mut s = format!("Lint `{name}`, default level: {level}.\n\nFires on {}.", lint.description());
+    let strict = match lint.strict_level() {
+        Level::Deny => "deny (an error, also with --allow-warnings)",
+        Level::Warn => "warn",
+        Level::Allow | Level::Pedantic => "off",
+    };
+    let mut s = format!("Lint `{name}`, default level: {level}; under `--strict` / `#strict;`: {strict}.\n\nFires on {}.", lint.description());
     s.push_str(&format!("\n\nChange its level with `#allow({name}, \"<reason>\")` before an item, or file-wide with `#allow({name}, \"<reason>\");`, `#warn({name});` or `#deny({name});`."));
     Some(s)
 }

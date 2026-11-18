@@ -69,6 +69,9 @@ pub enum ItemKind {
     Guards { loud: bool, span: Span },
     /// `#pedantic;`: enables the pedantic lint group for this file.
     Pedantic,
+    /// `#strict;`: the strict lint levels for this file (pedantic on, the safety and correctness
+    /// lints errors).
+    Strict,
     /// `let name = query;` (a CTE), or `let rec name = base.union_all(step);` (a recursive CTE).
     /// `let x = q;` (a CTE), `let view x = q!;`, `let temp x = q!;`, and
     /// `let trigger x = Db.T.after_insert().run(new => { … })!;` (the value is a `CreateTrigger`).

@@ -3533,6 +3533,45 @@ Music.Track.where(exactly_one_second).select(.Name)!;
 
 ---
 
+### 16.5 Strict mode
+
+`#strict;` at the top of a file (or `--strict` on the command line) asks for the strictest
+checking yqlc has:
+
+- the pedantic lints are on, as warnings;
+- the lints about wrong results, slow queries and unsafe writes become **errors**, which
+  `--allow-warnings` does not relax: `implicit_order`, `select_without_limit`, the index lints,
+  `float_equality`, `float_money`, `inexact_decimal`, `count_nullable`, `like_param`, `raw_sql`,
+  `drop_in_script`, `update_pk`, `self_assignment`, `redundant_query`, and the others listed in
+  `yqlc explain` for each lint.
+
+```yql error=implicit_order
+#strict;
+#allow(unenforced_types, "Chinook is trusted here");
+
+Music.Track.where(.Milliseconds > 300000).select(.Name).limit(10)!;
+```
+
+```text
+error[implicit_order]: `.limit` without `.order_by`
+```
+
+Style lints and unused names stay warnings. An exception is still written down with its reason,
+which is the point: a strict file says why every rule it bends is bent.
+
+```yql
+#strict;
+#allow(unenforced_types, "Chinook is trusted here");
+
+alias long_track = .Milliseconds > 300000;
+alias page_size = 10;
+
+Music.Track.where(long_track).order_by(.Milliseconds.desc(), .TrackId).select(.Name).limit(page_size)!;
+```
+
+The manifest records `"strict": true`, so a build pipeline can require it. See
+`examples/51_strict.yql`.
+
 ## 17. The Compiler
 
 ### 17.1 Command line
@@ -3540,7 +3579,7 @@ Music.Track.where(exactly_one_second).select(.Name)!;
 ```text
 yqlc -c FILE [-o PATH] [-t sqlite] [-O0|-O1|-O2] [--allow-warnings] [--pedantic] [--impact]
         [--explain-opt] [--format human|json]
-yqlc fix FILE [--dry-run] [--pedantic]
+yqlc fix FILE [--dry-run] [--pedantic] [--strict]
 yqlc fmt [--check] [--max-width N] [--indent N] [--lang yql|sql] PATH…
 yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
 yqlc lsp
@@ -3556,6 +3595,7 @@ yqlc --help | --version
 | `-O0`, `-O1`, `-O2` | optimizer level (default `-O1`) |
 | `--allow-warnings` | warnings no longer fail the build |
 | `--pedantic` | enables the pedantic lints (same as `#pedantic;` in the file) |
+| `--strict` | the strict lint levels (same as `#strict;` in the file, §16.5) |
 | `--impact` | count affected rows on server databases too; SQLite files are always counted unless the file says `#impact off;` |
 | `--explain-opt` | report every optimizer rewrite as an `info[opt]` note |
 | `--format human\|json` | diagnostic format (default `human`) |
