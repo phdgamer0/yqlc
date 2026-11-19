@@ -47,7 +47,7 @@ npx vsce package          # writes yql-0.1.0.vsix
 code --install-extension yql-0.1.0.vsix
 ```
 
-`vsce` asks for confirmation because the package has no LICENSE file; answer `y`.
+`vsce package` copies the repository's `LICENSE` into the package.
 
 For development, open `editors/vscode` in VS Code and press F5 to start an Extension Development Host.
 

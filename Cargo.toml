@@ -2,6 +2,11 @@
 name = "yqlc"
 version = "0.1.0"
 edition = "2024"
+description = "Compiler from YQL, a typesafe query language, to SQL"
+authors = ["Yazdan Samari"]
+license = "BUSL-1.1"
+repository = "https://github.com/phdgamer0/yqlc"
+readme = "README.md"
 
 [dependencies]
 rusqlite = { version = "0.41", features = ["bundled", "hooks", "column_metadata"] }

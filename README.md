@@ -76,3 +76,13 @@ cargo test        # includes the book's examples, the example programs and a fuz
 ```
 
 `CLAUDE.md` describes the code layout and the core language rules.
+
+Contributing, security reports and release steps: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [RELEASING.md](RELEASING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Copyright (c) 2026 Yazdan Samari.
+
+yqlc is source-available under the [Business Source License 1.1](LICENSE). You may read, change and redistribute it, and use it in production, including to compile queries for commercial applications. You may not offer yqlc, or a product built mainly on it, to others as a product or service without a commercial license from the author. The SQL and manifests that yqlc generates from your code are yours and are not covered by the license. Each version becomes available under the Apache License 2.0 four years after its release (version 0.1.0 on 2030-11-20).
+
+Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

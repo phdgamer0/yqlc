@@ -4,7 +4,11 @@
   "description": "Syntax highlighting (also in Markdown code blocks and the Markdown preview) and language server client for YQL, the typesafe query language compiled to SQL by yqlc.",
   "version": "0.1.0",
   "publisher": "yqlc",
-  "license": "UNLICENSED",
+  "license": "BUSL-1.1",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/phdgamer0/yqlc"
+  },
   "private": true,
   "engines": {
     "vscode": "^1.82.0"
@@ -85,7 +89,7 @@
     "markdown.markdownItPlugins": true
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "node -e \"require('fs').copyFileSync('../../LICENSE', 'LICENSE')\" && npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "test": "npm run test:grammar && npm run test:examples && npm run test:markdown",
