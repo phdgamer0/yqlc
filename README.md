@@ -75,7 +75,7 @@ cargo build
 cargo test        # includes the book's examples, the example programs and a fuzz test
 ```
 
-`CLAUDE.md` describes the code layout and the core language rules.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes the code layout, the tests and the core language rules.
 
 Contributing, security reports and release steps: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [RELEASING.md](RELEASING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

@@ -3,7 +3,7 @@
 ## Before you start
 
 - `docs/SPEC.md` is the source of truth for the language. A syntax change updates the spec first.
-- `CLAUDE.md` describes the code layout and the core language rules.
+- `docs/ARCHITECTURE.md` describes the code layout, the tests and the core language rules.
 - Open an issue before a large change, so the design can be agreed first.
 
 ## Checks
