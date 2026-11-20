@@ -5,6 +5,25 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- NULL narrowing: after `x.is_some() &&`, `x.is_null() ||`, in `if x.is_some()` branches and after `.where(x.is_some())`, `x` is `T`.
+- `x.is(y)` / `x.is_not(y)`: comparisons where NULL equals NULL (`IS` / `IS NOT`).
+- `count_distinct(x)`, `sum_distinct(x)`, `avg_distinct(x)`.
+- `Db.values([{ … }, …])`: tables of constants.
+- `.update(r => { … })`: update values whose subqueries read the row being updated.
+- `i64(text)`, `f64(text)`, `Decimal(text)`: text to number, NULL for text that is not a number.
+- `#allow(...)` before a statement inside a trigger body or `tx` block.
+
+### Changed
+
+- A division is not nullable when its divisor is known to be nonzero (a CHECK such as `x > 0`, `count()` of a group).
+- Grouping by a table's primary key (or another unique key without NULLs) groups all its columns.
+- A `.where(...)` may come before an inner, left or cross join.
+- `count_nullable` no longer fires on `count(col)` that counts the matches of an outer join.
+- `unindexed_filter` no longer fires on filters that only compare columns of two joined tables.
+- Names used in a failed statement are not reported as unused, and a failed `let view` causes no follow-on errors.
+
 ## [0.1.0]
 
 The first release. The SQLite dialect is complete; PostgreSQL, MySQL and T-SQL are designed in `docs/SPEC.md` but not built yet.

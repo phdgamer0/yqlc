@@ -1538,7 +1538,8 @@ table → .all_rows() → joins → .where → .group_by → .where (groups)
 The precise rules (all E0310 unless noted):
 
 - `.all_rows()` comes directly after the table (E0309).
-- Joins come before every other clause.
+- Joins come before every other clause, except that a `.where(...)` may come before an inner, left
+  or cross join (§10.4).
 - `.where` comes before `.group_by`, projection, ordering, de-duplication and limits. After
   `.group_by`, a `.where` filters groups (§11.3) and must come before ordering and limits.
 - `.order_by` and `.distinct` come before `.limit`, `.offset` and `.first`, in either order.
@@ -1884,6 +1885,17 @@ Music.Track.all_rows().left_join(Music.Genre).select(.Track.Name, (.Genre.Name ?
 
 `.cross_join(T)` takes no condition. It is denied by default because it multiplies row counts; allow
 it with a reason when you mean it (§16.4).
+
+**Filtering first.** A `.where(...)` may come before a `.join`, `.left_join` or `.cross_join`: it
+filters the rows so far, and those joins keep or drop each of them whole, so it means the same as
+the filter after the join. It often reads better when the filter is about the first table:
+
+```yql
+Music.Album.where(.AlbumId < 3).left_join(Music.Track).select(.Album.Title, .Track.Name)!;
+```
+
+Before a `right_join` or `full_join` it is E0310: they add rows of the joined table that the filter
+has not seen. To filter the table you join, join a query (§10.6).
 
 ### 10.5 Explicit conditions and nullable keys
 
@@ -2295,6 +2307,13 @@ The step must read `chain` exactly once and directly (in a join, not in a subque
 columns that fit the base's, and must not group, aggregate or use `.distinct()` (E0342). Making
 sure the recursion ends is up to the query.
 
+A series starts from a table of constants (§12.4):
+
+```yql
+let rec days = Music.values([{ d: date"2024-01-01" }]).union_all(days.where(.d < date"2024-01-07").select(.d + days(1) as d));
+days.all_rows().select(.d)!;
+```
+
 ### 12.3 How long a `let` lives: `let view` and `let temp`
 
 A plain `let` lives for one statement: it is a CTE in each statement that uses it. Two keywords
@@ -2362,6 +2381,39 @@ DROP VIEW "long_tracks";
 ```
 
 `.truncate()` and other writes to a view remain E0336.
+
+### 12.4 Tables of constants: `values`
+
+`Db.values([...])` is a small table written in the query: a list of records, all with the same
+fields. It is queried like a `let`, and is handy for lookup bands, a list of years, or the first
+row of a series:
+
+```yql
+let bands = Music.values([
+    { lo: 0, hi: 180000, label: "short" },
+    { lo: 180000, hi: 420000, label: "medium" },
+    { lo: 420000, hi: 100000000, label: "long" },
+]);
+
+Music.Track.all_rows()
+    .join(bands, (t, b) => t.Milliseconds >= b.lo && t.Milliseconds < b.hi)
+    .group_by(.bands.label)
+    .select(.bands.label, count() as tracks)!;
+```
+
+```sql
+WITH "values"("lo", "hi", "label") AS (VALUES (0, 180000, 'short'), (180000, 420000, 'medium'), (420000, 100000000, 'long')),
+  "bands" AS (SELECT "values"."lo", "values"."hi", "values"."label" FROM "values")
+SELECT "bands"."label", COUNT(*) AS "tracks" FROM "Track" JOIN "bands" ON … GROUP BY "bands"."label";
+```
+
+- A column's type is the common type of its values, as for `if` branches: `null` in one row makes
+  it nullable, and strings take the longest length. Different types are E0301, and rows with
+  different fields are E0334.
+- Values are constants or parameters; they cannot read a row (the table is computed once for the
+  statement). An empty list is E0318.
+- It needs no `.all_rows()`: you wrote every row, so reading them all is the point (`.all_rows()`
+  on it is E0306). It cannot be written to (E0336).
 
 ## 13. Functions
 
@@ -2794,6 +2846,19 @@ Like every statement that touches rows, an update without `.where(...)` must say
 ```yql error=E0304
 Music.Track.update({ Composer: null })!;
 ```
+
+**Reading other tables for each row.** `.update(r => { … })` names the row being updated, so a
+subquery in a value can refer to it. Each album's title with its number of tracks:
+
+```yql
+Music.Album.where(.AlbumId < 4).update(a => {
+    Title: (a.Title ++ " (" ++ String(Music.Track.where(.AlbumId.is(a.AlbumId)).select(count() as n)) ++ ")").truncate(160),
+})!;
+```
+
+The subquery is correlated, like one in a `.where` (§9.7): it must return one value (E0355), and a
+value that may be missing, such as `.first()` or `sum` over no rows, is nullable and needs `??`
+before it goes into a NOT NULL column.
 
 An update works on the rows of **one** table, chosen by `.where(...)` or `.all_rows()`. It cannot
 be combined with joins, grouping, projection, ordering or limits (E0332), and after it only
@@ -3596,6 +3661,9 @@ alias exactly_one_second = f64(.Milliseconds) == 1000.0;
 
 Music.Track.where(exactly_one_second).select(.Name)!;
 ```
+
+Inside a trigger body or a `tx { … }` block, an attribute without `;` may precede a statement; it
+applies to the whole trigger or block. A file-wide one (with `;`) there is E0703.
 
 `#deny(...)` with parentheses is a lint level; `#deny rows > N;` without them is a threshold
 (§14.8).

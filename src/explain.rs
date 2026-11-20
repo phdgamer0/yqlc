@@ -93,7 +93,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0999" => "Internal compiler error: a statement produced neither SQL nor an error. This is a bug in yqlc; please report it with the source file.",
         "E0701" => "`#allow(lint, \"reason\")` requires a reason. Reasons are recorded so reviewers can audit silenced lints.",
         "E0702" => "Unknown lint name in an attribute. The lints are listed in docs/SPEC.md §13.3.",
-        "E0703" => "A lint attribute without `;` applies to the next item, but no item follows. End it with `;` to apply it to the whole file.",
+        "E0703" => "A lint attribute without `;` applies to the next item, but no item follows. End it with `;` to apply it to the whole file. Inside a trigger body or a `tx` block, an attribute applies to the whole trigger or block, so it has no `;` there.",
         _ => return None,
     })
 }

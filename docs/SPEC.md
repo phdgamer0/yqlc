@@ -804,7 +804,7 @@ Rules:
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
 | E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
 | E09xx | internal | E0999 a statement produced neither SQL nor an error (a compiler bug) |
-| E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name, E0703 item attribute with nothing after it |
+| E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name, E0703 item attribute with nothing after it, or a file-wide attribute inside a trigger body or `tx` block |
 
 ## 15. Optimizer
 
@@ -883,7 +883,10 @@ These rules were not spelled out above and were fixed while implementing the SQL
 
 - **Paths**: `sqlite("path")` is resolved relative to the directory of the `.yql` file. The file
   is opened read-only and is never created.
-- **Clause order** (E0310): `.where` must come before projection, ordering and row limits.
+- **Clause order** (E0310): joins come first, but a `.where` may come before an inner, left or cross
+  join (it filters the rows so far; those joins keep or drop each such row as a whole, so this is the
+  same as filtering after the join). A `.where` before a `right_join` / `full_join` is E0310: those add
+  rows the filter has not seen. `.where` must come before projection, ordering and row limits.
   `.order_by` and `.distinct` must come before `.limit` / `.offset` / `.first`. After `.first()`, only
   `.select(...)` / `.all_cols()` may follow. Each clause may be applied once (E0311). Use one
   `.order_by(a, b)` with several keys. Several `.where(...)` calls are ANDed.
@@ -894,12 +897,26 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - **NULL ordering**: NULLs sort **last** in both directions on every dialect (`NULLS LAST` is
   emitted for nullable keys).
 - **Division**: `/` on integers truncates toward zero, and `//` floors (they differ for negative
-  operands). Division or `%` by a non-literal divisor gives a **nullable** result, because SQL
-  returns NULL on division by zero. Division by a literal zero is an error (E0317). On SQLite, Decimal
+  operands). Division or `%` gives a **nullable** result, because SQL returns NULL on division by
+  zero, unless the divisor is known to be nonzero: a nonzero constant, an integer whose range
+  excludes 0 (a CHECK constraint such as `x > 0`, §29), `count()` of a group (a group has at least
+  one row), or a numeric conversion of one of these (`f64(count())`). Division by a literal zero is
+  an error (E0317). On SQLite, Decimal
   division is done in floating point.
 - **Constant overflow**: integer constant expressions that overflow their type are errors (E0313).
 - **Nullable receivers**: string methods, `.in`, `.between`, arithmetic, comparisons and `++`
-  require non-null operands. Only `.is_null()` / `.is_some()` and `??` accept `T?`.
+  require non-null operands. Only `.is_null()` / `.is_some()`, `.is(y)` / `.is_not(y)` and `??`
+  accept `T?`. `x.is(y)` is SQL `x IS y` (equality where NULL equals NULL) and `x.is_not(y)` is
+  `x IS NOT y`; both are `bool`, never NULL, need operands of the same kind, and `x.is(null)` is
+  E0302 (use `.is_null()`). Between values that are never NULL they raise `useless_null_check`.
+- **Narrowing**: a bare column or parameter tested for NULL is `T` (not `T?`) where the test
+  guarantees it is not NULL: on the right of `x.is_some() && …` and of `x.is_null() || …`, in the
+  branch of `if x.is_some()` (and in the `else` of `if x.is_null()`, and in later branches after
+  such a test), and in every clause after `.where(x.is_some())` (also in the query's output types).
+  `!` flips a test, and `&&` / `||` combine them. This is sound under three-valued logic: a fact
+  derived from `c` being true holds whenever `c` is not false, and one derived from `c` being false
+  holds whenever `c` is not true; `AND` evaluates its right side only for a left side that is not
+  false, `OR` for one that is not true, and a CASE branch runs only when its condition is true.
 - **String matching is case-sensitive on every dialect**. On SQLite, `.contains`, `.starts_with` and `.ends_with`
   compile to `instr`/`substr` (the argument is never a pattern), except `.starts_with("literal")`,
   which compiles to `GLOB 'literal*'` with GLOB's own wildcards bracketed, so SQLite can search an
@@ -908,8 +925,12 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - **Casts**: numeric ↔ numeric is allowed, and anything except `Bytes` and `bool` can become
   `String` (`Json` too, later). `bool(int)` is `x <> 0` and `i64(bool)` is 0 or 1; `Bytes(text)`
   is its UTF-8 bytes; `Uuid(text)` (lowercased) and `Json(text)` are nullable, NULL when the text is
-  not a UUID (`8-4-4-4-12` hex digits) or valid JSON (`json_valid`). String → number is rejected (SQLite silently turns bad text into 0). Narrowing to `i32` is not
-  supported yet (no overflow detection on SQLite).
+  not a UUID (`8-4-4-4-12` hex digits) or valid JSON (`json_valid`). `i64(text)`, `f64(text)` and
+  `Decimal(text)` are nullable too: NULL unless the text is written like a number (JSON number syntax,
+  with optional surrounding spaces, tabs and line breaks; no `+`, leading zeros, hex, `Infinity`,
+  `1.` or trailing text) and, for `i64`, an integer that fits (`CAST` alone would turn any text into a
+  number, or clamp a large one). A text literal is converted at compile time (E0313 when it is not a
+  number). `i32(text)` is E0316: parse with `i64` and narrow with `i32`.
 - **`.in([])`** is an error (E0318).
 - **Unmappable column types** are only an error when such a column is used (directly or through `.all_cols()`).
 - **Datetime literals** are normalized to `YYYY-MM-DD HH:MM:SS[.fff]` (the SQLite text format): a fraction is written with exactly three digits, omitted when it is zero, and more precision than milliseconds is E0006 (milestone 6).
@@ -965,8 +986,10 @@ These rules were not spelled out above and were fixed while implementing the SQL
   condition and becomes a CTE (§26).
 
 **Grouping and aggregates**
-- `count()`, `count(x)`, `sum`, `avg`, `min`, `max`. `count` is `i64`. `avg` of integers or `f64` is `f64`,
-  and `sum` of `i32` is `i64`.
+- `count()`, `count(x)`, `sum`, `avg`, `min`, `max`, and `count_distinct(x)`, `sum_distinct(x)`,
+  `avg_distinct(x)` (`COUNT(DISTINCT x)` …, typed like their plain forms; not as window functions,
+  E0353). `count` and `count_distinct` are `i64`. `avg` of integers or `f64` is `f64`, and `sum` of
+  `i32` is `i64`.
 - With `.group_by`, `sum/avg/min/max` are nullable only if their argument is. Without it (an aggregate
   over the whole, possibly empty, table) they are always nullable.
 - Order: table → joins → `.where` → `.group_by` → `.select` / `.where` (HAVING) → `.order_by` → limits.
@@ -977,13 +1000,18 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - With `.distinct()`, every ordering key must be selected (E0331). Output column names must be unique
   case-insensitively.
 - After `.group_by`, every selected column, ordering key and group filter must be a grouping key
-  (structurally the same expression) or inside an aggregate (E0307). A select with aggregates and no
-  `.group_by` is a one-row query with the same rule.
+  (structurally the same expression) or inside an aggregate (E0307). A column of a table counts as a
+  grouping key when every column of one of the table's unique keys without NULLs (such as its primary
+  key) is a grouping key: each group then holds one row of that table (on the optional side of an
+  outer join, possibly the all-NULL row). A select with aggregates and no `.group_by` is a one-row
+  query with the same rule.
 - Aggregates are only allowed in `.select`, in a `.where` after `.group_by` (HAVING), and in `.order_by`
   after `.group_by`. They cannot be nested (E0325).
 - A `.where` after `.group_by` may refer to selected columns by name (they are inlined into HAVING).
   A name that is both an output column and a different table column is an error (E0324).
-- `count(x)` on a nullable `x` raises `count_nullable`.
+- `count(x)` on a nullable `x` raises `count_nullable`, except for a column that is NOT NULL in its
+  table and nullable only because it is on the optional side of an outer join (counting it counts
+  the matches). `count_distinct` never raises it.
 
 **Functions**
 - `fn` with `!` (exported): checked once at its definition. Parameters must be values (E0328), and they
@@ -1033,7 +1061,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
   alias, which SQLite fills in) (E0333).
 - `.update({...})` and `.delete()` work on one table's rows chosen by `.where` / `.all_rows()`. They cannot be
   combined with joins, grouping, projection, ordering or limits (E0332), and need `.where` or `.all_rows()`
-  (E0304). Update values may use the row (`.UnitPrice * 2d`).
+  (E0304). Update values may use the row (`.UnitPrice * 2d`). `.update(r => { … })` names the row, so
+  a subquery in a value can refer to it (`r.Id`), a correlated subquery as anywhere else.
 - After a write only `.returning(...)` may follow (and for inserts `.on_conflict(...)` then `.update({...})` /
   `.ignore()`). `.returning` is like `.select` without aggregates, and is emitted unqualified.
 - `.on_conflict(cols)` must name exactly a primary key or a non-partial unique index/constraint (E0335).
@@ -1819,3 +1848,25 @@ the joins, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, set ope
 clause; lists of one item per line; a line before each `AND` / `OR` of a broken condition (not the
 `AND` of `BETWEEN`); subqueries and `CASE … END` indented. `CREATE TRIGGER` stays on one line.
 Keyword case applies to SQLite's keywords only, never to quoted names, strings or other words.
+
+## 31. Constant tables, and what the SQL drills added (milestone 11)
+
+- **`Db.values([{ a: 1, b: "x" }, { a: 2, b: null }])`** is a table of constants on `Db`, queried like
+  a `let`. Every row is a record with the same fields (E0334), in any order; the first row's order
+  is the column order. A column's type is the common type of its values, as for `if` branches (E0301
+  when they differ; `null` makes it nullable; strings take the longest length). Values are constants
+  or parameters: a value that reads a row is an error (E0356, or E0203 for a name only an enclosing
+  query has). An empty list is E0318. It becomes a CTE written as
+  `"values"("a", "b") AS (VALUES (1, 'x'), (2, NULL))` (later ones `"values#2"`, …); the optimizer never
+  inlines or prunes it. It needs no `.all_rows()` (a table written in the query is read whole by
+  design), so `.all_rows()` on it is E0306; it cannot be written to (E0336). It may seed a `let rec`.
+- **CTE order**: a statement's CTEs are emitted after the CTEs they read, then in definition order.
+- **Lint attributes inside bodies**: `#allow(lint, "reason")` (also `#warn` / `#deny`) may precede a
+  statement in a trigger body or a `Db.tx { … }` block; it applies to the whole trigger or block.
+  A file-wide form (ending in `;`) there is E0703.
+- **Follow-on diagnostics**: a name used in an item that failed is not reported as unused (the
+  checker may have stopped before it reached that use), and a failed `let view` makes later uses of
+  `Db.name` and triggers on it quiet follow-on errors.
+- **`unindexed_filter`** is not raised when no condition of the filter reads only one table (a
+  comparison between the columns of two joined tables is checked on each joined row whatever the
+  indexes are).
