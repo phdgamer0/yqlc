@@ -258,6 +258,11 @@ fn trigger_branches_and_skip() {
              M.Genre.insert({ GenreId: 102, Name: null })!;\n";
     assert_eq!(rows(&format!("{t}M.Log.all_rows().select(.msg).order_by(.id)!;")), vec![vec![Value::Text("short Polka".into())], vec![Value::Text("long Psychedelic Polka".into())]]);
     assert_eq!(rows(&format!("{t}M.Genre.where(.GenreId > 99).select(.GenreId).order_by(.GenreId)!;")), vec![vec![int(100)], vec![int(101)]]);
+    // an insert with ON CONFLICT in a branch keeps its own values, whatever text they hold
+    let t2 = "M.create table Log { id: i64 @pk, msg: String }!;\n\
+              let trigger g = M.Genre.after_insert().run(new => {\n    if new.Name.is_some() {\n        M.Log.insert({ id: 1, msg: \"x ON CONFLICT (\" }).on_conflict(.id).update({ msg: \"dup\" })!;\n    }\n})!;\n\
+              M.Genre.insert({ GenreId: 100, Name: \"A\" })!;\nM.Genre.insert({ GenreId: 101, Name: \"B\" })!;\n";
+    assert_eq!(rows(&format!("{t2}M.Log.all_rows().select(.msg)!;")), vec![vec![Value::Text("dup".into())]]);
     // `skip()` only before the write
     assert_eq!(codes("let trigger g = M.Genre.after_insert().run(new => { skip()!; })!;"), vec!["E0358"]);
     // an `if` reads only the trigger's rows

@@ -1196,6 +1196,12 @@ impl<'p, 'l> Checker<'p, 'l> {
             Ddl::RenameTable { table, to } => {
                 self.invalidate(&db, table, &dspan, &format!("`{table}` is renamed to `{to}` here"));
                 self.history.push((db.clone(), table.clone(), dspan.clone(), format!("renamed to `{to}` here")));
+                // what is known about the table's rows goes with it
+                for (d, t) in &mut self.emptied {
+                    if *d == db && t == table {
+                        *t = to.clone();
+                    }
+                }
             }
             Ddl::DropColumn { table, column } => {
                 self.invalidate(&db, table, &dspan, &format!("`{table}.{column}` is dropped here"));

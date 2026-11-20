@@ -896,17 +896,7 @@ pub fn stmt(k: &StmtKind) -> String {
                 // SQLite needs a WHERE in INSERT … SELECT … ON CONFLICT to parse it unambiguously
                 InsertSource::Query(q) => out.push_str(&select_body(q, i.conflict.is_some())),
             }
-            if let Some(c) = &i.conflict {
-                let target = c.target.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
-                match &c.action {
-                    ConflictAction::Nothing => {
-                        let _ = write!(out, " ON CONFLICT ({target}) DO NOTHING");
-                    }
-                    ConflictAction::Update(s) => {
-                        let _ = write!(out, " ON CONFLICT ({target}) DO UPDATE SET {}", sets(s));
-                    }
-                }
-            }
+            out.push_str(&conflict_sql(&i.conflict));
             returning(&mut out, &i.returning);
         }
         StmtKind::Update(u) => {
@@ -927,6 +917,16 @@ pub fn stmt(k: &StmtKind) -> String {
     }
     out.push(';');
     out
+}
+
+/// ` ON CONFLICT (…) DO …` of an insert, or nothing.
+fn conflict_sql(c: &Option<Conflict>) -> String {
+    let Some(c) = c else { return String::new() };
+    let target = c.target.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+    match &c.action {
+        ConflictAction::Nothing => format!(" ON CONFLICT ({target}) DO NOTHING"),
+        ConflictAction::Update(s) => format!(" ON CONFLICT ({target}) DO UPDATE SET {}", sets(s)),
+    }
 }
 
 /// ` WHERE c` for a statement of a trigger's `if`, or nothing.
@@ -954,14 +954,9 @@ fn guarded_stmt(k: &StmtKind, c: &TExpr) -> String {
                 InsertSource::Values(rows) => rows.iter().map(|r| format!("SELECT {} WHERE {cond}", r.iter().map(expr).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(" UNION ALL "),
                 InsertSource::Query(q) => format!("SELECT * FROM ({}) WHERE {cond}", select_body(q, false)),
             };
-            let plain = stmt(k);
-            // the statement up to its source, then the guarded source, then the rest (ON CONFLICT …)
             let head = format!("INSERT INTO {} ({}) ", quote_ident(&i.table), i.cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", "));
-            let rest = match &i.conflict {
-                Some(_) => plain.find(" ON CONFLICT (").map_or(";".to_string(), |p| plain[p..].to_string()),
-                None => ";".to_string(),
-            };
-            format!("{head}{source}{rest}")
+            // (a trigger's statements have no RETURNING)
+            format!("{head}{source}{};", conflict_sql(&i.conflict))
         }
         StmtKind::Select(_) | StmtKind::Ddl(_) => stmt(k),
     }
