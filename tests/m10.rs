@@ -286,3 +286,22 @@ fn strict_tables_read_back_from_the_database() {
     assert!(s.contains(") STRICT;") && s.contains("\"day\" TEXT /* yqlc: Date */") && s.contains("\"id\" INT NOT NULL PRIMARY KEY") && s.contains("\"price\" ANY /* yqlc: Decimal */"), "{s}");
     let _ = std::fs::remove_file(db);
 }
+
+#[test]
+fn a_strict_bool_key_is_not_the_rowid() {
+    // `INTEGER PRIMARY KEY` would be the rowid alias: the key is `INT`, as for an i64 key
+    let ddl = "M.create table B { f: bool @pk, v: String, @strict, }!;";
+    model_matches(ddl, "M.B.insert({ f: true, v: \"x\" })!;");
+    let db = fresh_db();
+    let c = sql_on(&db, ddl);
+    assert!(c.outputs[0].sql.contains("\"f\" INT /* yqlc: bool */"), "{}", c.outputs[0].sql);
+    let _ = std::fs::remove_file(db);
+}
+
+#[test]
+fn a_strict_comment_after_a_quoted_name_with_quotes() {
+    let db = custom_db("CREATE TABLE Q (id INTEGER PRIMARY KEY, \"a\"\"b\" TEXT /* yqlc: Date */ CHECK (\"a\"\"b\" IS date(\"a\"\"b\")) CHECK (\"a\"\"b\" GLOB '[0-9][0-9][0-9][0-9]-*'), b TEXT) STRICT;");
+    // `a"b` is the Date column; `b` stays a String
+    assert!(codes_on(&db, "M.Q.where(.id == 1).select((.b ?? \"\").len() as n)!;").is_empty());
+    let _ = std::fs::remove_file(db);
+}

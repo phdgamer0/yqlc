@@ -882,8 +882,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let t = &q.sources[0].table;
-        // a view can be dropped (it holds no rows of its own)
-        if t.is_view && !(m == "drop" && !t.is_cte) {
+        // a view can be dropped (it holds no rows of its own); SQLite's catalog cannot
+        let catalog = t.fn_args.is_some() || t.name.to_ascii_lowercase().starts_with("sqlite_");
+        if t.is_view && (catalog || !(m == "drop" && !t.is_cte)) {
             let what = if t.is_cte { "a `let`" } else { "a view" };
             self.emit(Diagnostic::error("E0336", format!("`.{m}()` changes a table, and `{}` is {what}", t.name)).primary(call.clone(), "not a table").note("schema changes apply to tables of the database"));
             return false;

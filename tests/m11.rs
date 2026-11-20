@@ -300,3 +300,11 @@ fn read_the_catalog() {
     assert_eq!(codes("M.table_info(3).all_rows().select(.name)!;"), vec!["E0301"]);
     assert_eq!(codes("M.table_info(\"Genre\").select(.name)!;"), vec!["E0304"]);
 }
+
+#[test]
+fn table_info_stays_out_of_views_and_triggers() {
+    assert_eq!(codes("let view v = M.table_info(\"Genre\").all_rows().select(.name)!;"), vec!["E0349"]);
+    assert_eq!(codes("let trigger tr = M.MediaType.after_insert().when(new => M.table_info(\"Genre\").all_rows().exists()).run(new => { fail(\"x\")!; })!;"), vec!["E0349"]);
+    assert_eq!(codes("M.table_info(\"Genre\").all_rows().drop()!;"), vec!["E0336"]);
+    assert_eq!(codes("M.sqlite_schema.all_rows().drop()!;"), vec!["E0336"]);
+}

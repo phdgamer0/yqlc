@@ -628,15 +628,33 @@ fn strict_types(columns: &mut [Column], sql: &str) {
         let Some(decl_at) = before.rfind(' ') else { continue };
         let decl = &before[decl_at + 1..];
         let named = before[..decl_at].trim_end();
-        let Some(name) = named.strip_suffix('"').and_then(|n| n.rfind('"').map(|q| n[q + 1..].replace("\"\"", "\""))) else { continue };
+        let Some(name) = quoted_name_before(named) else { continue };
         let Some(t) = Ty::parse(ty) else { continue };
-        let fits = crate::types::sqlite_strict_decl(&t.base, false, false).is_some_and(|d| d.eq_ignore_ascii_case(decl)) || (decl.eq_ignore_ascii_case("INT") && t.base == Base::I64);
+        let fits = crate::types::sqlite_strict_decl(&t.base, false, false).is_some_and(|d| d.eq_ignore_ascii_case(decl)) || (decl.eq_ignore_ascii_case("INT") && matches!(t.base, Base::I64 | Base::Bool));
         if let Some(c) = columns.iter_mut().find(|c| c.name == name)
             && fits
             && crate::types::strict_needs_type_comment(&t.base)
         {
             c.ty.base = t.base;
         }
+    }
+}
+
+/// The identifier quoted with `"…"` at the end of `s` (a `""` inside it is one `"`).
+fn quoted_name_before(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.last() != Some(&b'"') {
+        return None;
+    }
+    let mut i = b.len() - 1;
+    loop {
+        // the previous quote: either the opening one, or half of a `""`
+        let q = s[..i].rfind('"')?;
+        if q > 0 && b[q - 1] == b'"' {
+            i = q - 1;
+            continue;
+        }
+        return Some(s[q + 1..b.len() - 1].replace("\"\"", "\""));
     }
 }
 

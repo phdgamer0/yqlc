@@ -1288,6 +1288,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             // a view: a schema change, run by the script; later statements read it like a table
             self.used_ctes = deps;
             let ctes = self.take_ctes();
+            if !self.no_table_function(base.tables().iter().chain(ctes.iter().flat_map(|c| c.select.tables()).collect::<Vec<_>>().iter()), &value.span, "a view") {
+                return;
+            }
             let ddl = Ddl::CreateView { name: name.name.clone(), select: Box::new(base), temp: life == LetLife::Temp, ctes };
             self.apply_ddl(&db, &ddl);
             self.views.insert(name.name.clone(), (db.clone(), index, name.span.clone()));
@@ -1349,6 +1352,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.used_ctes = e.deps.clone();
             let mut ctes = self.take_ctes();
             ctes.push(Cte { name: n.clone(), select: e.select, recursive: true, values: None });
+            if !self.no_table_function(ctes.iter().flat_map(|c| c.select.tables()).collect::<Vec<_>>().iter(), &value.span, "a view") {
+                return;
+            }
             let ddl = Ddl::CreateView { name: n.clone(), select: Box::new(select), temp: life == LetLife::Temp, ctes };
             self.apply_ddl(&db, &ddl);
             self.views.insert(n.clone(), (db.clone(), index, name.span.clone()));
@@ -1558,6 +1564,21 @@ impl<'p, 'l> Checker<'p, 'l> {
         self.ctes.insert(key.clone(), entry);
         self.used_ctes.push(key.clone());
         key
+    }
+
+    /// SQLite refuses `pragma_table_info` inside views and triggers on connections with
+    /// `PRAGMA trusted_schema = OFF` (a common hardening setting), so a schema object may not read it.
+    fn no_table_function<'a>(&mut self, mut tables: impl Iterator<Item = &'a String>, span: &Span, what: &str) -> bool {
+        if tables.any(|t| t == "pragma_table_info") {
+            self.emit(
+                Diagnostic::error("E0349", format!("{what} cannot read `table_info(...)`"))
+                    .primary(span.clone(), "reads `table_info(...)`")
+                    .note("SQLite refuses `pragma_table_info` inside views and triggers on connections with `PRAGMA trusted_schema = OFF`, so the schema object would fail there when it is used")
+                    .help("read it in a statement of its own"),
+            );
+            return false;
+        }
+        true
     }
 
     /// `Db.table_info(name)`: the columns of a table or view, one row each (SQLite's

@@ -1905,12 +1905,14 @@ Keyword case applies to SQLite's keywords only, never to quoted names, strings o
   them is E0336. `Db.table_info(name)` is SQLite's `pragma_table_info(name)`: one row per column of
   the table or view `name` (a non-NULL `String`, which may be a column of an enclosing query), with
   `cid` (`i64`), `name`, `type` (`String`), `notnull` (`bool`), `dflt_value` (`String?`) and `pk`
-  (`i64`). It is read-only and needs `.all_rows()` or a filter like any table.
+  (`i64`). It is read-only and needs `.all_rows()` or a filter like any table. A view or trigger
+  cannot read it (E0349): SQLite refuses `pragma_table_info` inside schema objects on connections
+  with `PRAGMA trusted_schema = OFF`. The catalog tables cannot be dropped (E0336).
 - **`@strict`** after the columns of `create table` makes a STRICT table, whose column types SQLite
   enforces itself. A column is declared with a STRICT type: `INTEGER` (`i64`, `bool`; `INT` for an
-  `i64` primary key without `@auto`, which is not the rowid alias), `REAL` (`f64`), `TEXT` (strings,
-  enums, dates and times, `Uuid`, `Json`), `BLOB` (`Bytes`) or `ANY` (`Decimal`: integers stay
-  integers and fractions reals). Where that type would read back as another YQL type, the YQL type
+  `i64` or `bool` primary key without `@auto`, which is not the rowid alias), `REAL` (`f64`), `TEXT` (strings,
+  enums, dates and times, `Uuid`, `Json`), `BLOB` (`Bytes`) or `ANY` (`Decimal`: a number stays
+  the integer or real it was written as, where NUMERIC would store `2.0` as the integer 2). Where that type would read back as another YQL type, the YQL type
   follows it in a comment SQLite keeps: `"day" TEXT /* yqlc: Date */`. Introspection reads it for a
   STRICT table only, and only when it fits the declared type. The `typeof` CHECKs a YQL table gets
   are left out (SQLite checks the storage class), except for `Decimal`; the other CHECKs (lengths,

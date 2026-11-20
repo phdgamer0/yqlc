@@ -448,6 +448,9 @@ impl<'p> Checker<'p, '_> {
             );
             return false;
         }
+        if !self.no_table_function(tables.iter(), span, "a trigger") {
+            return false;
+        }
         let temp = tables.iter().find(|t| self.dbs.get(db).and_then(|e| e.tables.as_ref()).and_then(|m| m.get(*t)).is_some_and(|x| x.temp_view));
         if let Some(t) = temp.cloned() {
             self.emit(

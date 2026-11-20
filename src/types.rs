@@ -217,10 +217,11 @@ pub fn sqlite_decl(base: &Base, rowid: bool, pk: bool) -> Option<String> {
 /// `TEXT`, `BLOB` and `ANY`. `INT PRIMARY KEY` is a key that is not the rowid alias.
 pub fn sqlite_strict_decl(base: &Base, rowid: bool, pk: bool) -> Option<&'static str> {
     Some(match base {
-        Base::I64 if pk && !rowid => "INT",
+        Base::I64 | Base::Bool if pk && !rowid => "INT",
         Base::I64 | Base::Bool => "INTEGER",
         Base::F64 => "REAL",
-        // integers stay integers and fractions reals, as with NUMERIC
+        // stored as given: a number stays the integer or real it was written as (NUMERIC would
+        // store `2.0` as the integer 2; the value is the same)
         Base::Decimal => "ANY",
         Base::Str(_) | Base::Enum(_) | Base::Date | Base::Time | Base::DateTime | Base::Uuid | Base::Json => "TEXT",
         Base::Bytes => "BLOB",
