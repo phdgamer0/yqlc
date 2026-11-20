@@ -508,8 +508,9 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
                         let t = format!("trim({v}, ' ' || char(9, 10, 13))");
                         format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) = 'integer' AND (CAST(CAST({v} AS INTEGER) AS TEXT) = {t} OR {t} = '-0') THEN CAST({v} AS INTEGER) END END")
                     }
-                    Func::ParseReal => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') THEN CAST({v} AS REAL) END END"),
-                    _ => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') THEN CAST({v} AS NUMERIC) END END"),
+                    // a number too large for a double (`1e400`) reads as infinity: not a number
+                    Func::ParseReal => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') AND abs(CAST({v} AS REAL)) <= 1.7976931348623157e308 THEN CAST({v} AS REAL) END END"),
+                    _ => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') AND abs(CAST({v} AS REAL)) <= 1.7976931348623157e308 THEN CAST({v} AS NUMERIC) END END"),
                 }
             };
             let x = &args[0];

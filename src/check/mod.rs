@@ -194,6 +194,9 @@ struct Row {
     /// Values proven non-NULL here (by `.is_some()` / `.is_null()` tests in an enclosing `&&`,
     /// `||`, `if` or an earlier `.where`): reading one gives `T`, not `T?`.
     nonnull: Vec<TExpr>,
+    /// How many of `nonnull` come from `.where` filters: those hold for every row the query
+    /// reads, the rest only for the current row (a window function reads other rows).
+    where_facts: usize,
 }
 
 /// Collects the values that are non-NULL whenever `e` has the value `truth`. Only bare columns and
@@ -691,9 +694,10 @@ impl<'p, 'l> Checker<'p, 'l> {
                     ItemKind::Fn(def) => Some(def.name.name.as_str()),
                     _ => None,
                 };
-                let text = self.text(&item.span);
-                for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty() && Some(*w) != own) {
-                    self.unresolved.insert(word.to_string());
+                // (names only: not words in strings or comments)
+                let lexed = crate::tokenizer::tokenize_str(self.text(&item.span));
+                for t in lexed.tokens.iter().filter(|t| t.token_type == crate::tokenizer::TokenType::Identifier && Some(t.value.as_str()) != own) {
+                    self.unresolved.insert(t.value.clone());
                 }
             }
             for d in &mut self.diags[before..] {
@@ -1650,7 +1654,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             offset: None,
             one: false,
         };
-        let key = self.register_local_cte("values", table, db.clone(), sel, Vec::new(), &span);
+        // `#` cannot appear in a YQL name, so the key never clashes with a `let`
+        let key = self.register_local_cte("#values", table, db.clone(), sel, Vec::new(), &span);
         self.ctes.get_mut(&key).expect("just registered").values = Some(rows);
         let table = self.ctes[&key].table.clone();
         Some(Val::Table { db, table, span })

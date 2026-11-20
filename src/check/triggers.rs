@@ -144,7 +144,7 @@ impl<'p> Checker<'p, '_> {
             }
         }
         // the body and the condition see the row before (`old`) and after (`new`) the write
-        let mut row = Row { sources: Vec::new(), sqlite: self.is_sqlite(&db), lambda: Vec::new(), on_cond: false, agg: AggCtx::Forbidden("in a trigger"), no_window: Some("window functions are not allowed in a trigger"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: db.clone(), nonnull: Vec::new() };
+        let mut row = Row { sources: Vec::new(), sqlite: self.is_sqlite(&db), lambda: Vec::new(), on_cond: false, agg: AggCtx::Forbidden("in a trigger"), no_window: Some("window functions are not allowed in a trigger"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: db.clone(), nonnull: Vec::new(), where_facts: 0 };
         let visible: &[(&str, &str)] = match ct.event {
             TriggerEvent::Insert => &[("new", NEW)],
             TriggerEvent::Delete => &[("old", OLD)],

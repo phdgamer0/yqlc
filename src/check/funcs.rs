@@ -479,6 +479,8 @@ impl<'p> Checker<'p, '_> {
         }
         let mut inner = row.clone();
         inner.no_window = Some(NESTED);
+        // the window reads other rows: only the facts of `.where` hold for them
+        inner.nonnull.truncate(inner.where_facts);
         if inner.agg != AggCtx::Grouped {
             inner.agg = AggCtx::Forbidden("inside a window function of a query without `.group_by(...)`");
         }

@@ -912,7 +912,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - **Narrowing**: a bare column or parameter tested for NULL is `T` (not `T?`) where the test
   guarantees it is not NULL: on the right of `x.is_some() && …` and of `x.is_null() || …`, in the
   branch of `if x.is_some()` (and in the `else` of `if x.is_null()`, and in later branches after
-  such a test), and in every clause after `.where(x.is_some())` (also in the query's output types).
+  such a test), and in every clause after `.where(x.is_some())` (also in the query's output types),
+  except in the `.returning(...)` of an update (it reads the row after the write). Inside the
+  arguments of a window function only the facts of `.where` hold (it reads other rows).
   `!` flips a test, and `&&` / `||` combine them. This is sound under three-valued logic: a fact
   derived from `c` being true holds whenever `c` is not false, and one derived from `c` being false
   holds whenever `c` is not true; `AND` evaluates its right side only for a left side that is not
@@ -928,7 +930,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
   not a UUID (`8-4-4-4-12` hex digits) or valid JSON (`json_valid`). `i64(text)`, `f64(text)` and
   `Decimal(text)` are nullable too: NULL unless the text is written like a number (JSON number syntax,
   with optional surrounding spaces, tabs and line breaks; no `+`, leading zeros, hex, `Infinity`,
-  `1.` or trailing text) and, for `i64`, an integer that fits (`CAST` alone would turn any text into a
+  `1.` or trailing text), a finite number (`1e400` is not) and, for `i64`, an integer that fits (`CAST` alone would turn any text into a
   number, or clamp a large one). A text literal is converted at compile time (E0313 when it is not a
   number). `i32(text)` is E0316: parse with `i64` and narrow with `i32`.
 - **`.in([])`** is an error (E0318).
@@ -1002,7 +1004,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - After `.group_by`, every selected column, ordering key and group filter must be a grouping key
   (structurally the same expression) or inside an aggregate (E0307). A column of a table counts as a
   grouping key when every column of one of the table's unique keys without NULLs (such as its primary
-  key) is a grouping key: each group then holds one row of that table (on the optional side of an
+  key) is a grouping key, and those columns compare under BINARY (as GROUP BY compares them under the
+  column's collation): each group then holds one row of that table (on the optional side of an
   outer join, possibly the all-NULL row). A select with aggregates and no `.group_by` is a one-row
   query with the same rule.
 - Aggregates are only allowed in `.select`, in a `.where` after `.group_by` (HAVING), and in `.order_by`
@@ -1062,7 +1065,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - `.update({...})` and `.delete()` work on one table's rows chosen by `.where` / `.all_rows()`. They cannot be
   combined with joins, grouping, projection, ordering or limits (E0332), and need `.where` or `.all_rows()`
   (E0304). Update values may use the row (`.UnitPrice * 2d`). `.update(r => { … })` names the row, so
-  a subquery in a value can refer to it (`r.Id`), a correlated subquery as anywhere else.
+  a subquery in a value can refer to it (`r.Id`), a correlated subquery as anywhere else. A value may
+  not read the table being updated, directly or through a `let` (E0356): SQLite updates one row at a
+  time, and a subquery for a later row would see the rows already changed.
 - After a write only `.returning(...)` may follow (and for inserts `.on_conflict(...)` then `.update({...})` /
   `.ignore()`). `.returning` is like `.select` without aggregates, and is emitted unqualified.
 - `.on_conflict(cols)` must name exactly a primary key or a non-partial unique index/constraint (E0335).
@@ -1857,7 +1862,8 @@ Keyword case applies to SQLite's keywords only, never to quoted names, strings o
   when they differ; `null` makes it nullable; strings take the longest length). Values are constants
   or parameters: a value that reads a row is an error (E0356, or E0203 for a name only an enclosing
   query has). An empty list is E0318. It becomes a CTE written as
-  `"values"("a", "b") AS (VALUES (1, 'x'), (2, NULL))` (later ones `"values#2"`, …); the optimizer never
+  `"#values"("a", "b") AS (VALUES (1, 'x'), (2, NULL))` (later ones `"#values#2"`, …; `#` cannot be in a
+  YQL name, so it never clashes with a `let`); the optimizer never
   inlines or prunes it. It needs no `.all_rows()` (a table written in the query is read whole by
   design), so `.all_rows()` on it is E0306; it cannot be written to (E0336). It may seed a `let rec`.
 - **CTE order**: a statement's CTEs are emitted after the CTEs they read, then in definition order.

@@ -112,6 +112,7 @@ impl<'p> Checker<'p, '_> {
             selected_only: Vec::new(),
             db: db.to_string(),
             nonnull: Vec::new(),
+            where_facts: 0,
         };
         let t = self.scalar(cond, Some(&row))?;
         if t.ty.is_error() || !self.expect_bool(&t, "a check") {

@@ -244,7 +244,9 @@ fn group_cover(q: &QState, keys: &[TExpr]) -> Vec<String> {
         .iter()
         .filter(|s| {
             s.table.unique_keys.iter().any(|u| {
-                !u.is_empty() && u.iter().all(|c| s.table.column(c).is_some_and(|c| !c.ty.nullable) && is_key(&s.alias, c))
+                // GROUP BY compares under the column's collation: a unique index under another
+                // one does not make the groups single rows
+                !u.is_empty() && u.iter().all(|c| s.table.column(c).is_some_and(|c| !c.ty.nullable && c.collation.eq_ignore_ascii_case("BINARY")) && is_key(&s.alias, c))
             })
         })
         .map(|s| s.alias.clone())
@@ -350,7 +352,7 @@ impl<'p> Checker<'p, '_> {
         for w in &q.wheres {
             nonnull_facts(w, true, &mut nonnull);
         }
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone(), nonnull }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone(), where_facts: nonnull.len(), nonnull }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -1445,6 +1447,33 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
+        // SQLite updates the rows one by one, and a subquery of a later row sees the rows already
+        // updated: the result would depend on the order SQLite visits them in
+        for (c, v) in &sets {
+            let mut read = Vec::new();
+            v.subquery_tables(&mut read);
+            // through `let`s too: SQLite may compute a CTE as it goes
+            let mut i = 0;
+            while i < read.len() {
+                if let Some(c) = self.ctes.get(&read[i]) {
+                    for t in c.select.tables() {
+                        if !read.contains(&t) {
+                            read.push(t);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if read.iter().any(|t| t.eq_ignore_ascii_case(&table.name)) {
+                self.emit(
+                    Diagnostic::error("E0356", format!("the new value of `{c}` reads `{}`, the table this statement updates", table.name))
+                        .primary(v.span.clone(), format!("reads `{}`", table.name))
+                        .note("SQLite updates one row at a time, and a subquery for a later row sees the rows already changed, so the result depends on their order")
+                        .help("compute the values first into a table of their own (`create table` + insert), then update from it"),
+                );
+                return false;
+            }
+        }
         if table.is_view {
             // SQLite runs an `instead of update of (cols)` trigger when one of its columns is
             // set, and ignores the other columns. Every column set must be one a trigger names.
@@ -1495,7 +1524,12 @@ impl<'p> Checker<'p, '_> {
             );
             return false;
         }
-        let row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
+        let mut row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
+        // an update returns the row after the write, which its filter said nothing about
+        if matches!(q.dml, Some((Dml::Update(_), _))) {
+            row.nonnull.clear();
+            row.where_facts = 0;
+        }
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut cols: Vec<OutCol> = Vec::new();
         let mut ok = true;

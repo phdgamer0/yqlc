@@ -805,6 +805,7 @@ impl<'p> Checker<'p, '_> {
         let lit = match to {
             Base::I64 if number => s.parse::<i64>().ok().map(|v| texpr(TKind::Int(v), Ty::new(Base::I64), sp.clone())),
             Base::F64 | Base::Decimal if number && !plain => return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to.clone(), nullable: true }, sp)),
+            Base::F64 | Base::Decimal if number && !s.parse::<f64>().is_ok_and(f64::is_finite) => None,
             Base::F64 if number => Some(texpr(TKind::Float(if s.contains('.') { s.to_string() } else { format!("{s}.0") }), Ty::new(Base::F64), sp.clone())),
             Base::Decimal if number => Some(texpr(TKind::Decimal(s.to_string()), Ty::new(Base::Decimal), sp.clone())),
             _ => None,

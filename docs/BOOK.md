@@ -2402,8 +2402,8 @@ Music.Track.all_rows()
 ```
 
 ```sql
-WITH "values"("lo", "hi", "label") AS (VALUES (0, 180000, 'short'), (180000, 420000, 'medium'), (420000, 100000000, 'long')),
-  "bands" AS (SELECT "values"."lo", "values"."hi", "values"."label" FROM "values")
+WITH "#values"("lo", "hi", "label") AS (VALUES (0, 180000, 'short'), (180000, 420000, 'medium'), (420000, 100000000, 'long')),
+  "bands" AS (SELECT "values"."lo", "values"."hi", "values"."label" FROM "#values" AS "values")
 SELECT "bands"."label", COUNT(*) AS "tracks" FROM "Track" JOIN "bands" ON … GROUP BY "bands"."label";
 ```
 
@@ -2858,7 +2858,8 @@ Music.Album.where(.AlbumId < 4).update(a => {
 
 The subquery is correlated, like one in a `.where` (§9.7): it must return one value (E0355), and a
 value that may be missing, such as `.first()` or `sum` over no rows, is nullable and needs `??`
-before it goes into a NOT NULL column.
+before it goes into a NOT NULL column. It may not read the table being updated (E0356): SQLite
+changes one row at a time, so a later row's subquery would see the rows already changed.
 
 An update works on the rows of **one** table, chosen by `.where(...)` or `.all_rows()`. It cannot
 be combined with joins, grouping, projection, ordering or limits (E0332), and after it only
