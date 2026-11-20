@@ -19,6 +19,8 @@ pub struct Parser<'a> {
     /// Position of a `>=` token whose `>` closed a generic type, leaving its `=` unconsumed
     /// (`fn f() -> String<5> = …` lexes as `String < 5 >= …`).
     split_gte: Option<usize>,
+    /// `#allow(…)` written inside a trigger body: they apply to the whole item.
+    inner_attrs: Vec<LintAttr>,
     pub diags: Vec<Diagnostic>,
 }
 
@@ -66,7 +68,7 @@ const PREFIX_BP: u8 = 13;
 
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Token], lex_errors: Vec<usize>) -> Self {
-        Self { toks, pos: 0, depth: 0, lex_errors, stmt_start: 0, docs: Vec::new(), last_item_end: 0, split_gte: None, diags: Vec::new() }
+        Self { toks, pos: 0, depth: 0, lex_errors, stmt_start: 0, docs: Vec::new(), last_item_end: 0, split_gte: None, inner_attrs: Vec::new(), diags: Vec::new() }
     }
 
     fn err(&mut self, d: Diagnostic) {
@@ -205,13 +207,15 @@ impl<'a> Parser<'a> {
             match self.item(&mut pending) {
                 Ok(Some(kind)) => {
                     let span = start..self.prev_end();
-                    let attrs = std::mem::take(&mut pending);
+                    let mut attrs = std::mem::take(&mut pending);
+                    attrs.append(&mut self.inner_attrs);
                     items.push(Item { attrs, kind, span, imported: false });
                     self.last_item_end = self.prev_end();
                 }
                 Ok(None) => {}
                 Err(Reported) => {
                     pending.clear();
+                    self.inner_attrs.clear();
                     self.recover();
                     self.last_item_end = self.prev_end();
                 }
@@ -420,6 +424,9 @@ impl<'a> Parser<'a> {
     fn tx_body(&mut self, db: Ident) -> PResult<Option<ItemKind>> {
         let mut stmts = Vec::new();
         while !self.at(T::RBrace) && !self.at(T::Eof) {
+            if self.inner_lint_attr("`tx` block")? {
+                continue;
+            }
             if matches!(self.peek().token_type, T::Alias | T::Fn | T::Let | T::Hashtag) {
                 let s = self.peek().span.clone();
                 self.err(Diagnostic::error("E0101", "only fired statements can appear in a `tx { … }` block").primary(s, "not a statement").help("define aliases and fns above the transaction"));
@@ -700,11 +707,33 @@ impl<'a> Parser<'a> {
         Err(Reported)
     }
 
+    /// `#allow(lint, "reason")` before a statement of a trigger body or `tx` block: it applies to
+    /// the whole item. Returns whether one was read.
+    fn inner_lint_attr(&mut self, what: &str) -> PResult<bool> {
+        if !(self.at(T::Hashtag) && matches!(self.peek_at(1).value.as_str(), "allow" | "warn" | "deny") && self.peek_at(2).token_type == T::Lpar) {
+            return Ok(false);
+        }
+        let mut local = Vec::new();
+        if let Some(ItemKind::FileLint(a)) = self.directive(&mut local)? {
+            self.err(
+                Diagnostic::error("E0703", format!("a file-wide lint attribute cannot be inside a {what}"))
+                    .primary(a.span.clone(), "ends with `;`")
+                    .help(format!("remove the `;` to apply it to the whole {what}, or move it to the top of the file")),
+            );
+            return Ok(true);
+        }
+        self.inner_attrs.append(&mut local);
+        Ok(true)
+    }
+
     /// The `{ stmt!; … }` body of a trigger.
     fn trigger_body(&mut self) -> PResult<Vec<(Expr, Span)>> {
         self.expect(T::LBrace, "`{` and the statements of the trigger")?;
         let mut body = Vec::new();
         while !self.at(T::RBrace) && !self.at(T::Eof) {
+            if self.inner_lint_attr("trigger")? {
+                continue;
+            }
             if matches!(self.peek().token_type, T::Alias | T::Fn | T::Let | T::Hashtag) {
                 let s = self.peek().span.clone();
                 self.err(Diagnostic::error("E0101", "only fired statements can appear in a trigger").primary(s, "not a statement").help("define aliases and fns outside the trigger; SQLite has no CTEs in triggers, so a `let` cannot be used"));

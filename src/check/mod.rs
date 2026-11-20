@@ -682,6 +682,20 @@ impl<'p, 'l> Checker<'p, 'l> {
                     let _ = self.fn_item(i, def, false);
                 }
             }
+            // a statement that failed may have stopped before it looked at every name it uses:
+            // those names are not reported as unused
+            if self.diags[before..].iter().any(|d| d.severity == crate::diag::Severity::Error) {
+                // (not the name the item itself defines: whether that is used is decided elsewhere)
+                let own = match &item.kind {
+                    ItemKind::Let { name, .. } | ItemKind::Alias { name, .. } | ItemKind::TypeDef { name, .. } | ItemKind::EnumDef { name, .. } => Some(name.name.as_str()),
+                    ItemKind::Fn(def) => Some(def.name.name.as_str()),
+                    _ => None,
+                };
+                let text = self.text(&item.span);
+                for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty() && Some(*w) != own) {
+                    self.unresolved.insert(word.to_string());
+                }
+            }
             for d in &mut self.diags[before..] {
                 d.item.get_or_insert(i);
             }
@@ -1228,6 +1242,11 @@ impl<'p, 'l> Checker<'p, 'l> {
             // the failure itself must have been reported
             self.ensure_error(before, &(name.span.start..value.span.end));
             self.poisoned.insert(name.name.clone());
+            if life != LetLife::Cte {
+                // a failed `let view`: `Db.name` is a follow-on error too
+                let dbs: Vec<String> = self.db_order.clone();
+                self.failed_tables.extend(dbs.into_iter().map(|d| (d, name.name.clone())));
+            }
         }
     }
 

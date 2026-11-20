@@ -1625,8 +1625,12 @@ impl<'p> Checker<'p, '_> {
             "full_join" => JoinKind::Full,
             _ => JoinKind::Cross,
         };
+        // a filter of the rows so far may come first: an inner, left or cross join keeps (or
+        // drops) each of those rows as a whole, so filtering before or after it is the same.
+        // A right or full join adds rows the filter has not seen.
+        let filter_first = matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross);
         let later = QState::earliest(vec![
-            ("where", q.first_where.clone()),
+            ("where", q.first_where.clone().filter(|_| !filter_first)),
             ("group_by", q.group.as_ref().map(|g| g.1.clone())),
             ("select", q.select.as_ref().map(|s| s.1.clone())),
             ("all_cols", q.all_cols.clone()),
@@ -1636,7 +1640,12 @@ impl<'p> Checker<'p, '_> {
             ("distinct", q.distinct.clone()),
         ]);
         if let Some(c) = later {
-            self.clause_order(name, call, c, "joins build the rows that every other clause works on, so they come first");
+            let why = if c.0 == "where" {
+                "a right or full join adds rows of the joined table that a filter before it has not seen; put the `.where(...)` after the join"
+            } else {
+                "joins build the rows that every other clause works on, so they come first (only a `.where(...)` may come before an inner, left or cross join)"
+            };
+            self.clause_order(name, call, c, why);
             return false;
         }
         let max_args = if kind == JoinKind::Cross { 1 } else { 2 };

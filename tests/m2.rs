@@ -114,8 +114,10 @@ fn join_condition_rules() {
     assert_eq!(codes("M.Track.where(.AlbumId == 1).select(.Name)!;"), ["E0302"]);
     // wrong number of lambda parameters
     assert_eq!(codes("M.Track.all_rows().join(M.Album, t => t.AlbumId == 1).select(.Track.Name)!;"), ["E0329"]);
-    // joins come first
-    assert_eq!(codes("M.Track.where(.TrackId == 1).join(M.Album).select(.Track.Name)!;"), ["E0310"]);
+    // joins come first, except that a filter may come before an inner, left or cross join
+    assert!(codes("M.Track.where(.TrackId == 1).join(M.Album).select(.Track.Name)!;").is_empty());
+    assert_eq!(codes("M.Track.where(.TrackId == 1).right_join(M.Album).select(.Album.Title)!;"), ["E0310"]);
+    assert_eq!(codes("M.Track.all_rows().select(.Name).join(M.Album).select(.Track.Name)!;"), ["E0310"]);
     // `.Col` is ambiguous across tables; the fix names the table
     let (c, _) = comp("M.Track.all_rows().join(M.Album).select(.Title)!;", 1);
     assert_eq!(c.diags[0].code_str(), "E0323");
