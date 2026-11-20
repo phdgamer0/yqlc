@@ -437,6 +437,13 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
             expr(&args[0]),
             expr(&args[1])
         ),
+        Func::DiffSeconds => {
+            let ms = |e: &TExpr| {
+                let x = expr(e);
+                format!("(CAST(strftime('%s', {x}) AS INTEGER) * 1000 + CAST(substr(strftime('%f', {x}), 4) AS INTEGER))")
+            };
+            format!("(({} - {}) / 1000)", ms(&args[0]), ms(&args[1]))
+        }
         Func::DiffDays => {
             let ms = |e: &TExpr| {
                 let x = expr(e);
@@ -922,6 +929,44 @@ pub fn stmt(k: &StmtKind) -> String {
     out
 }
 
+/// ` WHERE c` for a statement of a trigger's `if`, or nothing.
+fn when_sql(c: &Option<TExpr>) -> String {
+    c.as_ref().map(|c| format!(" WHERE {}", expr(c))).unwrap_or_default()
+}
+
+/// A write of a trigger's `if` branch: it runs only when `c` is true. An update or delete gets
+/// `c` in its WHERE; an insert reads its rows through `SELECT … WHERE c`.
+fn guarded_stmt(k: &StmtKind, c: &TExpr) -> String {
+    match k {
+        StmtKind::Update(u) => {
+            let mut u = u.clone();
+            u.wheres.push(c.clone());
+            stmt(&StmtKind::Update(u))
+        }
+        StmtKind::Delete(d) => {
+            let mut d = d.clone();
+            d.wheres.push(c.clone());
+            stmt(&StmtKind::Delete(d))
+        }
+        StmtKind::Insert(i) => {
+            let cond = expr(c);
+            let source = match &i.source {
+                InsertSource::Values(rows) => rows.iter().map(|r| format!("SELECT {} WHERE {cond}", r.iter().map(expr).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(" UNION ALL "),
+                InsertSource::Query(q) => format!("SELECT * FROM ({}) WHERE {cond}", select_body(q, false)),
+            };
+            let plain = stmt(k);
+            // the statement up to its source, then the guarded source, then the rest (ON CONFLICT …)
+            let head = format!("INSERT INTO {} ({}) ", quote_ident(&i.table), i.cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", "));
+            let rest = match &i.conflict {
+                Some(_) => plain.find(" ON CONFLICT (").map_or(";".to_string(), |p| plain[p..].to_string()),
+                None => ";".to_string(),
+            };
+            format!("{head}{source}{rest}")
+        }
+        StmtKind::Select(_) | StmtKind::Ddl(_) => stmt(k),
+    }
+}
+
 fn quoted_list(cols: &[String]) -> String {
     cols.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")
 }
@@ -1067,6 +1112,7 @@ fn ddl(d: &Ddl) -> String {
         }
         Ddl::AddColumn { table, col } => format!("ALTER TABLE {} ADD COLUMN {};", quote_ident(table), column_sql(col, false, false)),
         Ddl::RenameColumn { table, from, to } => format!("ALTER TABLE {} RENAME COLUMN {} TO {};", quote_ident(table), quote_ident(from), quote_ident(to)),
+        Ddl::RenameTable { table, to } => format!("ALTER TABLE {} RENAME TO {};", quote_ident(table), quote_ident(to)),
         Ddl::DropColumn { table, column } => format!("ALTER TABLE {} DROP COLUMN {};", quote_ident(table), quote_ident(column)),
         Ddl::AddIndex { table, name, cols } => create_index(name, table, cols),
         Ddl::Drop { table } => format!("DROP TABLE {};", quote_ident(table)),
@@ -1091,8 +1137,10 @@ fn ddl(d: &Ddl) -> String {
                 .body
                 .iter()
                 .map(|s| match s {
-                    TriggerStmt::Write(k) => stmt(k),
-                    TriggerStmt::Fail(msg) => format!("SELECT RAISE(ABORT, {});", quote_str(&format!("yqlc: {msg}"))),
+                    TriggerStmt::Write(k, None) => stmt(k),
+                    TriggerStmt::Write(k, Some(c)) => guarded_stmt(k, c),
+                    TriggerStmt::Fail(msg, c) => format!("SELECT RAISE(ABORT, {}){};", quote_str(&format!("yqlc: {msg}")), when_sql(c)),
+                    TriggerStmt::Skip(c) => format!("SELECT RAISE(IGNORE){};", when_sql(c)),
                 })
                 .collect();
             format!("CREATE TRIGGER {} {timing} {event} ON {} FOR EACH ROW{when} BEGIN {} END;", quote_ident(&t.name), quote_ident(&t.table), body.join(" "))

@@ -27,6 +27,7 @@ impl Dml {
             Ddl::CreateTable(_) => "create table",
             Ddl::AddColumn { .. } => "add_column",
             Ddl::RenameColumn { .. } => "rename_column",
+            Ddl::RenameTable { .. } => "rename",
             Ddl::DropColumn { .. } => "drop_column",
             Ddl::AddIndex { .. } => "add_index",
             Ddl::Drop { .. } | Ddl::DropView { .. } => "drop",
@@ -805,6 +806,24 @@ impl<'p, 'l> Checker<'p, 'l> {
                     }
                 }
             }
+            Ddl::RenameTable { table, to } => {
+                if let Some(t) = tables.remove(table) {
+                    let mut t = (*t).clone();
+                    t.name = to.clone();
+                    tables.insert(to.clone(), Rc::new(t));
+                }
+                // SQLite rewrites the foreign keys that point at the table (its own too)
+                for t in tables.values_mut() {
+                    if t.fks.iter().any(|fk| fk.table == *table) {
+                        for fk in Rc::make_mut(t).fks.iter_mut().filter(|fk| fk.table == *table) {
+                            fk.table = to.clone();
+                        }
+                    }
+                    if t.view_reads.contains(table) {
+                        Rc::make_mut(t).view_reads.push(to.clone());
+                    }
+                }
+            }
             Ddl::DropColumn { table, column } => edit(tables, table, &mut |t| {
                 t.columns.retain(|c| c.name != *column);
                 // the column's own constraints go with it
@@ -972,6 +991,34 @@ impl<'p, 'l> Checker<'p, 'l> {
         true
     }
 
+    /// `.rename("New")`: the table gets a new name.
+    pub(super) fn m_rename_table(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
+        if !self.ddl_target(q, name, call, false) || !self.arg_count(name, args, 1, call) {
+            return false;
+        }
+        let table = q.sources[0].table.clone();
+        let ExprKind::Str(to) = &args[0].expr.kind else {
+            self.emit(Diagnostic::error("E0347", "the new name must be a string literal").primary(args[0].expr.span.clone(), "expected e.g. `\"Tracks\"`"));
+            return false;
+        };
+        let sp = args[0].expr.span.clone();
+        if !is_identifier(to) || to.to_ascii_lowercase().starts_with("sqlite_") {
+            self.emit(Diagnostic::error("E0347", format!("`{to}` is not a valid table name")).primary(sp, "use letters, digits and `_`, not starting with a digit or `sqlite_`"));
+            return false;
+        }
+        if *to == table.name {
+            self.emit(Diagnostic::error("E0347", format!("the table is already called `{to}`")).primary(sp, "same name"));
+            return false;
+        }
+        let taken = self.dbs.get(&q.db).and_then(|e| e.tables.as_ref()).and_then(|m| m.keys().find(|k| k.eq_ignore_ascii_case(to) && **k != table.name).cloned());
+        if let Some(k) = taken {
+            self.emit(Diagnostic::error("E0346", format!("`{}` already has a table or view `{k}`", q.db)).primary(sp, "this name is taken").note("SQLite table names ignore letter case"));
+            return false;
+        }
+        q.dml = Some((Dml::Ddl(Box::new(Ddl::RenameTable { table: table.name.clone(), to: to.clone() })), call.clone()));
+        true
+    }
+
     /// `.drop_column(.Col)`
     pub(super) fn m_drop_column(&mut self, q: &mut QState, name: &Ident, args: &'p [Arg], call: &Span) -> bool {
         if !self.ddl_target(q, name, call, false) || !self.arg_count(name, args, 1, call) {
@@ -1025,8 +1072,36 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let table = q.sources[0].table.clone();
+        // `name: "idx"` names the index (a string literal shaped like an identifier)
+        let mut given: Option<String> = None;
+        for a in args.iter().filter(|a| a.name.is_some()) {
+            let n = a.name.as_ref().expect("filtered");
+            let sp = a.expr.span.clone();
+            match (&n.name[..], &a.expr.kind) {
+                ("name", ExprKind::Str(s)) if is_identifier(s) && !s.to_ascii_lowercase().starts_with("sqlite_") && given.is_none() => {
+                    let taken = self.model(&q.db).is_some_and(|m| m.values().any(|t| t.name.eq_ignore_ascii_case(s) || t.index_names.iter().any(|x| x.eq_ignore_ascii_case(s))));
+                    if taken {
+                        self.emit(Diagnostic::error("E0346", format!("the name `{s}` is taken")).primary(sp, "an index or table of this database has it").note("index names are unique in a database, and SQLite ignores letter case"));
+                        return false;
+                    }
+                    given = Some(s.clone());
+                }
+                ("name", ExprKind::Str(s)) if given.is_none() => {
+                    self.emit(Diagnostic::error("E0347", format!("`{s}` is not a valid index name")).primary(sp, "use letters, digits and `_`, not starting with a digit or `sqlite_`"));
+                    return false;
+                }
+                ("name", _) if given.is_none() => {
+                    self.emit(Diagnostic::error("E0347", "the index name must be a string literal").primary(sp, "expected e.g. `name: \"track_by_name\"`"));
+                    return false;
+                }
+                _ => {
+                    self.emit(Diagnostic::error("E0308", format!("`.add_index(...)` takes columns and `name:`, not `{}:`", n.name)).primary(n.span.clone(), "unknown or repeated argument name"));
+                    return false;
+                }
+            }
+        }
         let mut cols: Vec<String> = Vec::new();
-        for a in args {
+        for a in args.iter().filter(|a| a.name.is_none()) {
             let Some(c) = self.ddl_column(&table, &a.expr) else { return false };
             if cols.contains(&c) {
                 self.emit(Diagnostic::error("E0346", format!("`{c}` is listed twice")).primary(a.expr.span.clone(), "listed again"));
@@ -1042,7 +1117,11 @@ impl<'p, 'l> Checker<'p, 'l> {
             );
             return false;
         }
-        let iname = self.fresh_index_name(&q.db, index_name(&table.name, &cols), &[]);
+        if cols.is_empty() {
+            self.emit(Diagnostic::error("E0308", "`.add_index()` needs at least one column").primary(call.clone(), "no columns"));
+            return false;
+        }
+        let iname = given.unwrap_or_else(|| self.fresh_index_name(&q.db, index_name(&table.name, &cols), &[]));
         q.dml = Some((Dml::Ddl(Box::new(Ddl::AddIndex { table: table.name.clone(), name: iname, cols })), call.clone()));
         true
     }
@@ -1113,6 +1192,10 @@ impl<'p, 'l> Checker<'p, 'l> {
             Ddl::RenameColumn { table, from, to } => {
                 self.invalidate(&db, table, &dspan, &format!("`{table}.{from}` is renamed to `{to}` here"));
                 self.history.push((db.clone(), from.clone(), dspan.clone(), format!("renamed to `{to}` here")));
+            }
+            Ddl::RenameTable { table, to } => {
+                self.invalidate(&db, table, &dspan, &format!("`{table}` is renamed to `{to}` here"));
+                self.history.push((db.clone(), table.clone(), dspan.clone(), format!("renamed to `{to}` here")));
             }
             Ddl::DropColumn { table, column } => {
                 self.invalidate(&db, table, &dspan, &format!("`{table}.{column}` is dropped here"));

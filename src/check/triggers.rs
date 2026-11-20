@@ -1,10 +1,11 @@
 //! `let trigger name = Db.T.after_insert().when(…).run(…)!;` and `name.drop()!;` (docs/SPEC.md §28).
-use super::{AggCtx, Checker, Row, Source, Val};
-use crate::ast::{CreateTrigger, Expr, ExprKind, Ident, TriggerEvent, TriggerTiming};
+use super::{AggCtx, Checker, Row, Source, Val, nonnull_facts, texpr};
+use crate::ast::{BinOp, CreateTrigger, Expr, ExprKind, Ident, TriggerEvent, TriggerTiming, UnOp};
 use crate::diag::{Diagnostic, Span, did_you_mean};
 use crate::ir::{Ddl, InsertSource, StmtKind, TExpr, TKind, TriggerSpec, TriggerStmt};
 use crate::schema::Table;
 use std::rc::Rc;
+use crate::types::Ty;
 
 /// The SQL names of the row before and after the write that fires a trigger.
 const OLD: &str = "OLD";
@@ -194,13 +195,12 @@ impl<'p> Checker<'p, '_> {
         if let Some(r) = self.outer.last_mut() {
             r.lambda = names(&ct.params);
         }
-        let mut body = Vec::new();
-        for (stmt, bang) in &ct.body {
-            match self.trigger_stmt(&db, stmt, bang) {
-                Some(s) => body.push(s),
-                None => ok = false,
-            }
+        // the body runs only when the `when` condition holds
+        if let (Some(w), Some(r)) = (&when, self.outer.last_mut()) {
+            nonnull_facts(w, true, &mut r.nonnull);
         }
+        let mut body = Vec::new();
+        ok &= self.trigger_items(&db, ct.timing, &ct.body, None, &mut body);
         self.trigger_event = saved_event;
         self.outer.pop();
         self.outer_visible = saved_visible;
@@ -220,8 +220,8 @@ impl<'p> Checker<'p, '_> {
                 new_columns(w, &rowid, &mut found);
             }
             for s in &mut body {
-                if let TriggerStmt::Write(k) = s {
-                    for e in k.exprs_mut() {
+                if let TriggerStmt::Write(k, c) = s {
+                    for e in k.exprs_mut().into_iter().chain(c.iter_mut()) {
                         new_columns(e, &rowid, &mut found);
                     }
                 }
@@ -265,6 +265,92 @@ impl<'p> Checker<'p, '_> {
         None
     }
 
+    /// The statements of a trigger body (or of one of its `if` branches), each run only when
+    /// `cond` holds. Returns whether all were valid.
+    fn trigger_items(&mut self, db: &str, timing: TriggerTiming, items: &'p [(Expr, Span)], cond: Option<TExpr>, out: &mut Vec<TriggerStmt>) -> bool {
+        let both = |a: Option<TExpr>, b: TExpr| match a {
+            Some(a) => {
+                let sp = b.span.clone();
+                texpr(TKind::Binary { op: BinOp::And, lhs: Box::new(a), rhs: Box::new(b) }, Ty::bool(), sp)
+            }
+            None => b,
+        };
+        let mut ok = true;
+        for (stmt, bang) in items {
+            if let ExprKind::TriggerIf { cond: c, then, otherwise } = &stmt.kind {
+                let Some(t) = self.scalar(c, None) else {
+                    ok = false;
+                    continue;
+                };
+                if !self.expect_bool(&t, "an `if` condition") {
+                    ok = false;
+                    continue;
+                }
+                // each statement tests the condition again, so it must not change in between:
+                // it may read only the trigger's rows (which no statement changes) and constants
+                let mut tables = Vec::new();
+                t.subquery_tables(&mut tables);
+                if !tables.is_empty() {
+                    self.emit(
+                        Diagnostic::error("E0358", "an `if` in a trigger can only test the trigger's rows")
+                            .primary(c.span.clone(), "reads a table")
+                            .note("SQLite has no `if` in triggers: each statement of the branch tests the condition again, and an earlier statement could change what a query here reads")
+                            .help("test the table with the trigger's `.when(...)`, or inside the statement's own `.where(...)`"),
+                    );
+                    ok = false;
+                    continue;
+                }
+                let saved = self.outer.last().map(|r| r.nonnull.clone());
+                let sp = t.span.clone();
+                // the `else` runs when the condition is false or NULL
+                let not_t = texpr(
+                    TKind::Unary { op: UnOp::Not, expr: Box::new(texpr(TKind::Binary { op: BinOp::Coalesce, lhs: Box::new(t.clone()), rhs: Box::new(texpr(TKind::Bool(false), Ty::bool(), sp.clone())) }, Ty::bool(), sp.clone())) },
+                    Ty::bool(),
+                    sp,
+                );
+                for (truth, branch, guard) in [(true, then, t.clone()), (false, otherwise, not_t)] {
+                    if let (Some(r), Some(s)) = (self.outer.last_mut(), &saved) {
+                        r.nonnull = s.clone();
+                        nonnull_facts(&t, truth, &mut r.nonnull);
+                    }
+                    ok &= self.trigger_items(db, timing, branch, Some(both(cond.clone(), guard)), out);
+                }
+                if let (Some(r), Some(s)) = (self.outer.last_mut(), saved) {
+                    r.nonnull = s;
+                }
+                continue;
+            }
+            if let ExprKind::Call { name, args } = &stmt.kind
+                && name.name == "skip"
+                && !self.fns.contains_key("skip")
+            {
+                if !args.is_empty() {
+                    self.emit(Diagnostic::error("E0308", "`skip()` takes no arguments").primary(stmt.span.clone(), "remove the arguments"));
+                    ok = false;
+                }
+                else if timing == TriggerTiming::After {
+                    self.emit(
+                        Diagnostic::error("E0358", "`skip()` needs a `before_` or `instead_of_` trigger")
+                            .primary(stmt.span.clone(), "the row is already written")
+                            .note("`skip()` keeps the row from being written; an `after_` trigger runs once it has been"),
+                    );
+                    ok = false;
+                }
+                else {
+                    out.push(TriggerStmt::Skip(cond.clone()));
+                }
+                continue;
+            }
+            match self.trigger_stmt(db, stmt, bang) {
+                Some(TriggerStmt::Write(k, _)) => out.push(TriggerStmt::Write(k, cond.clone())),
+                Some(TriggerStmt::Fail(m, _)) => out.push(TriggerStmt::Fail(m, cond.clone())),
+                Some(s) => out.push(s),
+                None => ok = false,
+            }
+        }
+        ok
+    }
+
     /// One statement of a trigger's body: a write on the trigger's database, or `fail("…")`.
     fn trigger_stmt(&mut self, db: &str, stmt: &'p Expr, bang: &Span) -> Option<TriggerStmt> {
         if let ExprKind::Call { name, args } = &stmt.kind
@@ -274,7 +360,7 @@ impl<'p> Checker<'p, '_> {
             return match args.as_slice() {
                 [a] if a.alias.is_none() && a.name.is_none() && matches!(&a.expr.kind, ExprKind::Str(s) if !s.is_empty() && !s.contains('\0')) => {
                     let ExprKind::Str(msg) = &a.expr.kind else { unreachable!("matched above") };
-                    Some(TriggerStmt::Fail(msg.clone()))
+                    Some(TriggerStmt::Fail(msg.clone(), None))
                 }
                 _ => {
                     self.emit(
@@ -338,7 +424,7 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0358", "`.returning(...)` cannot be used in a trigger").primary(stmt.span.clone(), "nothing receives these rows").help("remove `.returning(...)`"));
             return None;
         }
-        Some(TriggerStmt::Write(Box::new(kind)))
+        Some(TriggerStmt::Write(Box::new(kind), None))
     }
 
     /// What a trigger's statement or condition reads must exist inside a trigger of the database:

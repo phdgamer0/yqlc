@@ -707,7 +707,7 @@ impl<'p> Checker<'p, '_> {
         }
         while let Some(e) = stack.pop() {
             let (what, args): (Option<String>, &[crate::ast::Arg]) = match &e.kind {
-                ExprKind::Method { name, args, .. } if name.name != "over" => (Some(format!("`.{}(...)`", name.name)), args),
+                ExprKind::Method { name, args, .. } if name.name != "over" && name.name != "add_index" => (Some(format!("`.{}(...)`", name.name)), args),
                 ExprKind::Call { name, args } if !fns.contains(name.name.as_str()) => (Some(format!("`{}(...)`", name.name)), args),
                 ExprKind::Raw { args, .. } => (Some("`raw<T>(...)`".to_string()), args),
                 _ => (None, &[]),
@@ -906,6 +906,7 @@ pub(super) fn expr_children(e: &Expr) -> Vec<&Expr> {
         ExprKind::Match { scrutinee, arms } => std::iter::once(&**scrutinee).chain(arms.iter().map(|(_, v)| v)).collect(),
         ExprKind::AddColumn { recv, col, .. } => std::iter::once(&**recv).chain(col.default.iter()).chain(col.attrs.iter().flat_map(|a| a.args.iter())).collect(),
         ExprKind::CreateTrigger(t) => t.when.iter().map(|(_, w)| w).chain(t.body.iter().map(|(e, _)| e)).collect(),
+        ExprKind::TriggerIf { cond, then, otherwise } => std::iter::once(&**cond).chain(then.iter().chain(otherwise).map(|(e, _)| e)).collect(),
         ExprKind::CreateTable(t) => t.columns.iter().flat_map(|c| c.default.iter().chain(c.attrs.iter().flat_map(|a| a.args.iter()))).chain(t.attrs.iter().flat_map(|a| a.args.iter())).collect(),
         _ => Vec::new(),
     }

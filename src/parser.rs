@@ -734,6 +734,12 @@ impl<'a> Parser<'a> {
             if self.inner_lint_attr("trigger")? {
                 continue;
             }
+            if self.at(T::If) {
+                let e = self.trigger_if()?;
+                let end = e.span.end;
+                body.push((e, end - 1..end));
+                continue;
+            }
             if matches!(self.peek().token_type, T::Alias | T::Fn | T::Let | T::Hashtag) {
                 let s = self.peek().span.clone();
                 self.err(Diagnostic::error("E0101", "only fired statements can appear in a trigger").primary(s, "not a statement").help("define aliases and fns outside the trigger; SQLite has no CTEs in triggers, so a `let` cannot be used"));
@@ -755,6 +761,27 @@ impl<'a> Parser<'a> {
         }
         self.expect(T::RBrace, "`}` closing the trigger")?;
         Ok(body)
+    }
+
+    /// `if c { stmt!; … } else if d { … } else { … }` in a trigger body.
+    fn trigger_if(&mut self) -> PResult<Expr> {
+        let start = self.expect(T::If, "`if`")?.span.start;
+        let cond = self.expr(0)?;
+        let then = self.trigger_body()?;
+        let otherwise = if self.eat(T::Else) {
+            if self.at(T::If) {
+                let e = self.trigger_if()?;
+                let end = e.span.end;
+                vec![(e, end - 1..end)]
+            }
+            else {
+                self.trigger_body()?
+            }
+        }
+        else {
+            Vec::new()
+        };
+        Ok(Expr { kind: ExprKind::TriggerIf { cond: Box::new(cond), then, otherwise }, span: start..self.prev_end() })
     }
 
     /// The rows of a trigger's lambda: `new =>`, `(old, new) =>`.

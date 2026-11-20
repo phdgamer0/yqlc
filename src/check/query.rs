@@ -516,6 +516,7 @@ impl<'p> Checker<'p, '_> {
             "ignore" => self.m_ignore(&mut q, name, args, call),
             "drop" | "truncate" => self.m_drop_or_truncate(&mut q, name, args, call),
             "rename_column" => self.m_rename_column(&mut q, name, args, call),
+            "rename" => self.m_rename_table(&mut q, name, args, call),
             "drop_column" => self.m_drop_column(&mut q, name, args, call),
             "add_index" => self.m_add_index(&mut q, name, args, call),
             "add_column" => {
@@ -1621,17 +1622,24 @@ impl<'p> Checker<'p, '_> {
         if !self.arg_count(name, args, 1, call) {
             return false;
         }
-        let ExprKind::Record(fields) = &args[0].expr.kind else {
-            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(args[0].expr.span.clone(), "expected `{ Col: value, … }`"));
+        let table = q.sources[0].table.clone();
+        // `.Col` and a one-parameter lambda's row are the existing row; with two parameters,
+        // `(old, new) => …`, the second is the row that was to be inserted (SQLite's `excluded`)
+        let mut row = self.row_of(q, AggCtx::Forbidden("in an update"));
+        if let ExprKind::Lambda { params, .. } = &args[0].expr.kind
+            && params.len() == 2
+        {
+            row.sources.push(Source { name: "excluded".to_string(), alias: "excluded".to_string(), table: table.clone(), nullable: false });
+        }
+        let Some((body, row)) = self.lambda_body(&args[0].expr, &row) else { return false };
+        let ExprKind::Record(fields) = &body.kind else {
+            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(body.span.clone(), "expected `{ Col: value, … }`, `old => { … }` or `(old, new) => { … }`"));
             return false;
         };
         if fields.is_empty() {
-            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(args[0].expr.span.clone(), "use `.ignore()` to keep the existing row"));
+            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(body.span.clone(), "use `.ignore()` to keep the existing row"));
             return false;
         }
-        let table = q.sources[0].table.clone();
-        // `.Col` refers to the existing row
-        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
         let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
         q.conflict_action = Some((ConflictAction::Update(sets), call.clone()));
         true

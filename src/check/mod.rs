@@ -55,11 +55,11 @@ const DIALECTS: &[&str] = &["sqlite", "postgres", "mysql", "tsql"];
 pub(crate) const QUERY_METHODS: &[&str] = &[
     "all_rows", "all_cols", "where", "select", "order_by", "limit", "offset", "distinct", "first", "join", "left_join", "right_join", "full_join", "cross_join",
     "group_by", "insert", "update", "delete", "returning", "on_conflict", "ignore", "union", "union_all", "intersect", "except", "exists", "drop", "truncate",
-    "rename_column", "drop_column", "add_index", "add_column",
+    "rename_column", "rename", "drop_column", "add_index", "add_column",
 ];
 pub(crate) const SCALAR_METHODS: &[&str] = &[
     "is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between", "year", "month", "day", "hour", "minute",
-    "second", "date", "diff_days", "substr", "repeat", "is", "is_not",
+    "second", "date", "diff_days", "diff_seconds", "substr", "repeat", "is", "is_not", "map",
 ];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "count_distinct", "sum_distinct", "avg_distinct"];
 pub(crate) const FUNCTIONS: &[&str] = &[
@@ -2207,6 +2207,23 @@ impl<'p, 'l> Checker<'p, 'l> {
     // ----- names ------------------------------------------------------------------------------
 
     fn expr(&mut self, e: &'p Expr, row: Option<&Row>) -> Val {
+        match self.expr_unnarrowed(e, row) {
+            Val::Scalar(t) => Val::Scalar(self.narrow(t, row)),
+            v => v,
+        }
+    }
+
+    /// A value read where a test proved it is not NULL: its type is `T` (§7.3 of the book). Facts
+    /// come from this row and from the rows of enclosing queries (a nested query runs for such a
+    /// row only where its test holds).
+    fn narrow(&self, mut t: TExpr, row: Option<&Row>) -> TExpr {
+        if t.ty.nullable && row.into_iter().chain(self.outer.iter()).any(|r| r.nonnull.iter().any(|n| n.same(t.unguarded()))) {
+            t.ty.nullable = false;
+        }
+        t
+    }
+
+    fn expr_unnarrowed(&mut self, e: &'p Expr, row: Option<&Row>) -> Val {
         match &e.kind {
             ExprKind::Error => Val::Error,
             ExprKind::CreateTable(ct) => {
@@ -2818,6 +2835,17 @@ impl<'p, 'l> Checker<'p, 'l> {
                         Val::Error
                     }
                     Some(t) => Val::Table { db, table: t.clone(), span: e.span.clone() },
+                    None if matches!(name.name.as_str(), "sqlite_schema" | "sqlite_temp_schema") && self.is_sqlite(&db) => {
+                        // SQLite's catalog: read-only, one row per table, index, view and trigger
+                        let col = |n: &str, base: Base, nullable: bool| crate::schema::Column { name: n.to_string(), ty: Ty { base, nullable }, collation: "BINARY".to_string(), format_checked: true, length_checked: true, type_checked: true, ..Default::default() };
+                        let table = Table {
+                            name: name.name.clone(),
+                            columns: vec![col("type", Base::Str(None), false), col("name", Base::Str(None), false), col("tbl_name", Base::Str(None), false), col("rootpage", Base::I64, true), col("sql", Base::Str(None), true)],
+                            is_view: true,
+                            ..Default::default()
+                        };
+                        Val::Table { db, table: Rc::new(table), span: e.span.clone() }
+                    }
                     None if self.failed_tables.iter().any(|(d, t)| *d == db && *t == name.name) => {
                         // its `create table` was reported already
                         self.poisoned_use = true;
