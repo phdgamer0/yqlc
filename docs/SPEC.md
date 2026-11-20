@@ -515,7 +515,7 @@ Music.create table Playlist2 {
 ```
 - Column attributes: `@pk`, `@auto`, `@unique`, `@ref(DB.Table.Col)`, `@on_delete(cascade|restrict|set_null|set_default|no_action)`,
   `@on_update(...)`. Defaults use `= expr` (a constant, or `now()` / `today()`). Details in §20.
-- Table-level attributes: `@index(cols…)`, `@unique(cols…)`, `@pk(cols…)` (composite).
+- Table-level attributes: `@index(cols…)`, `@unique(cols…)`, `@pk(cols…)` (composite), `@strict` (§31).
 - `@check(cond)` on a column or after the columns adds a CHECK constraint (§29).
 
 ### Alter / drop
@@ -1228,8 +1228,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `Table_A_…_idx`, or `…_idx_2`, `_3` … when the name is taken (index and table names share one namespace).
   `.add_index(.A, name: "by_a")` gives the index a name instead: a string literal shaped like an
   identifier, not starting with `sqlite_` (E0347), and not taken (E0346). Other named arguments are E0308.
-- **STRICT tables** only take `INTEGER`, `REAL`, `TEXT` and `BLOB` columns from `.add_column(...)`:
-  `i64`, `f64`, `String` and `Bytes` (E0347 otherwise). `String<0>` columns are E0347.
+- **STRICT tables**: `.add_column(...)` on one declares the column with a STRICT type and its YQL
+  type in a comment, as `@strict` does (§31). `String<0>` columns are E0347.
 - **`.drop()` and `.truncate()`** need `.all_rows()` (E0304) and cannot be filtered (E0332).
   `.truncate()` emits `DELETE FROM`. A table other tables refer to cannot be dropped (E0348). It can
   be truncated when every referring foreign key is `ON DELETE CASCADE` / `SET NULL`, or the referring
@@ -1903,5 +1903,12 @@ Keyword case applies to SQLite's keywords only, never to quoted names, strings o
 - **SQLite's catalog**: `Db.sqlite_schema` and `Db.sqlite_temp_schema` are read-only tables with the
   columns `type`, `name`, `tbl_name` (`String`), `rootpage` (`i64?`) and `sql` (`String?`). Writing
   them is E0336. Table-valued functions such as `pragma_table_info(name)` are not supported yet.
-- **STRICT tables** cannot be created by YQL: their columns may only be `INTEGER`, `REAL`, `TEXT`,
-  `BLOB` or `ANY`, so a `Date`, `Uuid` or `Decimal` column would read back as another type.
+- **`@strict`** after the columns of `create table` makes a STRICT table, whose column types SQLite
+  enforces itself. A column is declared with a STRICT type: `INTEGER` (`i64`, `bool`; `INT` for an
+  `i64` primary key without `@auto`, which is not the rowid alias), `REAL` (`f64`), `TEXT` (strings,
+  enums, dates and times, `Uuid`, `Json`), `BLOB` (`Bytes`) or `ANY` (`Decimal`: integers stay
+  integers and fractions reals). Where that type would read back as another YQL type, the YQL type
+  follows it in a comment SQLite keeps: `"day" TEXT /* yqlc: Date */`. Introspection reads it for a
+  STRICT table only, and only when it fits the declared type. The `typeof` CHECKs a YQL table gets
+  are left out (SQLite checks the storage class), except for `Decimal`; the other CHECKs (lengths,
+  formats, `bool`, enums) stay. The model after `create table` equals what introspection reads back.

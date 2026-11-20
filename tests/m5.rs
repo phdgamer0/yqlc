@@ -448,9 +448,9 @@ fn unusual_databases_still_validate() {
     let db = custom_db("CREATE TABLE A (id INTEGER PRIMARY KEY); CREATE TABLE Gone (x); CREATE VIEW V AS SELECT x FROM Gone; DROP TABLE Gone;");
     assert!(codes_on(&db, "M.A.all_rows().all_cols()!;").is_empty());
     let _ = std::fs::remove_file(db);
-    // STRICT tables only take INTEGER, REAL, TEXT and BLOB columns
+    // a STRICT table's added column gets a STRICT type, and its YQL type in a comment
     let db = custom_db("CREATE TABLE R (x INTEGER) STRICT;");
-    assert_eq!(codes_on(&db, "M.R.add_column(b: bool = false)!;"), ["E0347"]);
+    assert!(codes_on(&db, "M.R.add_column(b: bool = false)!;").is_empty());
     assert!(codes_on(&db, "M.R.add_column(n: i64 = 0)!;").is_empty());
     let _ = std::fs::remove_file(db);
     // a NOCASE unique index is not a key a foreign key can use

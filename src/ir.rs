@@ -522,6 +522,8 @@ pub struct TableSpec {
     pub indexes: Vec<(String, Vec<String>)>,
     /// `@check(cond)` after the columns: table CHECK constraints.
     pub checks: Vec<TExpr>,
+    /// `@strict`: `CREATE TABLE … STRICT`, whose column types SQLite enforces.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -536,6 +538,8 @@ pub struct ColumnSpec {
     pub refs: Option<ForeignRef>,
     /// `@check(cond)` on the column: CHECK constraints on its non-NULL values.
     pub checks: Vec<TExpr>,
+    /// A column of a STRICT table: declared with a STRICT type, and its YQL type in a comment.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

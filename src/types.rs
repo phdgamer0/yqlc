@@ -213,6 +213,27 @@ pub fn sqlite_decl(base: &Base, rowid: bool, pk: bool) -> Option<String> {
     })
 }
 
+/// The declared type of a column in a STRICT table, which allows only `INT`, `INTEGER`, `REAL`,
+/// `TEXT`, `BLOB` and `ANY`. `INT PRIMARY KEY` is a key that is not the rowid alias.
+pub fn sqlite_strict_decl(base: &Base, rowid: bool, pk: bool) -> Option<&'static str> {
+    Some(match base {
+        Base::I64 if pk && !rowid => "INT",
+        Base::I64 | Base::Bool => "INTEGER",
+        Base::F64 => "REAL",
+        // integers stay integers and fractions reals, as with NUMERIC
+        Base::Decimal => "ANY",
+        Base::Str(_) | Base::Enum(_) | Base::Date | Base::Time | Base::DateTime | Base::Uuid | Base::Json => "TEXT",
+        Base::Bytes => "BLOB",
+        Base::I32 | Base::Unmappable(_) | Base::Error => return None,
+    })
+}
+
+/// Whether a STRICT column needs its YQL type written next to it (`/* yqlc: Date */`), because
+/// the declared type alone would read back as another type. An enum is read from its CHECK.
+pub fn strict_needs_type_comment(base: &Base) -> bool {
+    matches!(base, Base::Decimal | Base::Bool | Base::Str(Some(_)) | Base::Date | Base::Time | Base::DateTime | Base::Uuid | Base::Json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

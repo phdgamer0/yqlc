@@ -252,3 +252,37 @@ fn enum_values_fit_strings_and_join_with_literals() {
     // string methods give text, not enum values
     assert_eq!(codes(&format!("{t}M.T.where(.id == 1).update({{ status: .status.upper() }})!;")), ["E0359", "ascii_case_mapping"]);
 }
+
+const STRICT: &str = "type Kind = enum(\"a\", \"b\");
+M.create table S {
+    id: i64 @pk,
+    flag: bool,
+    price: Decimal,
+    name: String<20>,
+    note: String?,
+    kind: Kind,
+    day: Date,
+    at: DateTime?,
+    t: Time?,
+    u: Uuid?,
+    j: Json?,
+    b: Bytes?,
+    x: f64,
+    @strict,
+}!;";
+
+#[test]
+fn strict_tables_read_back_from_the_database() {
+    // every YQL type survives the STRICT declared types (through `/* yqlc: T */` comments), and
+    // SQLite's own type checks make the values trusted: no run-time checks when they are read
+    let after = "M.S.where(.flag && .day.year() > 2000i32 && .name.len() < 10 && .kind == \"a\").select(.id, .price, .note ?? \"\" as n, .at, .t, .u, .j, .b, .x * 2.0 as y)!;
+        M.S.insert({ id: 1, flag: true, price: 1.50d, name: \"n\", kind: \"b\", day: date\"2024-01-01\", x: 1.0 })!;";
+    model_matches(STRICT, after);
+    // and an added column
+    model_matches(&format!("{STRICT}\nM.S.add_column(seen: Date? = null)!;"), "M.S.where(.seen.is_some()).select(.id, .seen)!;");
+    let db = fresh_db();
+    let c = sql_on(&db, STRICT);
+    let s = &c.outputs[0].sql;
+    assert!(s.contains(") STRICT;") && s.contains("\"day\" TEXT /* yqlc: Date */") && s.contains("\"id\" INT NOT NULL PRIMARY KEY") && s.contains("\"price\" ANY /* yqlc: Decimal */"), "{s}");
+    let _ = std::fs::remove_file(db);
+}

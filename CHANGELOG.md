@@ -20,6 +20,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `if … { … } else { … }` and `skip()!;` in trigger bodies; the `.when(...)` condition narrows the body.
 - `x.map(v => …)` on nullable values.
 - `Db.sqlite_schema` and `Db.sqlite_temp_schema`: SQLite's catalog as read-only tables.
+- `@strict` tables (`CREATE TABLE … STRICT`), with every YQL type kept through the schema.
 
 ### Changed
 

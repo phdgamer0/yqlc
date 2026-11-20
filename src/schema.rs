@@ -489,6 +489,9 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
         if !is_view {
             let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
             if let Some(sql) = sql {
+                if strict {
+                    strict_types(&mut columns, &sql);
+                }
                 mark_format_checks(&mut columns, &sql);
                 mark_type_checks(&mut columns, &sql, strict);
                 for c in columns.iter_mut() {
@@ -608,6 +611,33 @@ fn view_types(sql: &str) -> Option<std::collections::HashMap<String, Ty>> {
     Some(v.as_object()?.iter().filter_map(|(k, t)| Some((k.clone(), Ty::parse(t.as_str()?)?))).collect())
 }
 
+/// The YQL types that `create table … @strict` wrote next to columns whose STRICT type alone would
+/// read back as another type: `"d" TEXT /* yqlc: Date */`. Only a comment directly after a
+/// column's quoted name and declared type counts, and only if the type fits the declared one.
+fn strict_types(columns: &mut [Column], sql: &str) {
+    const OPEN: &str = "/* yqlc: ";
+    let mut from = 0;
+    while let Some(i) = sql[from..].find(OPEN).map(|i| i + from) {
+        let Some(len) = sql[i + OPEN.len()..].find(" */") else { return };
+        let ty = &sql[i + OPEN.len()..i + OPEN.len() + len];
+        from = i + OPEN.len() + len;
+        // before it: `"name" DECL `
+        let before = sql[..i].trim_end();
+        let Some(decl_at) = before.rfind(' ') else { continue };
+        let decl = &before[decl_at + 1..];
+        let named = before[..decl_at].trim_end();
+        let Some(name) = named.strip_suffix('"').and_then(|n| n.rfind('"').map(|q| n[q + 1..].replace("\"\"", "\""))) else { continue };
+        let Some(t) = Ty::parse(ty) else { continue };
+        let fits = crate::types::sqlite_strict_decl(&t.base, false, false).is_some_and(|d| d.eq_ignore_ascii_case(decl)) || (decl.eq_ignore_ascii_case("INT") && t.base == Base::I64);
+        if let Some(c) = columns.iter_mut().find(|c| c.name == name)
+            && fits
+            && crate::types::strict_needs_type_comment(&t.base)
+        {
+            c.ty.base = t.base;
+        }
+    }
+}
+
 /// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
 /// YQL type says. The checks are the ones `create table` writes, e.g.
 /// `CHECK (typeof(c) IN ('integer', 'null'))`.
@@ -636,8 +666,8 @@ fn mark_type_checks(columns: &mut [Column], sql: &str, strict: bool) {
                 Base::Str(Some(_)) => c.length_checked && (strict_is("TEXT") || typeof_is(&["text"])),
                 Base::Str(None) => no_nul && (strict_is("TEXT") || typeof_is(&["text"])),
                 Base::Date | Base::Time | Base::DateTime => c.format_checked,
-                Base::Uuid => no_nul && at_code(&format!("check({n}glob'{}')", crate::transpiler::UUID_GLOB)) && typeof_is(&["text"]),
-                Base::Json => no_nul && at_code(&format!("check(json_valid({n}))")) && typeof_is(&["text"]),
+                Base::Uuid => no_nul && at_code(&format!("check({n}glob'{}')", crate::transpiler::UUID_GLOB)) && (strict_is("TEXT") || typeof_is(&["text"])),
+                Base::Json => no_nul && at_code(&format!("check(json_valid({n}))")) && (strict_is("TEXT") || typeof_is(&["text"])),
                 Base::Bytes => strict_is("BLOB") || typeof_is(&["blob"]),
                 _ => false,
             };
