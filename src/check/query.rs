@@ -222,17 +222,35 @@ fn natural_name(e: &Expr) -> Option<(String, Span)> {
 }
 
 /// The first column reference in `e` that is neither a grouping key nor inside an aggregate.
-fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
+fn ungrouped(e: &TExpr, keys: &[TExpr], covered: &[String]) -> Option<Span> {
     // a guard checks the value, it does not change which value it is
     if keys.iter().any(|k| k.unguarded().same(e.unguarded())) || matches!(e.kind, TKind::Agg { .. }) {
         return None;
     }
-    if let TKind::Column { .. } = e.kind {
-        return Some(e.span.clone());
+    if let TKind::Column { table, .. } = &e.kind {
+        return (!covered.contains(table)).then(|| e.span.clone());
     }
     // a correlated subquery sees the grouped row too: its references to the outer tables must be
     // grouping keys (inner tables have their own aliases, so they never match the outer ones)
-    e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys))
+    e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys, covered))
+}
+
+/// Sources whose whole row is fixed by the grouping keys: every column of a unique key without
+/// NULLs (such as the primary key) is a key, so each group holds one row of that source. On the
+/// optional side of an outer join the row may also be all NULL, which is fixed as well.
+fn group_cover(q: &QState, keys: &[TExpr]) -> Vec<String> {
+    let is_key = |alias: &str, col: &str| keys.iter().any(|k| matches!(&k.unguarded().kind, TKind::Column { table, name } if table == alias && name == col));
+    q.sources
+        .iter()
+        .filter(|s| {
+            s.table.unique_keys.iter().any(|u| {
+                // GROUP BY compares under the column's collation: a unique index under another
+                // one does not make the groups single rows
+                !u.is_empty() && u.iter().all(|c| s.table.column(c).is_some_and(|c| !c.ty.nullable && c.collation.eq_ignore_ascii_case("BINARY")) && is_key(&s.alias, c))
+            })
+        })
+        .map(|s| s.alias.clone())
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -329,7 +347,12 @@ fn select_aliases(s: &Select) -> Vec<String> {
 
 impl<'p> Checker<'p, '_> {
     pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone() }
+        // the rows a `.where` keeps satisfy its condition
+        let mut nonnull = Vec::new();
+        for w in &q.wheres {
+            nonnull_facts(w, true, &mut nonnull);
+        }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone(), where_facts: nonnull.len(), nonnull }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -661,6 +684,10 @@ impl<'p> Checker<'p, '_> {
             self.redundant("all_rows", call.clone(), w, "the query is filtered here");
             return false;
         }
+        if q.sources[0].table.constant && !q.has_any_method() {
+            self.redundant("all_rows", call.clone(), q.source_span.clone(), "a table of constants is read whole by design");
+            return false;
+        }
         if q.has_any_method() {
             self.emit(
                 Diagnostic::error("E0309", "`.all_rows()` must be called directly on the table")
@@ -741,7 +768,7 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let keys = q.group.as_ref().map(|g| g.0.clone()).unwrap_or_default();
-        if let Some(s) = ungrouped(&p, &keys) {
+        if let Some(s) = ungrouped(&p, &keys, &group_cover(q, &keys)) {
             self.not_grouped(s, "after `.group_by(...)`, a `.where(...)` filters groups");
             return false;
         }
@@ -943,8 +970,9 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         if let Some((gkeys, _)) = &q.group {
+            let covered = group_cover(q, gkeys);
             for k in &keys {
-                if let Some(s) = ungrouped(&k.expr, gkeys) {
+                if let Some(s) = ungrouped(&k.expr, gkeys, &covered) {
                     self.not_grouped(s, "after `.group_by(...)`, ordering keys must be grouped or aggregated");
                     return false;
                 }
@@ -1406,17 +1434,46 @@ impl<'p> Checker<'p, '_> {
         if !self.write_shape(q, name, call) || !self.writable(q, call, "update") || !self.arg_count(name, args, 1, call) {
             return false;
         }
-        let ExprKind::Record(fields) = &args[0].expr.kind else {
-            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(args[0].expr.span.clone(), "expected `{ Col: value, … }`"));
+        let table = q.sources[0].table.clone();
+        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
+        // `.update(p => { … })` names the row, so a subquery in a value can refer to it
+        let Some((body, row)) = self.lambda_body(&args[0].expr, &row) else { return false };
+        let ExprKind::Record(fields) = &body.kind else {
+            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(body.span.clone(), "expected `{ Col: value, … }` or `row => { Col: value, … }`"));
             return false;
         };
         if fields.is_empty() {
-            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(args[0].expr.span.clone(), "no columns"));
+            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(body.span.clone(), "no columns"));
             return false;
         }
-        let table = q.sources[0].table.clone();
-        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
         let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
+        // SQLite updates the rows one by one, and a subquery of a later row sees the rows already
+        // updated: the result would depend on the order SQLite visits them in
+        for (c, v) in &sets {
+            let mut read = Vec::new();
+            v.subquery_tables(&mut read);
+            // through `let`s too: SQLite may compute a CTE as it goes
+            let mut i = 0;
+            while i < read.len() {
+                if let Some(c) = self.ctes.get(&read[i]) {
+                    for t in c.select.tables() {
+                        if !read.contains(&t) {
+                            read.push(t);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if read.iter().any(|t| t.eq_ignore_ascii_case(&table.name)) {
+                self.emit(
+                    Diagnostic::error("E0356", format!("the new value of `{c}` reads `{}`, the table this statement updates", table.name))
+                        .primary(v.span.clone(), format!("reads `{}`", table.name))
+                        .note("SQLite updates one row at a time, and a subquery for a later row sees the rows already changed, so the result depends on their order")
+                        .help("compute the values first into a table of their own (`create table` + insert), then update from it"),
+                );
+                return false;
+            }
+        }
         if table.is_view {
             // SQLite runs an `instead of update of (cols)` trigger when one of its columns is
             // set, and ignores the other columns. Every column set must be one a trigger names.
@@ -1467,7 +1524,12 @@ impl<'p> Checker<'p, '_> {
             );
             return false;
         }
-        let row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
+        let mut row = self.row_of(q, AggCtx::Forbidden("in `.returning(...)`"));
+        // an update returns the row after the write, which its filter said nothing about
+        if matches!(q.dml, Some((Dml::Update(_), _))) {
+            row.nonnull.clear();
+            row.where_facts = 0;
+        }
         let Some(elems) = self.elements(args, &row, true) else { return false };
         let mut cols: Vec<OutCol> = Vec::new();
         let mut ok = true;
@@ -1597,8 +1659,12 @@ impl<'p> Checker<'p, '_> {
             "full_join" => JoinKind::Full,
             _ => JoinKind::Cross,
         };
+        // a filter of the rows so far may come first: an inner, left or cross join keeps (or
+        // drops) each of those rows as a whole, so filtering before or after it is the same.
+        // A right or full join adds rows the filter has not seen.
+        let filter_first = matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross);
         let later = QState::earliest(vec![
-            ("where", q.first_where.clone()),
+            ("where", q.first_where.clone().filter(|_| !filter_first)),
             ("group_by", q.group.as_ref().map(|g| g.1.clone())),
             ("select", q.select.as_ref().map(|s| s.1.clone())),
             ("all_cols", q.all_cols.clone()),
@@ -1608,7 +1674,12 @@ impl<'p> Checker<'p, '_> {
             ("distinct", q.distinct.clone()),
         ]);
         if let Some(c) = later {
-            self.clause_order(name, call, c, "joins build the rows that every other clause works on, so they come first");
+            let why = if c.0 == "where" {
+                "a right or full join adds rows of the joined table that a filter before it has not seen; put the `.where(...)` after the join"
+            } else {
+                "joins build the rows that every other clause works on, so they come first (only a `.where(...)` may come before an inner, left or cross join)"
+            };
+            self.clause_order(name, call, c, why);
             return false;
         }
         let max_args = if kind == JoinKind::Cross { 1 } else { 2 };
@@ -1927,7 +1998,8 @@ impl<'p> Checker<'p, '_> {
             return Some(sel);
         }
         let mut ok = true;
-        if q.first_where.is_none() && q.all_rows.is_none() {
+        // a table of constants written in the query is read whole by design
+        if q.first_where.is_none() && q.all_rows.is_none() && !q.sources[0].table.constant {
             ok = false;
             self.missing_all_rows(&q, "a query", "this reads every row of", true);
         }
@@ -1957,8 +2029,9 @@ impl<'p> Checker<'p, '_> {
         if q.group.is_some() || q.select_has_agg() {
             let keys = q.group.as_ref().map(|g| g.0.clone()).unwrap_or_default();
             let why = if q.group.is_some() { "after `.group_by(...)` each output row is a group" } else { "a query that aggregates without `.group_by(...)` returns a single row" };
+            let covered = group_cover(&q, &keys);
             for c in &cols {
-                if let Some(s) = ungrouped(&c.expr, &keys) {
+                if let Some(s) = ungrouped(&c.expr, &keys, &covered) {
                     self.not_grouped(s, why);
                     return None;
                 }

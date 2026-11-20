@@ -22,7 +22,7 @@ Music.Track
     .select(
         .Name,
         if .UnitPrice > 0.99d { .UnitPrice } else { null } as premium_price,
-        if .Composer.is_some() { .Composer ?? "" } else { "unknown" } as credit,
+        if .Composer.is_some() { .Composer } else { "unknown" } as credit,
     )!;
 
 -- an `if` inside a filter

@@ -745,6 +745,7 @@ fn loud_guards(s: &mut ir::Stmt) {
     s.kind.exprs_mut().into_iter().for_each(mark);
     for c in &mut s.ctes {
         c.select.exprs_mut().into_iter().for_each(mark);
+        c.values.iter_mut().flatten().flatten().for_each(mark);
     }
     if let ir::StmtKind::Ddl(ir::Ddl::CreateView { select, ctes, .. }) = &mut s.kind {
         select.exprs_mut().into_iter().for_each(mark);

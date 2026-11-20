@@ -30,6 +30,11 @@ impl<'p> Checker<'p, '_> {
                 self.dbs[d].used.set(true);
                 Some(d.clone())
             }
+            [] if self.poisoned.contains(&target.name) => {
+                // a `let view` of this name failed, which was reported there
+                self.poisoned_use = true;
+                None
+            }
             [] => {
                 self.emit(
                     Diagnostic::error("E0201", format!("there is no view `{}`", target.name))
@@ -139,7 +144,7 @@ impl<'p> Checker<'p, '_> {
             }
         }
         // the body and the condition see the row before (`old`) and after (`new`) the write
-        let mut row = Row { sources: Vec::new(), sqlite: self.is_sqlite(&db), lambda: Vec::new(), on_cond: false, agg: AggCtx::Forbidden("in a trigger"), no_window: Some("window functions are not allowed in a trigger"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: db.clone() };
+        let mut row = Row { sources: Vec::new(), sqlite: self.is_sqlite(&db), lambda: Vec::new(), on_cond: false, agg: AggCtx::Forbidden("in a trigger"), no_window: Some("window functions are not allowed in a trigger"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: db.clone(), nonnull: Vec::new(), where_facts: 0 };
         let visible: &[(&str, &str)] = match ct.event {
             TriggerEvent::Insert => &[("new", NEW)],
             TriggerEvent::Delete => &[("old", OLD)],
@@ -245,6 +250,11 @@ impl<'p> Checker<'p, '_> {
         let model = self.dbs.get(db).and_then(|e| e.tables.as_ref())?;
         if let Some(t) = model.get(&target.name) {
             return Some(t.clone());
+        }
+        if self.poisoned.contains(&target.name) || self.failed_tables.iter().any(|(d, t)| d == db && *t == target.name) {
+            // its `create table` or `let view` failed, which was reported there
+            self.poisoned_use = true;
+            return None;
         }
         let mut d = Diagnostic::error("E0201", format!("`{db}` has no table or view `{}`", target.name)).primary(target.span.clone(), "not found");
         if let Some(s) = did_you_mean(&target.name, model.keys().map(|k| k.as_str())) {

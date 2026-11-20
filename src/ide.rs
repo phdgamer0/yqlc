@@ -208,6 +208,8 @@ const QUERY_METHODS: &[(&str, &str, &str, &str)] = &[
 const SCALAR_METHODS: &[(&str, &str, &str, &str)] = &[
     ("is_null", "is_null() -> bool", "`true` if the value is NULL.", "is_null()"),
     ("is_some", "is_some() -> bool", "`true` if the value is not NULL.", "is_some()"),
+    ("is", "is(y) -> bool", "`x == y` where NULL equals NULL (`IS`); never NULL.", "is(${1})"),
+    ("is_not", "is_not(y) -> bool", "`x != y` where NULL equals NULL (`IS NOT`); never NULL.", "is_not(${1})"),
     ("len", "len() -> i64", "The number of characters.", "len()"),
     ("lower", "lower() -> String", "Lowercase. On SQLite only ASCII letters change (`ascii_case_mapping`).", "lower()"),
     ("upper", "upper() -> String", "Uppercase. On SQLite only ASCII letters change (`ascii_case_mapping`).", "upper()"),
@@ -238,6 +240,9 @@ const FUNCTIONS: &[(&str, &str, &str, &str)] = &[
     ("count", "count() | count(x) -> i64", "`count()` counts rows; `count(x)` counts non-NULL values of x.", "count(${1})"),
     ("sum", "sum(x)", "Sum of a number column.", "sum(${1})"),
     ("avg", "avg(x)", "Average; `f64` for integer and float columns.", "avg(${1})"),
+    ("count_distinct", "count_distinct(x) -> i64", "Counts the different non-NULL values of x (`COUNT(DISTINCT x)`).", "count_distinct(${1})"),
+    ("sum_distinct", "sum_distinct(x)", "Sum of the different values of x (`SUM(DISTINCT x)`).", "sum_distinct(${1})"),
+    ("avg_distinct", "avg_distinct(x)", "Average of the different values of x (`AVG(DISTINCT x)`).", "avg_distinct(${1})"),
     ("min", "min(x)", "Smallest value.", "min(${1})"),
     ("max", "max(x)", "Largest value.", "max(${1})"),
     ("abs", "abs(x)", "Absolute value.", "abs(${1})"),

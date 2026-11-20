@@ -637,9 +637,17 @@ impl<'p> Checker<'p, '_> {
             return;
         }
         let reads = q.dml.is_none() || matches!(q.dml, Some((super::query::Dml::Update(_) | super::query::Dml::Delete, _)));
+        // a condition that compares columns of two tables (`x.n > e.capacity`) is checked on
+        // each joined row whatever the indexes: the lint is about filters an index could serve
+        let one_table = q.wheres.iter().flat_map(|w| crate::optimizer::conjuncts(w)).any(|c| {
+            let mut aliases = Vec::new();
+            column_aliases(c, &mut aliases);
+            aliases.len() == 1
+        });
         if reads
             && let Some(at) = q.first_where.clone()
             && !q.wheres.is_empty()
+            && one_table
             && !q.wheres.iter().any(|w| uses_index(&q.sources, w))
         {
             let diag = Diagnostic::lint(Lint::UnindexedFilter, format!("no index helps this filter, so every row of `{}` is read", main.table.name))
@@ -866,6 +874,19 @@ impl<'p> Checker<'p, '_> {
                 }
             }
         }
+    }
+}
+
+/// The aliases of the tables whose columns `e` reads (not inside subqueries), each once.
+fn column_aliases(e: &TExpr, out: &mut Vec<String>) {
+    if let TKind::Column { table, .. } = &e.kind {
+        if !out.contains(table) {
+            out.push(table.clone());
+        }
+        return;
+    }
+    for c in e.children() {
+        column_aliases(c, out);
     }
 }
 

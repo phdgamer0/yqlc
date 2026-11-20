@@ -102,7 +102,7 @@ fn same_table_in_a_subquery_gets_its_own_alias() {
 
 #[test]
 fn in_subquery() {
-    let got = run("M.Track.where(.GenreId.is_some() && (.GenreId ?? 0).in(M.Genre.where((.Name ?? \"\") == \"Jazz\").select(.GenreId))).order_by(.TrackId).select(.TrackId)!;");
+    let got = run("M.Track.where(.GenreId.is_some() && .GenreId.in(M.Genre.where((.Name ?? \"\") == \"Jazz\").select(.GenreId))).order_by(.TrackId).select(.TrackId)!;");
     let want = query("SELECT TrackId FROM Track WHERE GenreId IN (SELECT GenreId FROM Genre WHERE Name = 'Jazz') ORDER BY TrackId");
     assert_eq!(got, want);
     assert!(!got.is_empty());

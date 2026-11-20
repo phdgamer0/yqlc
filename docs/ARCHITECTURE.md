@@ -78,6 +78,7 @@ The language server counts each statement's rows when a file is opened or saved,
 | `tests/m8.rs` | the lints of `check/lints.rs`, and the index prefilters of filters (`transpiler::cond`) |
 | `tests/m9.rs` | local `let rec`, named arguments, value methods on queries, ordering by output columns |
 | `tests/m10.rs` | CHECK constraints, enums and proven arithmetic; the schema model after DDL must equal what introspection reads back |
+| `tests/m11.rs` | what the SQL drills showed missing: NULL narrowing, `.is` / `.is_not`, nonzero divisors, `count_distinct`, grouping by a key, text to number, updates that read their row, `Db.values`, `.where` before a join, lint attributes in bodies |
 | `tests/triggers.rs` | triggers, and writes through views |
 | `tests/fmt.rs` | every example stays stable under the formatter and compiles to the same SQL, formatted SQL returns the same rows, and the repository is formatted |
 | `tests/lsp.rs` | drives the language server |
@@ -100,12 +101,12 @@ These rules shape the whole design. Changing one is a language change: discuss i
 2. **Schema.** The schema is introspected from the database at compile time. Schema changes in the file update the model in order.
 3. **Syntax.** Statements end with `;` and blocks use `{}`. Comments are `--`, `/* */` and `---` (doc comments).
 4. **Firing.** A postfix `!` runs a statement. It is allowed only at the end of a statement, at the end of a function body and inside `tx {}`. `let x = q!;` is an error.
-5. **Safety markers.** `.all_rows()` is required when there is no `where` (select, update, delete, drop, truncate; `limit` is not a filter). `.all_cols()` is required for `SELECT *` (no `.select`). A missing marker is an error, and so is a redundant one.
+5. **Safety markers.** `.all_rows()` is required when there is no `where` (select, update, delete, drop, truncate; `limit` is not a filter). `.all_cols()` is required for `SELECT *` (no `.select`). A missing marker is an error, and so is a redundant one. A table of constants (`Db.values([...])`, written in the query) needs no `.all_rows()`.
 6. **Names for queries.** `alias` is inline substitution and produces no SQL. `let` becomes a CTE and `let rec` a recursive CTE. A `let` inside a function body is a CTE of the statement the function produces: it is computed once per statement and cannot depend on the caller's row.
 7. **Functions.** `fn f(x: i64) = expr;` or `fn f(x: i64) -> T { …; q! }`. A fired function is an exported prepared statement. An unfired function returns a `Query<T>` and is inlined. Arguments are passed by position, then by name (`f(1, hi: 2)`).
 8. **Types.** `i32 i64 f64 bool String<N> String Decimal Date Time DateTime Bytes Uuid Json`, `T?`, `Query<T>`, table row types (`Track`), records (`type X = { a: T, … };`) and enums (`type S = enum("a", "b");`). Enum literals are checked to be values, and other strings convert with `S(x)`, which is NULL when the string is not a value. `String<N>` is length-checked: a literal that is too long is an error, lengths add under `++`, and narrowing requires `.truncate(n)`. Every value the database does not enforce (function parameters, columns without type CHECKs) is checked at run time by a SQL guard (SPEC §22).
 9. **No implicit conversions**, not even `i64` to `f64`. Conversions use constructors (`f64(x)`). `as` only names output columns.
-10. **Nulls.** `T?` is handled only with `??`, `.is_null()` and `.is_some()`. There is no unwrap. The one exception: `==` between bare columns in a join's ON condition accepts `T?`.
+10. **Nulls.** `T?` is handled only with `??`, `.is_null()`, `.is_some()` and `.is(y)` / `.is_not(y)` (SQL `IS` / `IS NOT`). There is no unwrap, but a bare column or parameter that has been tested is narrowed to `T` where the test guarantees it: on the right of `x.is_some() && …` or `x.is_null() || …`, in the branch of `if x.is_some()`, and after `.where(x.is_some())`. A division is `T?` unless its divisor is known to be nonzero, and text converts to a number only as `T?` (`i64("12a")` would be NULL). The one exception: `==` between bare columns in a join's ON condition accepts `T?`.
 11. **Literals.** `18` is i64, `18i32` i32, `1.5` f64, `0.99d` Decimal; also `date"…"`, `datetime"…"`, `uuid"…"` and `b"…"`.
 12. **Columns.** `.Col` for a single source. With joins, use lambdas `(t, a) => …` or `.Table.Col`.
 13. **Operators.** `&& || !` and `and or not` both work. `/` needs operands of the same type, `//` is integer division, `++` concatenates strings and `??` compiles to COALESCE.

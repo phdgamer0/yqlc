@@ -213,6 +213,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Agg { func, arg } => {
             let name = agg_name(*func);
             let s = match arg {
+                Some(a) if func.is_distinct() => format!("{name}(DISTINCT {})", direct(a)),
                 Some(a) => format!("{name}({})", direct(a)),
                 None => format!("{name}(*)"),
             };
@@ -384,9 +385,9 @@ fn guard(x: &TExpr, check: &Check, msg: &str) -> String {
 
 fn agg_name(f: AggFunc) -> &'static str {
     match f {
-        AggFunc::Count => "COUNT",
-        AggFunc::Sum => "SUM",
-        AggFunc::Avg => "AVG",
+        AggFunc::Count | AggFunc::CountDistinct => "COUNT",
+        AggFunc::Sum | AggFunc::SumDistinct => "SUM",
+        AggFunc::Avg | AggFunc::AvgDistinct => "AVG",
         AggFunc::Min => "MIN",
         AggFunc::Max => "MAX",
     }
@@ -493,6 +494,34 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
             let pattern = [8, 4, 4, 4, 12].iter().map(|n| hex.repeat(*n)).collect::<Vec<_>>().join("-");
             format!("CASE WHEN lower({x}) GLOB '{pattern}' THEN lower({x}) END")
         }
+        Func::ParseInt | Func::ParseReal | Func::ParseDecimal => {
+            // JSON number syntax (no `+`, leading zeros, hex, `Infinity` or trailing text;
+            // whitespace around it is allowed): SQLite's CAST alone turns any text into a number.
+            // CASE runs its tests in order, so `json_type` only sees valid JSON. An integer must
+            // also survive the round trip through text, which rejects ones outside i64 (CAST
+            // would clamp them). `v` is the text (a column the database does not type may hold
+            // the number as a number).
+            let case = |v: &str| {
+                let valid = format!("instr(CAST({v} AS BLOB), x'00') = 0 AND json_valid({v})");
+                match func {
+                    Func::ParseInt => {
+                        let t = format!("trim({v}, ' ' || char(9, 10, 13))");
+                        format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) = 'integer' AND (CAST(CAST({v} AS INTEGER) AS TEXT) = {t} OR {t} = '-0') THEN CAST({v} AS INTEGER) END END")
+                    }
+                    // a number too large for a double (`1e400`) reads as infinity: not a number
+                    Func::ParseReal => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') AND abs(CAST({v} AS REAL)) <= 1.7976931348623157e308 THEN CAST({v} AS REAL) END END"),
+                    _ => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') AND abs(CAST({v} AS REAL)) <= 1.7976931348623157e308 THEN CAST({v} AS NUMERIC) END END"),
+                }
+            };
+            let x = &args[0];
+            if x.has_agg() || x.has_window() {
+                // (an aggregate or window function must stay in its query: repeated)
+                case(&format!("CAST({} AS TEXT)", operand(x)))
+            }
+            else {
+                format!("(SELECT {} FROM (SELECT CAST({} AS TEXT) AS v))", case("v"), expr(x))
+            }
+        }
         Func::ParseJson => {
             let x = expr(&args[0]);
             format!("CASE WHEN json_valid({x}) THEN {x} END")
@@ -501,7 +530,7 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
 }
 
 fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
-    let (a, b) = if op.is_comparison() { (direct_operand(l), compared(l, r)) } else { (operand(l), operand(r)) };
+    let (a, b) = if op.is_comparison() || matches!(op, BinOp::Is | BinOp::IsNot) { (direct_operand(l), compared(l, r)) } else { (operand(l), operand(r)) };
     match op {
         BinOp::Coalesce => format!("COALESCE({}, {})", expr(l), expr(r)),
         // floor division: truncate, then step down when the remainder's sign differs from the
@@ -539,6 +568,8 @@ fn op_sql(op: BinOp) -> &'static str {
         BinOp::Gte => ">=",
         BinOp::And => "AND",
         BinOp::Or => "OR",
+        BinOp::Is => "IS",
+        BinOp::IsNot => "IS NOT",
         BinOp::Coalesce | BinOp::FloorDiv => unreachable!("not a plain SQL operator"),
     }
 }
@@ -823,7 +854,17 @@ fn with(ctes: &[Cte]) -> String {
         return String::new();
     }
     let rec = if ctes.iter().any(|c| c.recursive) { "RECURSIVE " } else { "" };
-    let defs: Vec<String> = ctes.iter().map(|c| format!("{} AS ({})", quote_ident(&c.name), select_body(&c.select, false))).collect();
+    let defs: Vec<String> = ctes
+        .iter()
+        .map(|c| match &c.values {
+            Some(rows) => {
+                let cols = c.select.cols.iter().map(|o| quote_ident(&o.name)).collect::<Vec<_>>().join(", ");
+                let rows = rows.iter().map(|r| format!("({})", r.iter().map(expr).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(", ");
+                format!("{}({cols}) AS (VALUES {rows})", quote_ident(&c.name))
+            }
+            None => format!("{} AS ({})", quote_ident(&c.name), select_body(&c.select, false)),
+        })
+        .collect();
     format!("WITH {rec}{} ", defs.join(", "))
 }
 

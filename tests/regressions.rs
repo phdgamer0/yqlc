@@ -447,3 +447,44 @@ fn arithmetic_in_a_check_keeps_its_overflow_check() {
     let s = sql("M.create table Ov { id: i64 @pk @auto, a: i64, b: i64, @check((.a * .b) % 2 == 0) }!;");
     assert!(s.contains("yqlc: integer overflow"), "{s}");
 }
+
+#[test]
+fn returning_after_an_update_does_not_trust_the_filter() {
+    // the filter tested the row before the write; RETURNING reads it after
+    assert_eq!(codes("M.Track.where(.TrackId == 1 && .Composer.is_some()).update({ Composer: null }).returning(.Composer.len() as n)!;"), ["E0302"]);
+    // a delete returns the rows the filter kept
+    assert!(codes("M.Track.where(.TrackId == 1 && .Composer.is_some()).delete().returning(.Composer.len() as n)!;").iter().all(|c| c != "E0302"));
+}
+
+#[test]
+fn a_window_function_reads_rows_the_test_said_nothing_about() {
+    assert_eq!(codes("M.Track.where(.TrackId < 80).select(.TrackId, if .Composer.is_some() { first_value(.Composer).over(order_by: .TrackId).len() } else { 0 } as c)!;"), ["E0302"]);
+    // a `.where` filter holds for every row the window reads
+    assert!(codes("M.Track.where(.TrackId < 80 && .Composer.is_some()).select(.TrackId, first_value(.Composer).over(order_by: .TrackId).len() as c)!;").is_empty());
+}
+
+#[test]
+fn a_values_table_does_not_replace_a_let_named_values() {
+    let r = rows("let values = M.Genre.where(.GenreId < 3).select(.GenreId as k);\nvalues.all_rows().join(M.values([{ k: 1 }, { k: 5 }]), (a, b) => a.k == b.k).select((a, b) => (a.k, b.k as k2))!;");
+    assert_eq!(r, vec![vec![Value::Integer(1), Value::Integer(1)]]);
+}
+
+#[test]
+fn grouping_by_a_unique_key_needs_its_collation() {
+    let schema = "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, v INTEGER NOT NULL); CREATE UNIQUE INDEX ux ON u (name COLLATE BINARY);";
+    assert_eq!(custom_codes(schema, "Db.u.all_rows().group_by(.name).select(.name, .v, count() as n)!;"), ["E0307"]);
+    assert!(custom_codes(schema, "Db.u.all_rows().group_by(.id).select(.name, .v, count() as n)!;").is_empty());
+}
+
+#[test]
+fn an_update_cannot_read_the_table_it_updates() {
+    assert_eq!(codes("M.Track.where(.AlbumId.is(1)).update(t => { Milliseconds: M.Track.where(u => u.AlbumId.is(1) && u.TrackId < t.TrackId).select(count() as n) })!;"), ["E0356"]);
+    assert_eq!(codes("let others = M.Track.where(.AlbumId.is(2)).select(.Milliseconds);\nM.Track.where(.AlbumId.is(1)).update({ Milliseconds: others.all_rows().select(count() as n) })!;"), ["E0356"]);
+}
+
+#[test]
+fn text_too_large_for_a_double_is_not_a_number() {
+    assert_eq!(rows("M.Track.where(.TrackId == 1).select(f64(String(.TrackId) ++ \"e400\") as a, f64(\"-\" ++ String(.TrackId) ++ \"e400\") as b, f64(String(.TrackId) ++ \"e300\") as c)!;"), vec![vec![Value::Null, Value::Null, Value::Real(1e300)]]);
+    assert_eq!(codes("M.Track.where(.TrackId == 1).select(f64(\"1e400\") as a)!;"), ["E0313"]);
+    assert_eq!(codes(&format!("M.Track.where(.TrackId == 1).select(f64(\"1{}\") as a)!;", "0".repeat(400))), ["E0313"]);
+}

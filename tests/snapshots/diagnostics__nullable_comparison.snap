@@ -13,6 +13,6 @@ error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison
   |
 2 | Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
   |                   ~~~~~~~~~~~~~~~~~
-  = help: or filter NULLs out first with `.is_some()`
+  = help: or test it first: values are not NULL after `x.is_some() && …`, in `if x.is_some() { … }`, and after `.where(x.is_some())`
 
 error: could not compile `app.yql` (1 error)

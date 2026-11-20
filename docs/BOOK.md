@@ -802,7 +802,12 @@ SELECT CAST("Track"."Milliseconds" AS REAL) / 1000.0 AS "seconds",
 A conversion keeps nullability: `f64(.Bytes)` is an `f64?`. Some conversions are refused because
 the database can't do them safely:
 
-- **Text to number** (`i64("12")`): SQLite quietly turns invalid text into `0` (E0316).
+- **Text to a number** (`i64(s)`, `f64(s)`, `Decimal(s)`) is allowed, but the result is nullable:
+  text that is not written like a number is NULL, not `0` as SQLite's own `CAST` would make it.
+  "Written like a number" means JSON number syntax with optional spaces around it: `-12`, `1.5`,
+  `2e3`; not `+5`, `012`, `0x1F`, `1.`, `12abc` or an empty text. `i64` also needs an integer that
+  fits (`"1.5"` and `"9223372036854775808"` are NULL). A literal is converted by the compiler:
+  `i64("12")` is the `i64` 12, and `i64("12a")` is E0313.
 - **Narrowing to `i32`** (`i32(x)`) is allowed, but SQLite has no 32-bit integers, so the result
   is checked when the statement runs: a value outside the `i32` range fails it with
   `yqlc: a number outside the range of i32` (§18.5).
@@ -814,8 +819,12 @@ the database can't do them safely:
 - **Bytes to text** is refused: bytes need not be valid text. So is `bool` to text; write the text
   you want with `if`.
 
-```yql error=E0316
-Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
+```yql
+Music.Track.where(.TrackId == 1).select(i64(String(.TrackId) ++ "0") as n, i64("12") as twelve)!;
+```
+
+```yql error=E0313
+Music.Track.where(.TrackId == 1).select(i64("12a") as n)!;
 ```
 
 ### 6.5 String lengths
@@ -941,21 +950,41 @@ to `T?` parameters. They just can't be computed with until you decide what NULL 
 
 ### 7.3 Handling NULL
 
-You have exactly three tools. There is deliberately no `unwrap` (E0206 explains why if you try):
+There is deliberately no `unwrap` (E0206 explains why if you try). These are the tools:
 
 | Tool | Type | Meaning | SQL |
 |---|---|---|---|
 | `x ?? d` | `T` (or `T?` if `d` is nullable) | `x`, or `d` if `x` is NULL | `COALESCE(x, d)` |
 | `x.is_null()` | `bool` | whether `x` is NULL | `x IS NULL` |
 | `x.is_some()` | `bool` | whether `x` is not NULL | `x IS NOT NULL` |
+| `x.is(y)` | `bool` | `x == y`, where NULL equals NULL | `x IS y` |
+| `x.is_not(y)` | `bool` | `x != y`, where NULL equals NULL | `x IS NOT y` |
+
+**A test narrows the type.** After a value has been tested, it is `T` wherever the test guarantees
+it is not NULL:
+
+- on the right of `x.is_some() && …` (and of `x.is_null() || …`);
+- in the branch of `if x.is_some() { … }` (and in the `else` of `if x.is_null() { … }`);
+- in every clause after `.where(x.is_some())`, and in what the query returns.
 
 ```yql
-Music.Track.where(.Composer.is_some()).select(.Name, (.Composer ?? "") as composer)!;
+Music.Track.where(.Composer.is_some()).select(.Name, .Composer as composer)!;
+Music.Track.where(.Composer.is_null() || .Composer.starts_with("A")).select(.Name)!;
+Music.Track.where(.TrackId < 5).select(if .Composer.is_some() { .Composer.len() } else { 0 } as n)!;
 ```
 
 ```sql
-SELECT "Track"."Name", COALESCE("Track"."Composer", '') AS "composer" FROM "Track" WHERE "Track"."Composer" IS NOT NULL;
+SELECT "Track"."Name", "Track"."Composer" AS "composer" FROM "Track" WHERE "Track"."Composer" IS NOT NULL;
 ```
+
+The first query returns `composer` as `String<220>`, not `String<220>?`. Only bare columns and
+parameters are narrowed, not computed values. This agrees with SQL's three-valued logic: when the
+tested value is NULL, the test alone decides the `&&` or `||`, and an `if` branch runs only when
+its condition is true.
+
+`.is` and `.is_not` compare values that may be NULL, and never return NULL themselves. "Every
+customer not referred by customer 3, including those referred by nobody" is
+`.where(.referred_by.is_not(3))`; with `!=` you would first have to decide what NULL means.
 
 Defaults can chain: `.Composer ?? .Name` is a `String<220>` because `.Name` is never NULL. Note that
 `??` has the **lowest** precedence of all operators (Appendix B), so it almost always needs
@@ -968,17 +997,20 @@ Comparing with the literal `null` is always a mistake in SQL, and YQL suggests t
 Music.Track.where(.Composer == null).select(.Name)!;
 ```
 
-`x ?? null` does nothing and is E0302 too. Using these tools on a value that can never be NULL is
-legal but pointless, so it raises a lint: `useless_default` for `??` and `useless_null_check` for
-`.is_null()` / `.is_some()`.
+`x ?? null` and `x.is(null)` do nothing useful and are E0302 too. Using these tools on a value that
+can never be NULL is legal but pointless, so it raises a lint: `useless_default` for `??` and
+`useless_null_check` for `.is_null()` / `.is_some()` and for `.is` / `.is_not` between values that
+are never NULL (use `==` / `!=`).
 
 ### 7.4 Where NULLs come from
 
 Besides nullable columns, NULL can come from:
 
 - **outer joins**: after `left_join`, every column of the joined table is nullable (§10.4);
-- **division by a non-constant**: `a / b`, `a // b` and `a % b` return NULL in SQL when `b` is
-  zero, so their type is `T?` unless the divisor is a constant (§8.2);
+- **division**: `a / b`, `a // b` and `a % b` return NULL in SQL when `b` is zero, so their type
+  is `T?` unless the divisor is known to be nonzero: a nonzero constant, an integer whose CHECK
+  constraint excludes 0 (`CHECK (price > 0)`, §6.6), `count()` in a group (a group has at least one
+  row), or a conversion of one of these (`f64(count())`) (§8.2);
 - **aggregates over no rows**: `sum`, `avg`, `min` and `max` without `.group_by` (§11.2);
 - **`T?` parameters** of functions (§13.3);
 - **`.first()`**, which may find no row at all; this shows in an exported function's return type
@@ -1048,8 +1080,10 @@ result and stops the statement with `yqlc: integer overflow`. `%` cannot overflo
 lists all the arithmetic checks.
 
 **Division and NULL.** SQL returns NULL when dividing by zero. YQL therefore types `a / b`,
-`a // b` and `a % b` as `T?` unless the divisor is a constant, and dividing by a constant zero,
-even a computed one like `(1 - 1)`, is E0317:
+`a // b` and `a % b` as `T?` unless the divisor is known to be nonzero, and dividing by a constant
+zero, even a computed one like `(1 - 1)`, is E0317. A divisor is known to be nonzero when it is a
+nonzero constant, an integer column whose CHECK constraint excludes 0 (§6.6), `count()` in a
+group, or a conversion of one of these, such as `f64(count())`:
 
 ```yql error=E0302
 Music.Track.where(.Milliseconds / .MediaTypeId > 1000).select(.Name)!;
@@ -1057,7 +1091,10 @@ Music.Track.where(.Milliseconds / .MediaTypeId > 1000).select(.Name)!;
 
 ```yql
 Music.Track.where((.Milliseconds / .MediaTypeId ?? 0) > 1000).select(.Name)!;
+Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, f64(sum(.Milliseconds)) / f64(count()) as avg_ms)!;
 ```
+
+In the second query `avg_ms` is `f64`, not `f64?`: every group has at least one row.
 
 ### 8.3 Constants are computed by the compiler
 
@@ -1501,7 +1538,8 @@ table → .all_rows() → joins → .where → .group_by → .where (groups)
 The precise rules (all E0310 unless noted):
 
 - `.all_rows()` comes directly after the table (E0309).
-- Joins come before every other clause.
+- Joins come before every other clause, except that a `.where(...)` may come before an inner, left
+  or cross join (§10.4).
 - `.where` comes before `.group_by`, projection, ordering, de-duplication and limits. After
   `.group_by`, a `.where` filters groups (§11.3) and must come before ordering and limits.
 - `.order_by` and `.distinct` come before `.limit`, `.offset` and `.first`, in either order.
@@ -1653,7 +1691,7 @@ A query can be used inside another one. `q.exists()` is `true` when `q` has at l
 `x.in(q)` is `true` when `x` is one of the values of `q`'s single column:
 
 ```yql
-Music.Track.where(.GenreId.is_some() && (.GenreId ?? 0).in(Music.Genre.where((.Name ?? "") == "Jazz").select(.GenreId))).select(.Name)!;
+Music.Track.where(.GenreId.is_some() && .GenreId.in(Music.Genre.where((.Name ?? "") == "Jazz").select(.GenreId))).select(.Name)!;
 ```
 
 A subquery can refer to the row of the query around it through **lambda parameters**. This is a
@@ -1848,6 +1886,17 @@ Music.Track.all_rows().left_join(Music.Genre).select(.Track.Name, (.Genre.Name ?
 `.cross_join(T)` takes no condition. It is denied by default because it multiplies row counts; allow
 it with a reason when you mean it (§16.4).
 
+**Filtering first.** A `.where(...)` may come before a `.join`, `.left_join` or `.cross_join`: it
+filters the rows so far, and those joins keep or drop each of them whole, so it means the same as
+the filter after the join. It often reads better when the filter is about the first table:
+
+```yql
+Music.Album.where(.AlbumId < 3).left_join(Music.Track).select(.Album.Title, .Track.Name)!;
+```
+
+Before a `right_join` or `full_join` it is E0310: they add rows of the joined table that the filter
+has not seen. To filter the table you join, join a query (§10.6).
+
 ### 10.5 Explicit conditions and nullable keys
 
 A second argument gives the join condition as a lambda over all tables so far, including the new
@@ -1953,12 +2002,40 @@ be grouped or aggregated as well.
 |---|---|---|
 | `count()` | — | `i64`, the number of rows |
 | `count(x)` | any type except `Json` | `i64`, the number of non-NULL `x` |
-| `sum(x)` | number | same type (`i32` grows to `i64`) |
-| `avg(x)` | number | `f64` for `i32`, `i64` and `f64`; `Decimal` for `Decimal` |
+| `count_distinct(x)` | any type except `Json` | `i64`, the number of different non-NULL `x` |
+| `sum(x)`, `sum_distinct(x)` | number | same type (`i32` grows to `i64`) |
+| `avg(x)`, `avg_distinct(x)` | number | `f64` for `i32`, `i64` and `f64`; `Decimal` for `Decimal` |
 | `min(x)`, `max(x)` | orderable | same type |
+
+The `_distinct` forms count, add or average each different value once (`COUNT(DISTINCT x)`), so
+"how many different customers ordered" is one call:
+
+```yql
+Music.Invoice.all_rows().select(count_distinct(.CustomerId) as customers)!;
+```
+
+```sql
+SELECT COUNT(DISTINCT "Invoice"."CustomerId") AS "customers" FROM "Invoice";
+```
+
+They cannot be window functions (SQLite has no DISTINCT window aggregates, E0353).
 
 The argument must depend on the row: `count(1)` is E0320, write `count()`. `count(x)` on a
 nullable `x` raises `count_nullable`, because it silently skips NULLs; use `count()` to count rows.
+The lint stays quiet for the usual way to count the matches of a `left_join`: `count(x)` of a
+column that is NOT NULL in its table, so it is NULL only for rows without a match (§10.4).
+`count_distinct` never raises it: NULL is not a value to count.
+
+**Grouping by a key.** When every column of a table's primary key (or of another unique key
+without NULLs) is a `.group_by` key, each group holds exactly one row of that table, so the
+table's other columns count as grouped too:
+
+```yql
+Music.Customer.all_rows()
+    .join(Music.Invoice)
+    .group_by(.Customer.CustomerId)
+    .select(.Customer.FirstName, .Customer.LastName, count() as invoices)!;
+```
 
 With `.group_by`, `sum`, `avg`, `min` and `max` are nullable only when their argument is, because
 every group has at least one row. Without `.group_by`, a `.select` with aggregates turns the whole
@@ -2230,6 +2307,13 @@ The step must read `chain` exactly once and directly (in a join, not in a subque
 columns that fit the base's, and must not group, aggregate or use `.distinct()` (E0342). Making
 sure the recursion ends is up to the query.
 
+A series starts from a table of constants (§12.4):
+
+```yql
+let rec days = Music.values([{ d: date"2024-01-01" }]).union_all(days.where(.d < date"2024-01-07").select(.d + days(1) as d));
+days.all_rows().select(.d)!;
+```
+
 ### 12.3 How long a `let` lives: `let view` and `let temp`
 
 A plain `let` lives for one statement: it is a CTE in each statement that uses it. Two keywords
@@ -2297,6 +2381,39 @@ DROP VIEW "long_tracks";
 ```
 
 `.truncate()` and other writes to a view remain E0336.
+
+### 12.4 Tables of constants: `values`
+
+`Db.values([...])` is a small table written in the query: a list of records, all with the same
+fields. It is queried like a `let`, and is handy for lookup bands, a list of years, or the first
+row of a series:
+
+```yql
+let bands = Music.values([
+    { lo: 0, hi: 180000, label: "short" },
+    { lo: 180000, hi: 420000, label: "medium" },
+    { lo: 420000, hi: 100000000, label: "long" },
+]);
+
+Music.Track.all_rows()
+    .join(bands, (t, b) => t.Milliseconds >= b.lo && t.Milliseconds < b.hi)
+    .group_by(.bands.label)
+    .select(.bands.label, count() as tracks)!;
+```
+
+```sql
+WITH "#values"("lo", "hi", "label") AS (VALUES (0, 180000, 'short'), (180000, 420000, 'medium'), (420000, 100000000, 'long')),
+  "bands" AS (SELECT "values"."lo", "values"."hi", "values"."label" FROM "#values" AS "values")
+SELECT "bands"."label", COUNT(*) AS "tracks" FROM "Track" JOIN "bands" ON … GROUP BY "bands"."label";
+```
+
+- A column's type is the common type of its values, as for `if` branches: `null` in one row makes
+  it nullable, and strings take the longest length. Different types are E0301, and rows with
+  different fields are E0334.
+- Values are constants or parameters; they cannot read a row (the table is computed once for the
+  statement). An empty list is E0318.
+- It needs no `.all_rows()`: you wrote every row, so reading them all is the point (`.all_rows()`
+  on it is E0306). It cannot be written to (E0336).
 
 ## 13. Functions
 
@@ -2419,9 +2536,12 @@ way to write an optional filter:
 ```yql
 --- Tracks of a genre, or of every genre when `genre` is NULL.
 fn tracks_in_genre(genre: i64?) = Music.Track
-  .where(genre.is_null() || (.GenreId ?? 0) == (genre ?? 0))
+  .where(genre.is_null() || (.GenreId ?? 0) == genre)
   .select(.Name)!;
 ```
+
+On the right of `genre.is_null() || …`, `genre` is known not to be NULL, so it is an `i64` there
+(§7.3).
 
 ### 13.4 Block bodies
 
@@ -2726,6 +2846,20 @@ Like every statement that touches rows, an update without `.where(...)` must say
 ```yql error=E0304
 Music.Track.update({ Composer: null })!;
 ```
+
+**Reading other tables for each row.** `.update(r => { … })` names the row being updated, so a
+subquery in a value can refer to it. Each album's title with its number of tracks:
+
+```yql
+Music.Album.where(.AlbumId < 4).update(a => {
+    Title: (a.Title ++ " (" ++ String(Music.Track.where(.AlbumId.is(a.AlbumId)).select(count() as n)) ++ ")").truncate(160),
+})!;
+```
+
+The subquery is correlated, like one in a `.where` (§9.7): it must return one value (E0355), and a
+value that may be missing, such as `.first()` or `sum` over no rows, is nullable and needs `??`
+before it goes into a NOT NULL column. It may not read the table being updated (E0356): SQLite
+changes one row at a time, so a later row's subquery would see the rows already changed.
 
 An update works on the rows of **one** table, chosen by `.where(...)` or `.all_rows()`. It cannot
 be combined with joins, grouping, projection, ordering or limits (E0332), and after it only
@@ -3529,6 +3663,9 @@ alias exactly_one_second = f64(.Milliseconds) == 1000.0;
 Music.Track.where(exactly_one_second).select(.Name)!;
 ```
 
+Inside a trigger body or a `tx { … }` block, an attribute without `;` may precede a statement; it
+applies to the whole trigger or block. A file-wide one (with `;`) there is E0703.
+
 `#deny(...)` with parentheses is a lint level; `#deny rows > N;` without them is a threshold
 (§14.8).
 
@@ -4226,7 +4363,7 @@ A nullable parameter means "no filter" when it is NULL:
 --- Tracks, optionally of one media type, no longer than a maximum length.
 fn short_tracks(media: i64?, max_ms: i64) = Music.Track
   .where(.Milliseconds <= max_ms)
-  .where(media.is_null() || .MediaTypeId == (media ?? 0))
+  .where(media.is_null() || .MediaTypeId == media)
   .select(.Name, .Milliseconds)!;
 ```
 
