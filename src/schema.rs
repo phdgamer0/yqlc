@@ -205,7 +205,7 @@ fn broken_objects(c: &Connection) -> Result<Vec<(String, String, String)>, Strin
 
 /// The triggers on `table`, in creation order, read from their SQL.
 fn triggers_of(c: &Connection, table: &str) -> Result<Vec<Trigger>, String> {
-    let mut st = c.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE ORDER BY rowid").map_err(|e| e.to_string())?;
+    let mut st = c.prepare_cached("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE ORDER BY rowid").map_err(|e| e.to_string())?;
     let rows: Vec<(String, String)> = st.query_map([table], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     Ok(rows.into_iter().filter_map(|(name, sql)| trigger_shape(&sql).map(|(timing, event, of)| Trigger { name, timing, event, of })).collect())
 }
@@ -410,9 +410,8 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
     }
     let mut tables = Vec::new();
     for (name, is_view) in names {
-        let q = quote_ident(&name);
         // a view whose tables are gone cannot be read; it is left out rather than failing the compile
-        let (mut columns, pk_count) = match columns_of(conn, &q) {
+        let (mut columns, pk_count) = match columns_of(conn, &name) {
             Ok(c) => c,
             Err(_) if is_view => continue,
             Err(e) => return Err(e),
@@ -432,9 +431,9 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
         }
         let mut fks: Vec<ForeignKey> = Vec::new();
         {
-            let mut st = conn.prepare(&format!("PRAGMA foreign_key_list({q})")).map_err(err)?;
+            let mut st = conn.prepare_cached("SELECT * FROM pragma_foreign_key_list(?1)").map_err(err)?;
             let rows = st
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(6)?)))
+                .query_map([&name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(6)?)))
                 .map_err(err)?;
             let mut last_id = None;
             for r in rows {
@@ -458,17 +457,17 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             unique_keys.push(pk_cols);
         }
         {
-            let mut st = conn.prepare(&format!("PRAGMA index_list({q})")).map_err(err)?;
+            let mut st = conn.prepare_cached("SELECT * FROM pragma_index_list(?1)").map_err(err)?;
             let idx: Vec<(String, bool, bool)> = st
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, i64>(4)? != 0)))
+                .query_map([&name], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, i64>(4)? != 0)))
                 .map_err(err)?
                 .collect::<Result<_, _>>()
                 .map_err(err)?;
             for (idx_name, unique, partial) in idx {
                 index_names.push(idx_name.clone());
                 // key columns only (`key` = 1), with their collation
-                let mut st = conn.prepare(&format!("SELECT name, coll FROM pragma_index_xinfo({}) WHERE key = 1 ORDER BY seqno", quote_str_sql(&idx_name))).map_err(err)?;
-                let info: Vec<(Option<String>, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+                let mut st = conn.prepare_cached("SELECT name, coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno").map_err(err)?;
+                let info: Vec<(Option<String>, Option<String>)> = st.query_map([&idx_name], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
                 // a key compared with another collation (`COLLATE NOCASE`) is not what a foreign key
                 // or a conflict target means by "equal"
                 let binary = info.iter().all(|(_, c)| c.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("BINARY")));
@@ -484,24 +483,25 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                 }
             }
         }
-        let strict = conn.query_row("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'", [&name], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        let strict = conn.prepare_cached("SELECT strict FROM pragma_table_list WHERE name = ?1 AND schema = 'main'").and_then(|mut st| st.query_row([&name], |r| r.get::<_, bool>(0))).unwrap_or(false);
         let mut has_collate = false;
         let mut checks = Vec::new();
         let mut conflict_clause = false;
         if !is_view {
-            let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
+            let sql: Option<String> = table_sql(conn, &name).unwrap_or(None);
             if let Some(sql) = sql {
                 if strict {
                     strict_types(&mut columns, &sql);
                 }
-                mark_format_checks(&mut columns, &sql);
-                mark_type_checks(&mut columns, &sql, strict);
+                // flattened once: every check below looks for patterns in it
+                let (flat, in_str) = flatten_sql(&sql);
+                mark_format_checks(&mut columns, &flat, &in_str);
+                mark_type_checks(&mut columns, &flat, &in_str, strict);
                 for c in columns.iter_mut() {
                     if let Ok((_, Some(coll), ..)) = conn.column_metadata(None::<&str>, name.as_str(), c.name.as_str()) {
                         c.collation = coll.to_string_lossy().to_ascii_uppercase();
                     }
                 }
-                let (flat, in_str) = flatten_sql(&sql);
                 has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
                 conflict_clause = flat.match_indices("onconflict").any(|(i, _)| !in_str[i]);
                 checks = crate::facts::parse_checks(&sql, &columns);
@@ -529,16 +529,16 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
 }
 
 /// The columns of a table or view, and how many are part of the primary key.
-fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String> {
+fn columns_of(conn: &Connection, name: &str) -> Result<(Vec<Column>, usize), String> {
     let err = |e: rusqlite::Error| e.to_string();
     let mut columns = Vec::new();
     let mut pk_count = 0;
     {
         // table_xinfo also lists generated columns (hidden = 2 or 3); hidden = 1 marks
         // virtual-table internals, which are not real columns
-        let mut st = conn.prepare(&format!("PRAGMA table_xinfo({q})")).map_err(err)?;
+        let mut st = conn.prepare_cached("SELECT * FROM pragma_table_xinfo(?1)").map_err(err)?;
         let rows = st
-            .query_map([], |r| {
+            .query_map([name], |r| {
                 Ok((
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?.unwrap_or_default(),
@@ -569,8 +569,7 @@ fn columns_of(conn: &Connection, q: &str) -> Result<(Vec<Column>, usize), String
 /// Marks the date columns whose format a CHECK constraint enforces. The whole constraint must be
 /// `c IS date(c)` (or `=`; `datetime` / `time` for the other types), or exactly what
 /// `create table` writes; a check that adds `OR …` does not enforce the format.
-fn mark_format_checks(columns: &mut [Column], sql: &str) {
-    let (flat, in_str) = flatten_sql(sql);
+fn mark_format_checks(columns: &mut [Column], flat: &str, in_str: &[bool]) {
     let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
     for c in columns.iter_mut() {
         let (f, ours) = match c.ty.base {
@@ -661,8 +660,7 @@ fn quoted_name_before(s: &str) -> Option<String> {
 /// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
 /// YQL type says. The checks are the ones `create table` writes, e.g.
 /// `CHECK (typeof(c) IN ('integer', 'null'))`.
-fn mark_type_checks(columns: &mut [Column], sql: &str, strict: bool) {
-    let (flat, in_str) = flatten_sql(sql);
+fn mark_type_checks(columns: &mut [Column], flat: &str, in_str: &[bool], strict: bool) {
     let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
     for c in columns.iter_mut() {
         let n = c.name.to_ascii_lowercase();
@@ -790,19 +788,22 @@ fn normalize_references(tables: &mut [Table]) {
 /// Whether the table uses the column-constraint form `PRIMARY KEY DESC`. (The table-constraint
 /// form `PRIMARY KEY (id DESC)` is a real rowid alias.) Conservative: text inside comments or
 /// strings may cause a false positive, which only makes the column count as non-alias.
+/// The `CREATE TABLE` text of a table.
+fn table_sql(conn: &Connection, table: &str) -> Result<Option<String>, String> {
+    conn.prepare_cached("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1")
+        .and_then(|mut st| st.query_row([table], |r| r.get(0)))
+        .map_err(|e| e.to_string())
+}
+
 fn pk_desc_constraint(conn: &Connection, table: &str) -> Result<bool, String> {
-    let sql: Option<String> = conn
-        .query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let sql = table_sql(conn, table)?;
     let words: Vec<String> = sql.unwrap_or_default().to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '(').filter(|w| !w.is_empty()).map(str::to_string).collect();
     Ok(words.windows(3).any(|w| w[0] == "PRIMARY" && w[1] == "KEY" && w[2] == "DESC"))
 }
 
 /// Whether a table was declared `WITHOUT ROWID` (then `INTEGER PRIMARY KEY` is not a rowid alias).
 fn without_rowid(conn: &Connection, table: &str) -> Result<bool, String> {
-    let sql: Option<String> = conn
-        .query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let sql = table_sql(conn, table)?;
     let sql = sql.unwrap_or_default().to_ascii_uppercase();
     let tail = sql.rsplit(')').next().unwrap_or("");
     Ok(tail.split(|c: char| !c.is_ascii_alphanumeric()).collect::<Vec<_>>().windows(2).any(|w| w == ["WITHOUT", "ROWID"]))

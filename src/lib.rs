@@ -458,10 +458,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
                 allows.join(",")
             );
             // indented for people reading it; the text above is valid JSON by construction
-            let manifest = match serde_json::from_str::<serde_json::Value>(&manifest).and_then(|v| serde_json::to_string_pretty(&v)) {
-                Ok(pretty) => pretty + "\n",
-                Err(_) => manifest,
-            };
+            let manifest = pretty_json(&manifest) + "\n";
             outputs.push(DbOutput { name: name.clone(), dialect: dialect.clone(), conn: conn.clone(), sql, manifest });
         }
     }
@@ -534,8 +531,83 @@ fn manifest_query(e: &ir::Export, kind: &str, sql: &str, result: &[ir::OutCol]) 
     )
 }
 
+/// Indents compact JSON the way `serde_json::to_string_pretty` does (two spaces, `"key": value`,
+/// empty arrays and objects as `[]` / `{}`), in one pass: parsing it into a `Value` first cost more
+/// than the rest of the compile on large files. Whitespace outside strings is dropped.
+fn pretty_json(compact: &str) -> String {
+    let b = compact.as_bytes();
+    let mut out = String::with_capacity(compact.len() + compact.len() / 2);
+    let mut depth = 0usize;
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'"' => {
+                // copy the string with its escapes
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                out.push_str(&compact[start..=i.min(b.len() - 1)]);
+            }
+            b'{' | b'[' => {
+                let close = if c == b'{' { b'}' } else { b']' };
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&close) {
+                    out.push(c as char);
+                    out.push(close as char);
+                    i = j;
+                }
+                else {
+                    out.push(c as char);
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c as char);
+            }
+            b',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            b':' => out.push_str(": "),
+            c if c.is_ascii_whitespace() => {}
+            _ => {
+                // a number or literal: copy up to the next structural character
+                let start = i;
+                while i + 1 < b.len() && !matches!(b[i + 1], b',' | b'}' | b']' | b':') && !b[i + 1].is_ascii_whitespace() {
+                    i += 1;
+                }
+                out.push_str(&compact[start..=i]);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn json_str(s: &str) -> String {
-    let mut o = String::from("\"");
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    // most text needs no escape: copy it whole
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        o.push_str(s);
+        o.push('"');
+        return o;
+    }
     for c in s.chars() {
         match c {
             '"' => o.push_str("\\\""),
@@ -543,6 +615,9 @@ fn json_str(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
+            // the short forms serde_json writes too
+            '\u{8}' => o.push_str("\\b"),
+            '\u{c}' => o.push_str("\\f"),
             c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
             c => o.push(c),
         }
@@ -760,18 +835,19 @@ fn loud_guards(s: &mut ir::Stmt) {
 /// only when asked. A table the file changes or creates is not judged: its size now says nothing
 /// about the table the statement will see.
 fn size_lints(pending: Vec<check::SizeLint>, checked: &check::Checked, explicit: Option<bool>, loader: &dyn SchemaLoader) -> Vec<Diagnostic> {
-    let touched = |db: &str, table: &str| {
-        checked.stmts.iter().any(|s| {
-            s.db == db
-                && match &s.kind {
-                    ir::StmtKind::Ddl(ir::Ddl::CreateTable(t)) => t.name == table,
-                    // a trigger changes neither the table's rows nor its indexes
-                    ir::StmtKind::Ddl(ir::Ddl::CreateTrigger(_) | ir::Ddl::DropTrigger { .. }) => false,
-                    ir::StmtKind::Ddl(d) => d.table() == table,
-                    _ => false,
-                }
+    // the tables the file creates or changes, once (not per lint: files have thousands of each)
+    let changed: std::collections::HashSet<(&str, &str)> = checked
+        .stmts
+        .iter()
+        .filter_map(|s| match &s.kind {
+            ir::StmtKind::Ddl(ir::Ddl::CreateTable(t)) => Some((s.db.as_str(), t.name.as_str())),
+            // a trigger changes neither the table's rows nor its indexes
+            ir::StmtKind::Ddl(ir::Ddl::CreateTrigger(_) | ir::Ddl::DropTrigger { .. }) => None,
+            ir::StmtKind::Ddl(d) => Some((s.db.as_str(), d.table())),
+            _ => None,
         })
-    };
+        .collect();
+    let touched = |db: &str, table: &str| changed.contains(&(db, table));
     let mut sizes: std::collections::HashMap<(String, String), Option<i64>> = std::collections::HashMap::new();
     let mut out = Vec::new();
     for l in pending {
@@ -903,4 +979,24 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
         out.push(d);
     }
     out
+}
+
+#[cfg(test)]
+mod pretty_json_tests {
+    #[test]
+    fn indents_like_serde() {
+        for compact in [
+            r#"{"a":1,"b":[],"c":{},"d":[1,-25,true,false,null],"e":{"f":"x\"y\\z","g":[{"h":"[{,:}]"}]},"i":"é ünicode"}"#,
+            r#"[]"#,
+            r#"{"yqlc":"0.1.0","queries":[{"name":"f","doc":null,"params":[{"name":"x","min":-5,"max":10}],"columns":[]}],"allows":[]}"#,
+        ] {
+            let serde = serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(compact).unwrap()).unwrap();
+            assert_eq!(super::pretty_json(compact), serde, "{compact}");
+        }
+        // every escape `json_str` writes reads back the same way serde writes it
+        let all: String = (0u32..0x250).filter_map(char::from_u32).chain(['\u{2028}', '\u{2029}', '😀']).collect();
+        let compact = format!("{{\"s\":{}}}", super::json_str(&all));
+        let serde = serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&compact).unwrap()).unwrap();
+        assert_eq!(super::pretty_json(&compact), serde);
+    }
 }
