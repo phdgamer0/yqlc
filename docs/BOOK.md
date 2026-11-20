@@ -959,6 +959,7 @@ There is deliberately no `unwrap` (E0206 explains why if you try). These are the
 | `x.is_some()` | `bool` | whether `x` is not NULL | `x IS NOT NULL` |
 | `x.is(y)` | `bool` | `x == y`, where NULL equals NULL | `x IS y` |
 | `x.is_not(y)` | `bool` | `x != y`, where NULL equals NULL | `x IS NOT y` |
+| `x.map(v => f(v))` | `U?` | NULL if `x` is NULL, else `f(x)` | `CASE WHEN x IS NOT NULL THEN … END` |
 
 **A test narrows the type.** After a value has been tested, it is `T` wherever the test guarantees
 it is not NULL:
@@ -981,6 +982,12 @@ The first query returns `composer` as `String<220>`, not `String<220>?`. Only ba
 parameters are narrowed, not computed values. This agrees with SQL's three-valued logic: when the
 tested value is NULL, the test alone decides the `&&` or `||`, and an `if` branch runs only when
 its condition is true.
+
+**Computing with a value that may be NULL.** `x.map(v => …)` is NULL when `x` is, and otherwise
+the result of the lambda for `x` (where `v` is a `T`): "the previous month's total minus one, or
+nothing when there is no previous month" is `prev.total.map(t => t - 1)`. It compiles to
+`CASE WHEN x IS NOT NULL THEN … END`, so the result is NULL for a NULL `x` even when the lambda
+would not give NULL.
 
 `.is` and `.is_not` compare values that may be NULL, and never return NULL themselves. "Every
 customer not referred by customer 3, including those referred by nobody" is
@@ -1416,6 +1423,9 @@ exact.
 ```yql
 Music.Invoice.where(.InvoiceId == 1).select(today().diff_days(.InvoiceDate.date()) as age_days)!;
 ```
+
+`a.diff_seconds(b)` does the same for two `DateTime`s or two `Time`s in whole seconds. Hours or
+fractional days follow from it: `f64(a.diff_seconds(b)) / 3600.0`.
 
 ```sql
 SELECT ((CAST(strftime('%s', date('now')) AS INTEGER) - CAST(strftime('%s', date("Invoice"."InvoiceDate")) AS INTEGER)) / 86400) AS "age_days"
@@ -2927,6 +2937,19 @@ INSERT INTO "Genre" ("GenreId", "Name") VALUES (1, 'Rock') ON CONFLICT ("GenreId
 INSERT INTO "Genre" ("GenreId", "Name") VALUES (2, 'Jazz') ON CONFLICT ("GenreId") DO NOTHING;
 ```
 
+To combine the existing row with the one you tried to insert, name both: in
+`.update((old, new) => { … })`, `old` is the row already stored and `new` the one that collided
+(SQLite's `excluded`). Keeping both names, for example:
+
+```yql
+Music.Genre.insert({ GenreId: 1, Name: "Rock" }).on_conflict(.GenreId).update((old, new) => {
+    Name: ((old.Name ?? "") ++ " / " ++ (new.Name ?? "")).truncate(120),
+})!;
+```
+
+With two rows a bare `.Name` would be ambiguous (E0323). One parameter, `old => { … }`, names only
+the existing row, like `.Col`.
+
 The conflict target must be exactly the columns of the primary key or of a unique constraint or
 index, in any order (E0335). Partial unique indexes don't count. Only those columns can conflict,
 so any other target would never trigger. `.on_conflict` must be followed by `.update({...})` or
@@ -3247,8 +3270,10 @@ SELECT "Track"."Name", "Track"."Writer", "Track"."rating" FROM "Track" WHERE "Tr
 - `.drop_column(.Col)` removes a column and its data. A column that is part of a key, indexed, a
   foreign key or referred to by another table cannot be dropped (E0348), and neither can a
   table's only column.
+- `.rename("New")` renames the table. Foreign keys of other tables follow it; the old name is
+  unknown afterwards (E0201), and a `let` or view that read the table is stale (E0350).
 - `.add_index(.A, .B)` adds an index named `Table_A_B_idx` (with `_2`, `_3` … added if that name
-  is taken). An index on columns that already have one (a key, a unique column or an earlier
+  is taken), or the name you give with `name:`: `.add_index(.A, name: "by_a")`. An index on columns that already have one (a key, a unique column or an earlier
   index) is E0346.
 
 An added column gets the same CHECK constraints as in `create table`, so it is read without runtime
@@ -3258,6 +3283,14 @@ These apply to a table, not to a query: they cannot be combined with `.where(...
 or a join (E0332), nothing may follow them, and `.all_rows()` before them is redundant (E0306).
 Names compare like SQLite compares them, ignoring letter case, so a new column `name` collides
 with an existing `Name`.
+
+To see what the database holds, read SQLite's catalog: `Music.sqlite_schema` (and
+`Music.sqlite_temp_schema`) is a read-only table with the columns `type`, `name`, `tbl_name`,
+`rootpage` and `sql`:
+
+```yql
+Music.sqlite_schema.where(.type == "trigger").select(.name, .tbl_name as on_table).order_by(.name)!;
+```
 
 ### 15.4 Removing rows and tables
 
@@ -3404,6 +3437,27 @@ let trigger keep_invoices = Music.Invoice.before_delete()
 ```
 
 Any `DELETE` of a paid invoice now fails with `yqlc: paid invoices are kept`, whoever runs it.
+
+**`skip()!;`** quietly keeps the row from being written instead, and ends the trigger. It only
+makes sense before the write, so it is allowed in `before_` and `instead_of_` triggers (E0358 in an
+`after_` one).
+
+**Branches.** `if c { … } else { … }` runs statements depending on the rows:
+
+```yql
+let trigger tidy_genres = Music.Genre.before_insert().run(new => {
+    if new.Name.is_null() {
+        skip()!;
+    } else if new.Name.len() > 100 {
+        fail("genre names are short")!;
+    }
+})!;
+```
+
+SQLite has no `IF` in triggers, so each statement gets its branch's condition (`… WHERE c`). The
+condition is tested again for every statement, so it may read only the trigger's rows and
+constants: a query in it is E0358. Tests narrow as in any `if` (§7.3): in the `else if` above,
+`new.Name` is known not to be NULL. The `.when(...)` condition narrows the whole body the same way.
 
 A trigger is dropped by its name, whether this file created it or the database already had it:
 
