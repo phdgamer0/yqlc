@@ -4,9 +4,7 @@
 #Music = sqlite("../test_db/Chinook_Sqlite.sqlite");
 
 -- tracks with a known composer
-Music.Track
-    .where(.Composer.is_some() && .TrackId < 50)
-    .select(.Name, .Composer as composer)!;
+Music.Track.where(.Composer.is_some() && .TrackId < 50).select(.Name, .Composer as composer)!;
 
 -- tracks without one
 Music.Track.where(.Composer.is_null() && .TrackId < 200).select(.TrackId, .Name)!;

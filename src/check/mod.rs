@@ -139,6 +139,8 @@ struct CteEntry {
     /// Other `let`s its query uses (they must be emitted before it).
     deps: Vec<String>,
     recursive: bool,
+    /// The rows of `Db.values([...])`.
+    values: Option<Vec<Vec<TExpr>>>,
 }
 
 struct FnEntry<'p> {
@@ -859,7 +861,24 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         names.sort_by_key(|n| self.ctes.get(n).map(|c| c.index).unwrap_or(usize::MAX));
         names.dedup();
-        names.iter().filter_map(|n| self.ctes.get(n).map(|c| Cte { name: n.clone(), select: c.select.clone(), recursive: c.recursive })).collect()
+        // every CTE after the ones it reads (a `let` may read a local CTE registered after it,
+        // such as a `values` table or a joined query); otherwise definition order
+        let mut ordered: Vec<String> = Vec::new();
+        while ordered.len() < names.len() {
+            let before = ordered.len();
+            for n in &names {
+                let ready = !ordered.contains(n) && self.ctes.get(n).is_none_or(|c| c.deps.iter().all(|d| ordered.contains(d) || !names.contains(d) || d == n));
+                if ready {
+                    ordered.push(n.clone());
+                }
+            }
+            if ordered.len() == before {
+                // a cycle (not possible for `let`s): keep the rest in definition order
+                ordered.extend(names.iter().filter(|n| !ordered.contains(n)).cloned().collect::<Vec<_>>());
+            }
+        }
+        let names = ordered;
+        names.iter().filter_map(|n| self.ctes.get(n).map(|c| Cte { name: n.clone(), select: c.select.clone(), recursive: c.recursive, values: c.values.clone() })).collect()
     }
 
     fn duplicate_name(&mut self, name: &Ident) -> bool {
@@ -1253,7 +1272,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             return;
         }
         let table = |sel: &Select| cte_table(&name.name, None, sel);
-        let entry = CteEntry { db: db.clone(), table: table(&base), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false };
+        let entry = CteEntry { db: db.clone(), table: table(&base), select: base, index, span: name.span.clone(), used: Cell::new(false), deps: Vec::new(), recursive: false, values: None };
         let Some((op_name, step_expr)) = step else {
             self.ctes.insert(name.name.clone(), CteEntry { deps, ..entry });
             return;
@@ -1306,7 +1325,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             };
             self.used_ctes = e.deps.clone();
             let mut ctes = self.take_ctes();
-            ctes.push(Cte { name: n.clone(), select: e.select, recursive: true });
+            ctes.push(Cte { name: n.clone(), select: e.select, recursive: true, values: None });
             let ddl = Ddl::CreateView { name: n.clone(), select: Box::new(select), temp: life == LetLife::Temp, ctes };
             self.apply_ddl(&db, &ddl);
             self.views.insert(n.clone(), (db.clone(), index, name.span.clone()));
@@ -1512,10 +1531,110 @@ impl<'p, 'l> Checker<'p, 'l> {
         let key = if *n == 1 { base.to_string() } else { format!("{base}#{n}") };
         let index = usize::MAX / 2 + self.local_lets.values().sum::<usize>();
         let table = Rc::new(Table { sql_name: Some(key.clone()), ..(*table).clone() });
-        let entry = CteEntry { db, table, select: sel, index, span: span.clone(), used: Cell::new(true), deps, recursive: false };
+        let entry = CteEntry { db, table, select: sel, index, span: span.clone(), used: Cell::new(true), deps, recursive: false, values: None };
         self.ctes.insert(key.clone(), entry);
         self.used_ctes.push(key.clone());
         key
+    }
+
+    /// `Db.values([{ a: 1, b: "x" }, …])`: a constant table. It becomes a CTE
+    /// (`WITH "values"("a", "b") AS (VALUES (1, 'x'), …)`), queried like a `let`.
+    fn values_table(&mut self, db: String, args: &'p [Arg], span: Span) -> Option<Val> {
+        let usage = "e.g. `Db.values([{ year: 2025, label: \"now\" }, { year: 2026, label: \"next\" }])`";
+        let list = match args {
+            [a] if a.alias.is_none() => match &a.expr.kind {
+                ExprKind::List(items) => items,
+                _ => {
+                    self.emit(Diagnostic::error("E0312", "`.values(...)` takes a list of records").primary(a.expr.span.clone(), "expected `[{ … }, …]`").help(usage));
+                    return None;
+                }
+            },
+            _ => {
+                self.emit(Diagnostic::error("E0308", "`.values(...)` takes one list of records").primary(span, "expected one argument").help(usage));
+                return None;
+            }
+        };
+        if list.is_empty() {
+            self.emit(Diagnostic::error("E0318", "`.values([])` has no rows").primary(args[0].expr.span.clone(), "empty list").note("a table of constants needs at least one row, so its columns and their types are known"));
+            return None;
+        }
+        // the columns, in the first record's order
+        let mut names: Vec<(String, Span)> = Vec::new();
+        let mut cells: Vec<Vec<(Option<TExpr>, Span)>> = Vec::new();
+        let mut ok = true;
+        for (r, item) in list.iter().enumerate() {
+            let ExprKind::Record(fields) = &item.kind else {
+                self.emit(Diagnostic::error("E0312", "each row of `.values(...)` is a record").primary(item.span.clone(), "expected `{ column: value, … }`").help(usage));
+                return None;
+            };
+            if r == 0 {
+                for (f, _) in fields {
+                    if names.iter().any(|(n, _)| n.eq_ignore_ascii_case(&f.name)) {
+                        self.emit(Diagnostic::error("E0315", format!("the column name `{}` is used twice", f.name)).primary(f.span.clone(), "duplicate"));
+                        return None;
+                    }
+                    names.push((f.name.clone(), f.span.clone()));
+                    cells.push(Vec::new());
+                }
+            }
+            let same = fields.len() == names.len() && fields.iter().all(|(f, _)| names.iter().any(|(n, _)| *n == f.name));
+            if !same {
+                let first: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+                self.emit(
+                    Diagnostic::error("E0334", "the rows of `.values(...)` have different columns")
+                        .primary(item.span.clone(), "this row")
+                        .secondary(list[0].span.clone(), "the first row")
+                        .note(format!("every row must set exactly: {}", first.join(", "))),
+                );
+                return None;
+            }
+            for (f, v) in fields {
+                let k = names.iter().position(|(n, _)| *n == f.name).expect("checked above");
+                if matches!(v.kind, ExprKind::Null) {
+                    cells[k].push((None, v.span.clone()));
+                    continue;
+                }
+                match self.scalar(v, None) {
+                    Some(t) if t.has_column() => {
+                        self.emit(Diagnostic::error("E0356", "a value of `.values(...)` cannot depend on a row").primary(v.span.clone(), "reads a column").note("the table is computed once for the whole statement"));
+                        ok = false;
+                    }
+                    Some(t) if !t.ty.is_error() => cells[k].push((Some(t), v.span.clone())),
+                    _ => ok = false,
+                }
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let mut columns = Vec::new();
+        let mut by_col: Vec<Vec<TExpr>> = Vec::new();
+        for ((n, _), col) in names.iter().zip(cells) {
+            let ty = self.unify(&col, &format!("column `{n}` of `.values(...)`"))?;
+            columns.push(crate::schema::Column { name: n.clone(), ty: ty.clone(), collation: "BINARY".to_string(), format_checked: true, length_checked: true, type_checked: true, ..Default::default() });
+            by_col.push(Self::fill_nulls(col, &ty));
+        }
+        let rows: Vec<Vec<TExpr>> = (0..list.len()).map(|r| by_col.iter().map(|c| c[r].clone()).collect()).collect();
+        let table = Rc::new(Table { name: "values".to_string(), columns, is_view: true, is_cte: true, constant: true, ..Default::default() });
+        let cols = names.iter().zip(&rows[0]).map(|((n, _), e)| OutCol { name: n.clone(), expr: e.clone() }).collect();
+        let sel = Select {
+            compound: Vec::new(),
+            from: From { table: String::new(), alias: String::new(), keys: Vec::new(), collations: Vec::new() },
+            joins: Vec::new(),
+            distinct: false,
+            cols,
+            wheres: Vec::new(),
+            group_by: Vec::new(),
+            having: Vec::new(),
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+            one: false,
+        };
+        let key = self.register_local_cte("values", table, db.clone(), sel, Vec::new(), &span);
+        self.ctes.get_mut(&key).expect("just registered").values = Some(rows);
+        let table = self.ctes[&key].table.clone();
+        Some(Val::Table { db, table, span })
     }
 
     /// The argument of a `Query<X>` parameter of record type `X`: a finished query with exactly
@@ -2149,6 +2268,10 @@ impl<'p, 'l> Checker<'p, 'l> {
                         self.emit(Diagnostic::error("E0206", format!("a row has no method `{}`", name.name)).primary(name.span.clone(), "unknown method").help("pick a column first, e.g. `t.Name`"));
                         Val::Error
                     }
+                    Val::Db(db) if name.name == "values" => match self.values_table(db, args, call_span.clone()) {
+                        Some(v) => v,
+                        None => Val::Error,
+                    },
                     Val::Db(db) => {
                         self.emit(
                             Diagnostic::error("E0206", format!("`{db}` is a database, it has no method `{}`", name.name))

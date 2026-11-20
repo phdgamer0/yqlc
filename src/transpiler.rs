@@ -494,6 +494,33 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
             let pattern = [8, 4, 4, 4, 12].iter().map(|n| hex.repeat(*n)).collect::<Vec<_>>().join("-");
             format!("CASE WHEN lower({x}) GLOB '{pattern}' THEN lower({x}) END")
         }
+        Func::ParseInt | Func::ParseReal | Func::ParseDecimal => {
+            // JSON number syntax (no `+`, leading zeros, hex, `Infinity` or trailing text;
+            // whitespace around it is allowed): SQLite's CAST alone turns any text into a number.
+            // CASE runs its tests in order, so `json_type` only sees valid JSON. An integer must
+            // also survive the round trip through text, which rejects ones outside i64 (CAST
+            // would clamp them). `v` is the text (a column the database does not type may hold
+            // the number as a number).
+            let case = |v: &str| {
+                let valid = format!("instr(CAST({v} AS BLOB), x'00') = 0 AND json_valid({v})");
+                match func {
+                    Func::ParseInt => {
+                        let t = format!("trim({v}, ' ' || char(9, 10, 13))");
+                        format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) = 'integer' AND (CAST(CAST({v} AS INTEGER) AS TEXT) = {t} OR {t} = '-0') THEN CAST({v} AS INTEGER) END END")
+                    }
+                    Func::ParseReal => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') THEN CAST({v} AS REAL) END END"),
+                    _ => format!("CASE WHEN {valid} THEN CASE WHEN json_type({v}) IN ('integer', 'real') THEN CAST({v} AS NUMERIC) END END"),
+                }
+            };
+            let x = &args[0];
+            if x.has_agg() || x.has_window() {
+                // (an aggregate or window function must stay in its query: repeated)
+                case(&format!("CAST({} AS TEXT)", operand(x)))
+            }
+            else {
+                format!("(SELECT {} FROM (SELECT CAST({} AS TEXT) AS v))", case("v"), expr(x))
+            }
+        }
         Func::ParseJson => {
             let x = expr(&args[0]);
             format!("CASE WHEN json_valid({x}) THEN {x} END")
@@ -826,7 +853,17 @@ fn with(ctes: &[Cte]) -> String {
         return String::new();
     }
     let rec = if ctes.iter().any(|c| c.recursive) { "RECURSIVE " } else { "" };
-    let defs: Vec<String> = ctes.iter().map(|c| format!("{} AS ({})", quote_ident(&c.name), select_body(&c.select, false))).collect();
+    let defs: Vec<String> = ctes
+        .iter()
+        .map(|c| match &c.values {
+            Some(rows) => {
+                let cols = c.select.cols.iter().map(|o| quote_ident(&o.name)).collect::<Vec<_>>().join(", ");
+                let rows = rows.iter().map(|r| format!("({})", r.iter().map(expr).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(", ");
+                format!("{}({cols}) AS (VALUES {rows})", quote_ident(&c.name))
+            }
+            None => format!("{} AS ({})", quote_ident(&c.name), select_body(&c.select, false)),
+        })
+        .collect();
     format!("WITH {rec}{} ", defs.join(", "))
 }
 

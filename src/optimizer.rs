@@ -158,7 +158,7 @@ fn inline_ctes(s: &mut Stmt, log: &mut Log) {
         let mut done = None;
         for i in (0..s.ctes.len()).rev() {
             let c = &s.ctes[i];
-            if c.recursive || !plain(&c.select) {
+            if c.recursive || c.values.is_some() || !plain(&c.select) {
                 continue;
             }
             let name = c.name.clone();
@@ -215,7 +215,7 @@ fn push_into_grouped_ctes(s: &mut Stmt, log: &mut Log) {
     for i in 0..s.ctes.len() {
         let c = &s.ctes[i];
         let sel = &c.select;
-        if c.recursive || sel.group_by.is_empty() || !sel.compound.is_empty() || sel.limit.is_some() || sel.offset.is_some() || sel.cols.iter().any(|c| c.expr.has_window()) {
+        if c.recursive || c.values.is_some() || sel.group_by.is_empty() || !sel.compound.is_empty() || sel.limit.is_some() || sel.offset.is_some() || sel.cols.iter().any(|c| c.expr.has_window()) {
             continue;
         }
         let name = c.name.clone();
@@ -515,6 +515,9 @@ pub(crate) fn unused_columns_of(ctes: &[crate::ir::Cte], main: &Select, i: usize
 /// Output columns of a `let` that nothing in the statement reads are dropped.
 fn prune_ctes(s: &mut Stmt, log: &mut Log) {
     for i in 0..s.ctes.len() {
+        if s.ctes[i].values.is_some() {
+            continue;
+        }
         let Some(unused) = unused_cte_columns(s, i) else { continue };
         // a select needs at least one column
         let unused = if unused.len() == s.ctes[i].select.cols.len() { unused[1..].to_vec() } else { unused };

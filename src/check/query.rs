@@ -682,6 +682,10 @@ impl<'p> Checker<'p, '_> {
             self.redundant("all_rows", call.clone(), w, "the query is filtered here");
             return false;
         }
+        if q.sources[0].table.constant && !q.has_any_method() {
+            self.redundant("all_rows", call.clone(), q.source_span.clone(), "a table of constants is read whole by design");
+            return false;
+        }
         if q.has_any_method() {
             self.emit(
                 Diagnostic::error("E0309", "`.all_rows()` must be called directly on the table")
@@ -1428,16 +1432,18 @@ impl<'p> Checker<'p, '_> {
         if !self.write_shape(q, name, call) || !self.writable(q, call, "update") || !self.arg_count(name, args, 1, call) {
             return false;
         }
-        let ExprKind::Record(fields) = &args[0].expr.kind else {
-            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(args[0].expr.span.clone(), "expected `{ Col: value, … }`"));
+        let table = q.sources[0].table.clone();
+        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
+        // `.update(p => { … })` names the row, so a subquery in a value can refer to it
+        let Some((body, row)) = self.lambda_body(&args[0].expr, &row) else { return false };
+        let ExprKind::Record(fields) = &body.kind else {
+            self.emit(Diagnostic::error("E0312", "`.update(...)` takes a record").primary(body.span.clone(), "expected `{ Col: value, … }` or `row => { Col: value, … }`"));
             return false;
         };
         if fields.is_empty() {
-            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(args[0].expr.span.clone(), "no columns"));
+            self.emit(Diagnostic::error("E0332", "`.update({})` changes nothing").primary(body.span.clone(), "no columns"));
             return false;
         }
-        let table = q.sources[0].table.clone();
-        let row = self.row_of(q, AggCtx::Forbidden("in an update"));
         let Some(sets) = self.record(&table, fields, Some(&row), true) else { return false };
         if table.is_view {
             // SQLite runs an `instead of update of (cols)` trigger when one of its columns is
@@ -1949,7 +1955,8 @@ impl<'p> Checker<'p, '_> {
             return Some(sel);
         }
         let mut ok = true;
-        if q.first_where.is_none() && q.all_rows.is_none() {
+        // a table of constants written in the query is read whole by design
+        if q.first_where.is_none() && q.all_rows.is_none() && !q.sources[0].table.constant {
             ok = false;
             self.missing_all_rows(&q, "a query", "this reads every row of", true);
         }

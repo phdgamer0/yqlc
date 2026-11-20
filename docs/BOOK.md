@@ -802,7 +802,12 @@ SELECT CAST("Track"."Milliseconds" AS REAL) / 1000.0 AS "seconds",
 A conversion keeps nullability: `f64(.Bytes)` is an `f64?`. Some conversions are refused because
 the database can't do them safely:
 
-- **Text to number** (`i64("12")`): SQLite quietly turns invalid text into `0` (E0316).
+- **Text to a number** (`i64(s)`, `f64(s)`, `Decimal(s)`) is allowed, but the result is nullable:
+  text that is not written like a number is NULL, not `0` as SQLite's own `CAST` would make it.
+  "Written like a number" means JSON number syntax with optional spaces around it: `-12`, `1.5`,
+  `2e3`; not `+5`, `012`, `0x1F`, `1.`, `12abc` or an empty text. `i64` also needs an integer that
+  fits (`"1.5"` and `"9223372036854775808"` are NULL). A literal is converted by the compiler:
+  `i64("12")` is the `i64` 12, and `i64("12a")` is E0313.
 - **Narrowing to `i32`** (`i32(x)`) is allowed, but SQLite has no 32-bit integers, so the result
   is checked when the statement runs: a value outside the `i32` range fails it with
   `yqlc: a number outside the range of i32` (§18.5).
@@ -814,8 +819,12 @@ the database can't do them safely:
 - **Bytes to text** is refused: bytes need not be valid text. So is `bool` to text; write the text
   you want with `if`.
 
-```yql error=E0316
-Music.Track.where(.TrackId == 1).select(i64("12") as n)!;
+```yql
+Music.Track.where(.TrackId == 1).select(i64(String(.TrackId) ++ "0") as n, i64("12") as twelve)!;
+```
+
+```yql error=E0313
+Music.Track.where(.TrackId == 1).select(i64("12a") as n)!;
 ```
 
 ### 6.5 String lengths

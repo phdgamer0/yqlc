@@ -30,8 +30,7 @@ fn customer_invoices(customer: i64, since: DateTime?, size: i64) = of_customer(
     Music.Invoice,
     customer,
 )
-    .where(since.is_null()
-    || .InvoiceDate >= since)
+    .where(since.is_null() || .InvoiceDate >= since)
     .order_by(.InvoiceDate.desc(), .InvoiceId.desc())
     .limit(size)
     .select(.InvoiceId, .InvoiceDate, .Total)!;

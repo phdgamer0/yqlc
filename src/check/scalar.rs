@@ -745,6 +745,19 @@ impl<'p> Checker<'p, '_> {
             return None;
         }
         let from = &t.ty.base;
+        // text that spells a number exactly, else NULL (SQLite's CAST would turn any text into a number)
+        if from.is_str() && matches!(to, Base::I64 | Base::F64 | Base::Decimal) {
+            let func = match to {
+                Base::I64 => Func::ParseInt,
+                Base::F64 => Func::ParseReal,
+                _ => Func::ParseDecimal,
+            };
+            if let TKind::Str(text) = &t.kind {
+                let text = text.clone();
+                return self.parse_number_literal(&text, &to, t, func, sp);
+            }
+            return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to, nullable: true }, sp));
+        }
         let allowed = match &to {
             Base::Str(_) => !matches!(from, Base::Bytes | Base::Bool),
             Base::I64 | Base::I32 => from.is_numeric() || *from == Base::Bool,
@@ -758,7 +771,7 @@ impl<'p> Checker<'p, '_> {
                 (Base::Bytes | Base::Uuid | Base::Json, _) => "only text converts to this type",
                 (Base::Str(_), Base::Bytes) => "bytes are not necessarily valid text",
                 (Base::Str(_), Base::Bool) => "write the text you want: `if b { \"yes\" } else { \"no\" }`",
-                (_, Base::Str(_)) => "parsing strings into numbers is not supported: SQLite silently turns invalid text into 0",
+                (Base::I32, Base::Str(_)) => "parse the text with `i64(x)`, which is NULL for text that is not a number, then narrow it with `i32(...)`",
                 _ => "these types cannot be converted",
             };
             self.emit(Diagnostic::error("E0316", format!("cannot convert `{}` to `{to}`", t.ty)).primary(sp, "unsupported conversion").note(why));
@@ -782,6 +795,30 @@ impl<'p> Checker<'p, '_> {
         Some(cast)
     }
 
+    /// `i64("42")` with a literal: computed now, by the same rules as at run time (JSON number
+    /// syntax, surrounding whitespace allowed). Text that is not a number is an error. Numbers
+    /// with an exponent are left to run time for `f64` and `Decimal`.
+    fn parse_number_literal(&mut self, text: &str, to: &Base, t: TExpr, func: Func, sp: Span) -> Option<TExpr> {
+        let s = text.trim_matches([' ', '\t', '\n', '\r']);
+        let number = !s.is_empty() && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_number());
+        let plain = s.strip_prefix('-').unwrap_or(s).chars().all(|c| c.is_ascii_digit() || c == '.');
+        let lit = match to {
+            Base::I64 if number => s.parse::<i64>().ok().map(|v| texpr(TKind::Int(v), Ty::new(Base::I64), sp.clone())),
+            Base::F64 | Base::Decimal if number && !plain => return Some(texpr(TKind::Func { func, args: vec![t] }, Ty { base: to.clone(), nullable: true }, sp)),
+            Base::F64 if number => Some(texpr(TKind::Float(if s.contains('.') { s.to_string() } else { format!("{s}.0") }), Ty::new(Base::F64), sp.clone())),
+            Base::Decimal if number => Some(texpr(TKind::Decimal(s.to_string()), Ty::new(Base::Decimal), sp.clone())),
+            _ => None,
+        };
+        if lit.is_none() {
+            self.emit(
+                Diagnostic::error("E0313", format!("`{text:?}` is not {}", if *to == Base::I64 { "an integer that fits in `i64`" } else { "a number" }))
+                    .primary(sp, "invalid constant")
+                    .note("text converts to a number only when it is written like one: digits with an optional `-`, fraction and exponent (`-12`, `1.5`, `2e3`)"),
+            );
+        }
+        lit
+    }
+
     /// A branch value of `if` / `match`: `null` is allowed, its type comes from the other branches.
     fn branch(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<Option<TExpr>> {
         if matches!(e.kind, ExprKind::Null) {
@@ -793,7 +830,7 @@ impl<'p> Checker<'p, '_> {
 
     /// The common type of `if` / `match` branches: the same type everywhere (string lengths may
     /// differ; the result has the longest). Nullable if any branch is nullable or `null`.
-    fn unify(&mut self, values: &[(Option<TExpr>, Span)], what: &str) -> Option<Ty> {
+    pub(super) fn unify(&mut self, values: &[(Option<TExpr>, Span)], what: &str) -> Option<Ty> {
         let typed: Vec<&TExpr> = values.iter().filter_map(|(v, _)| v.as_ref()).collect();
         let Some(first) = typed.first() else {
             let sp = values.first().map(|v| v.1.clone()).unwrap_or(0..0);
@@ -817,7 +854,7 @@ impl<'p> Checker<'p, '_> {
         Some(Ty { base, nullable })
     }
 
-    fn fill_nulls(values: Vec<(Option<TExpr>, Span)>, ty: &Ty) -> Vec<TExpr> {
+    pub(super) fn fill_nulls(values: Vec<(Option<TExpr>, Span)>, ty: &Ty) -> Vec<TExpr> {
         values.into_iter().map(|(v, sp)| v.unwrap_or_else(|| texpr(TKind::Null, ty.clone(), sp))).collect()
     }
 

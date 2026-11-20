@@ -55,6 +55,12 @@ pub enum Func {
     Repeat,
     /// `Uuid(text)` / `Json(text)`: NULL unless the text is valid
     ParseUuid,
+    /// `i64(text)`: the integer the text spells exactly (JSON number syntax), else NULL
+    ParseInt,
+    /// `f64(text)`: the number the text spells (JSON number syntax), else NULL
+    ParseReal,
+    /// `Decimal(text)`: as `ParseReal`, stored as NUMERIC
+    ParseDecimal,
     ParseJson,
 }
 
@@ -345,6 +351,9 @@ pub struct Cte {
     pub name: String,
     pub select: Select,
     pub recursive: bool,
+    /// `Db.values([...])`: the rows of a `VALUES` list. `select` then only describes its columns
+    /// (names and types; its FROM is empty) and is not emitted.
+    pub values: Option<Vec<Vec<TExpr>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
