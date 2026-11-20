@@ -21,7 +21,7 @@ let rec org = Music.Employee
 -- every (manager, report) pair, at any distance
 let rec reports = Music.Employee
     .where(.ReportsTo.is_some())
-    .select((.ReportsTo ?? 0) as ManagerId, .EmployeeId, 1 as distance)
+    .select(.ReportsTo as ManagerId, .EmployeeId, 1 as distance)
     .union_all(Music.Employee
         .all_rows()
         .join(reports, (e, r) => e.ReportsTo == r.EmployeeId)

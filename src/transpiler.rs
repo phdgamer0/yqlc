@@ -213,6 +213,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Agg { func, arg } => {
             let name = agg_name(*func);
             let s = match arg {
+                Some(a) if func.is_distinct() => format!("{name}(DISTINCT {})", direct(a)),
                 Some(a) => format!("{name}({})", direct(a)),
                 None => format!("{name}(*)"),
             };
@@ -384,9 +385,9 @@ fn guard(x: &TExpr, check: &Check, msg: &str) -> String {
 
 fn agg_name(f: AggFunc) -> &'static str {
     match f {
-        AggFunc::Count => "COUNT",
-        AggFunc::Sum => "SUM",
-        AggFunc::Avg => "AVG",
+        AggFunc::Count | AggFunc::CountDistinct => "COUNT",
+        AggFunc::Sum | AggFunc::SumDistinct => "SUM",
+        AggFunc::Avg | AggFunc::AvgDistinct => "AVG",
         AggFunc::Min => "MIN",
         AggFunc::Max => "MAX",
     }
@@ -501,7 +502,7 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
 }
 
 fn binary(op: BinOp, l: &TExpr, r: &TExpr) -> String {
-    let (a, b) = if op.is_comparison() { (direct_operand(l), compared(l, r)) } else { (operand(l), operand(r)) };
+    let (a, b) = if op.is_comparison() || matches!(op, BinOp::Is | BinOp::IsNot) { (direct_operand(l), compared(l, r)) } else { (operand(l), operand(r)) };
     match op {
         BinOp::Coalesce => format!("COALESCE({}, {})", expr(l), expr(r)),
         // floor division: truncate, then step down when the remainder's sign differs from the
@@ -539,6 +540,8 @@ fn op_sql(op: BinOp) -> &'static str {
         BinOp::Gte => ">=",
         BinOp::And => "AND",
         BinOp::Or => "OR",
+        BinOp::Is => "IS",
+        BinOp::IsNot => "IS NOT",
         BinOp::Coalesce | BinOp::FloorDiv => unreachable!("not a plain SQL operator"),
     }
 }

@@ -167,6 +167,10 @@ pub enum BinOp {
     And,
     Or,
     Coalesce,
+    /// `a.is(b)`: SQL `IS`, equality where NULL equals NULL (never NULL itself)
+    Is,
+    /// `a.is_not(b)`: SQL `IS NOT`
+    IsNot,
 }
 
 impl BinOp {
@@ -188,6 +192,8 @@ impl BinOp {
             BinOp::And => "&&",
             BinOp::Or => "||",
             BinOp::Coalesce => "??",
+            BinOp::Is => ".is",
+            BinOp::IsNot => ".is_not",
         }
     }
 

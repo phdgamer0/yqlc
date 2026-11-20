@@ -31,7 +31,7 @@ fn customer_invoices(customer: i64, since: DateTime?, size: i64) = of_customer(
     customer,
 )
     .where(since.is_null()
-    || .InvoiceDate >= (since ?? datetime"1900-01-01 00:00:00"))
+    || .InvoiceDate >= since)
     .order_by(.InvoiceDate.desc(), .InvoiceId.desc())
     .limit(size)
     .select(.InvoiceId, .InvoiceDate, .Total)!;

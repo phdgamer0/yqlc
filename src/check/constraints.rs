@@ -111,6 +111,7 @@ impl<'p> Checker<'p, '_> {
             selected: Vec::new(),
             selected_only: Vec::new(),
             db: db.to_string(),
+            nonnull: Vec::new(),
         };
         let t = self.scalar(cond, Some(&row))?;
         if t.ty.is_error() || !self.expect_bool(&t, "a check") {
@@ -336,7 +337,9 @@ impl<'p> Checker<'p, '_> {
                 (0, m)
             }
             TKind::Func { func: Func::Greatest | Func::Least, args } => args.iter().map(|a| self.int_range(a, row).unwrap_or(ty)).reduce(union).unwrap_or(ty),
-            TKind::Agg { func: AggFunc::Count, .. } => (0, i128::from(i64::MAX)),
+            // a group has at least one row
+            TKind::Agg { func: AggFunc::Count, arg: None } if row.is_some_and(|r| r.agg == AggCtx::Grouped) => (1, i128::from(i64::MAX)),
+            TKind::Agg { func: AggFunc::Count | AggFunc::CountDistinct, .. } => (0, i128::from(i64::MAX)),
             TKind::Agg { func: AggFunc::Min | AggFunc::Max, arg: Some(a) } => self.int_range(a, row).unwrap_or(ty),
             TKind::Cast { expr, .. } if expr.ty.base == Base::Bool => (0, 1),
             TKind::Window(w) if matches!(w.func, WinFunc::RowNumber | WinFunc::Rank | WinFunc::DenseRank) => (1, i128::from(i64::MAX)),
@@ -344,6 +347,18 @@ impl<'p> Checker<'p, '_> {
             _ => ty,
         };
         Some((r.0.max(ty.0), r.1.min(ty.1)))
+    }
+
+    /// Whether `e` is never zero: an integer whose range excludes 0 (a CHECK such as `price > 0`,
+    /// `count()` of a group), or a conversion of one to another number type.
+    pub(super) fn nonzero(&self, e: &TExpr, row: Option<&Row>) -> bool {
+        let e = e.unguarded();
+        let int = match &e.kind {
+            TKind::Cast { expr, .. } if expr.ty.base.is_integer() && e.ty.base.is_numeric() => &**expr,
+            _ if e.ty.base.is_integer() => e,
+            _ => return false,
+        };
+        self.int_range(int, row).is_some_and(|(lo, hi)| lo > 0 || hi < 0)
     }
 
     /// The range of `a op b`, if every value of it fits the type.

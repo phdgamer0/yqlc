@@ -556,7 +556,11 @@ impl<'p> Checker<'p, '_> {
             let over_groups = inner.agg == AggCtx::Grouped;
             let mut agg_row = inner.clone();
             agg_row.agg = AggCtx::Grouped;
-            self.aggregate_in(fname, fargs, fspan, Some(&agg_row), over_groups).and_then(|t| match t.kind {
+            self.aggregate_in(fname, fargs, fspan.clone(), Some(&agg_row), over_groups).and_then(|t| match t.kind {
+                TKind::Agg { func, .. } if func.is_distinct() => {
+                    self.emit(Diagnostic::error("E0353", format!("`{fname_s}(...)` cannot be a window function")).primary(fspan, "DISTINCT aggregate").note("SQLite does not support DISTINCT in window aggregates"));
+                    None
+                }
                 TKind::Agg { func, arg } => Some((WinFunc::Agg(func), arg.map(|a| vec![*a]).unwrap_or_default(), t.ty)),
                 _ => None,
             })

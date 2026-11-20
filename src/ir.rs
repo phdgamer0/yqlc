@@ -105,6 +105,10 @@ pub enum AggFunc {
     Avg,
     Min,
     Max,
+    /// `count_distinct(x)`: `COUNT(DISTINCT x)`
+    CountDistinct,
+    SumDistinct,
+    AvgDistinct,
 }
 
 impl AggFunc {
@@ -115,6 +119,21 @@ impl AggFunc {
             AggFunc::Avg => "avg",
             AggFunc::Min => "min",
             AggFunc::Max => "max",
+            AggFunc::CountDistinct => "count_distinct",
+            AggFunc::SumDistinct => "sum_distinct",
+            AggFunc::AvgDistinct => "avg_distinct",
+        }
+    }
+    pub fn is_distinct(self) -> bool {
+        matches!(self, AggFunc::CountDistinct | AggFunc::SumDistinct | AggFunc::AvgDistinct)
+    }
+    /// The aggregate without DISTINCT (same typing rules).
+    pub fn plain(self) -> AggFunc {
+        match self {
+            AggFunc::CountDistinct => AggFunc::Count,
+            AggFunc::SumDistinct => AggFunc::Sum,
+            AggFunc::AvgDistinct => AggFunc::Avg,
+            f => f,
         }
     }
 }
@@ -1005,7 +1024,8 @@ impl TExpr {
 pub(crate) fn compare(op: BinOp, a: i128, b: i128) -> bool {
     match op {
         BinOp::Eq => a == b,
-        BinOp::Neq => a != b,
+        BinOp::Neq | BinOp::IsNot => a != b,
+        BinOp::Is => a == b,
         BinOp::Lt => a < b,
         BinOp::Lte => a <= b,
         BinOp::Gt => a > b,

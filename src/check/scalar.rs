@@ -4,6 +4,14 @@ use super::*;
 impl<'p> Checker<'p, '_> {
     /// Checks an expression that must be a scalar value. Returns None after reporting an error.
     pub(super) fn scalar(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
+        let mut t = self.scalar_unnarrowed(e, row)?;
+        if t.ty.nullable && let Some(r) = row && r.nonnull.iter().any(|n| n.same(t.unguarded())) {
+            t.ty.nullable = false;
+        }
+        Some(t)
+    }
+
+    fn scalar_unnarrowed(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
         let sp = e.span.clone();
         match &e.kind {
             ExprKind::Number(text) => self.number(text, &sp, false),
@@ -281,13 +289,19 @@ impl<'p> Checker<'p, '_> {
             _ => "<default>",
         };
         let app = if default == "<default>" { Applicability::HasPlaceholders } else { Applicability::MaybeIncorrect };
-        self.emit(
-            Diagnostic::error("E0302", format!("`{}` may be NULL and cannot be used {ctx}", t.ty))
-                .primary(sp.clone(), format!("this is `{}`", t.ty))
-                .note("NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL")
+        let division = matches!(t.unguarded().kind, TKind::Binary { op: BinOp::Div | BinOp::FloorDiv | BinOp::Mod, .. });
+        let d = Diagnostic::error("E0302", format!("`{}` may be NULL and cannot be used {ctx}", t.ty)).primary(sp.clone(), format!("this is `{}`", t.ty));
+        let d = if division {
+            d.note("SQL gives NULL when dividing by zero, and the divisor is not known to be nonzero")
+                .suggest("provide a value for a zero divisor", sp, format!("({txt} ?? {default})"), app)
+                .help("a divisor whose CHECK constraint excludes 0 (e.g. `CHECK (x > 0)`), a nonzero literal or `count()` of a group gives a result that is never NULL")
+        }
+        else {
+            d.note("NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL")
                 .suggest("provide a default for NULL", sp, format!("({txt} ?? {default})"), app)
-                .help("or filter NULLs out first with `.is_some()`"),
-        );
+                .help("or test it first: values are not NULL after `x.is_some() && …`, in `if x.is_some() { … }`, and after `.where(x.is_some())`")
+        };
+        self.emit(d);
         false
     }
 
@@ -452,7 +466,12 @@ impl<'p> Checker<'p, '_> {
         let join_row = row.filter(|r| r.on_cond).map(|r| Row { on_cond: false, ..r.clone() });
         let operand_row = join_row.as_ref().or(row);
         let l = self.scalar(le, operand_row);
-        let r = self.scalar(re, operand_row);
+        // the right operand of `&&` (`||`) matters only when the left one is true (false)
+        let narrowed = match (&l, operand_row) {
+            (Some(l), Some(r)) if matches!(op, BinOp::And | BinOp::Or) => Some(r.knowing(l, op == BinOp::And)),
+            _ => None,
+        };
+        let r = self.scalar(re, narrowed.as_ref().or(operand_row));
         let (l, r) = (l?, r?);
         if l.ty.is_error() || r.ty.is_error() {
             return None;
@@ -507,7 +526,7 @@ impl<'p> Checker<'p, '_> {
                     }
                     // SQL returns NULL when dividing by zero, so a divisor that is not a known
                     // nonzero constant makes the result nullable.
-                    nullable = !(is_lit(&r) || r.const_int().is_some());
+                    nullable = !(is_lit(&r) || r.const_int().is_some() || self.nonzero(&r, row));
                 }
                 // Integer constants are computed here, exactly as SQLite would, so every constant
                 // expression is a literal afterwards (and overflow is an error, not a silent
@@ -585,7 +604,7 @@ impl<'p> Checker<'p, '_> {
                 }
                 Ty::bool()
             }
-            BinOp::Coalesce => unreachable!("handled above"),
+            BinOp::Coalesce | BinOp::Is | BinOp::IsNot => unreachable!("not an operator of the syntax"),
         };
         let mut e = texpr(TKind::Binary { op, lhs: Box::new(l), rhs: Box::new(r) }, ty, sp);
         if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv) {
@@ -807,16 +826,27 @@ impl<'p> Checker<'p, '_> {
         let mut conds = Vec::new();
         let mut values: Vec<(Option<TExpr>, Span)> = Vec::new();
         let mut ok = true;
+        // a branch runs only when its condition is true and every earlier one is not
+        let mut here = row.cloned();
         for (c, v) in branches {
-            match self.scalar(c, row) {
-                Some(t) if self.expect_bool(&t, "an `if` condition") => conds.push(t),
-                _ => ok = false,
-            }
-            match self.branch(v, row) {
+            let cond = self.scalar(c, here.as_ref());
+            let then_row = match (&cond, &here) {
+                (Some(t), Some(r)) => Some(r.knowing(t, true)),
+                _ => here.clone(),
+            };
+            match self.branch(v, then_row.as_ref()) {
                 Some(t) => values.push((t, v.span.clone())),
                 None => ok = false,
             }
+            if let (Some(t), Some(r)) = (&cond, &here) {
+                here = Some(r.knowing(t, false));
+            }
+            match cond {
+                Some(t) if self.expect_bool(&t, "an `if` condition") => conds.push(t),
+                _ => ok = false,
+            }
         }
+        let row = here.as_ref();
         match self.branch(otherwise, row) {
             Some(t) => values.push((t, otherwise.span.clone())),
             None => ok = false,
@@ -1082,6 +1112,9 @@ impl<'p> Checker<'p, '_> {
             "sum" => AggFunc::Sum,
             "avg" => AggFunc::Avg,
             "min" => AggFunc::Min,
+            "count_distinct" => AggFunc::CountDistinct,
+            "sum_distinct" => AggFunc::SumDistinct,
+            "avg_distinct" => AggFunc::AvgDistinct,
             _ => AggFunc::Max,
         };
         if func == AggFunc::Count && args.is_empty() {
@@ -1115,11 +1148,16 @@ impl<'p> Checker<'p, '_> {
         // In a group every aggregate sees at least one row; over a whole (possibly empty) table
         // `sum`, `avg`, `min` and `max` return NULL when there are no rows.
         let nullable = a.ty.nullable || row.agg == AggCtx::Whole;
-        let base = match func {
+        let base = match func.plain() {
             AggFunc::Count => {
-                if a.ty.nullable {
+                // a NOT NULL column of an outer join's optional side is NULL exactly when the row
+                // has no match: counting it counts the matches, which is what it is written for
+                let counts_matches = matches!(&a.kind, TKind::Column { table, name: col }
+                    if row.sources.iter().any(|s| s.alias == *table && s.nullable && s.table.column(col).is_some_and(|c| !c.ty.nullable)));
+                // `count_distinct` counts different values, and NULL is not one
+                if a.ty.nullable && func == AggFunc::Count && !counts_matches {
                     self.emit(
-                        Diagnostic::lint(Lint::CountNullable, format!("`count({})` skips NULL values", self.text(&args[0].expr.span)))
+                        Diagnostic::lint(Lint::CountNullable, format!("`{n}({})` skips NULL values", self.text(&args[0].expr.span)))
                             .primary(a.span.clone(), format!("this is `{}`", a.ty))
                             .help("to count rows, use `count()`")
                             .help("if counting the non-NULL values is intended (e.g. matches of a `left_join`), say so with `#allow(count_nullable, \"<why>\")`"),
@@ -1145,7 +1183,7 @@ impl<'p> Checker<'p, '_> {
                             .help("if small rounding errors are fine here, silence this with `#allow(inexact_decimal, \"<why>\")`"),
                     );
                 }
-                match (func, &a.ty.base) {
+                match (func.plain(), &a.ty.base) {
                     (AggFunc::Avg, Base::I32 | Base::I64 | Base::F64) => Base::F64,
                     (AggFunc::Sum, Base::I32) => Base::I64,
                     (_, b) => b.clone(),
@@ -1213,6 +1251,42 @@ impl<'p> Checker<'p, '_> {
         };
         match m {
             "year" | "month" | "day" | "hour" | "minute" | "second" | "date" | "diff_days" => self.date_method(t, name, args, sp, row),
+            "is" | "is_not" => {
+                if !self.arg_count(name, args, 1, &call) || !self.no_as(name, args) {
+                    return None;
+                }
+                if matches!(args[0].expr.kind, ExprKind::Null) {
+                    let method = if m == "is" { "is_null" } else { "is_some" };
+                    self.emit(
+                        Diagnostic::error("E0302", format!("`.{m}(null)` is a NULL test"))
+                            .primary(sp.clone(), "compares with NULL")
+                            .suggest(format!("use `.{method}()`"), name.span.start..sp.end, format!("{method}()"), Applicability::MachineApplicable),
+                    );
+                    return None;
+                }
+                let r = self.scalar(&args[0].expr, row)?;
+                if r.ty.is_error() {
+                    return None;
+                }
+                let op = if m == "is" { BinOp::Is } else { BinOp::IsNot };
+                if !t.ty.base.same_kind(&r.ty.base) {
+                    self.mismatch(op, &t, &r);
+                    return None;
+                }
+                if t.ty.base == Base::Json {
+                    self.emit(Diagnostic::error("E0316", "`Json` values cannot be compared").primary(sp, "comparison of Json"));
+                    return None;
+                }
+                if !t.ty.nullable && !r.ty.nullable {
+                    let eq = if m == "is" { "==" } else { "!=" };
+                    self.emit(
+                        Diagnostic::lint(Lint::UselessNullCheck, format!("`.{m}(...)` compares values that are never NULL"))
+                            .primary(sp.clone(), "neither side can be NULL")
+                            .help(format!("use `{eq}`")),
+                    );
+                }
+                Some(texpr(TKind::Binary { op, lhs: Box::new(t), rhs: Box::new(r) }, Ty::bool(), sp))
+            }
             "is_null" | "is_some" => {
                 if !self.arg_count(name, args, 0, &call) {
                     return None;

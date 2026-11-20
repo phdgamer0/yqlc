@@ -59,11 +59,11 @@ pub(crate) const QUERY_METHODS: &[&str] = &[
 ];
 pub(crate) const SCALAR_METHODS: &[&str] = &[
     "is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between", "year", "month", "day", "hour", "minute",
-    "second", "date", "diff_days", "substr", "repeat",
+    "second", "date", "diff_days", "substr", "repeat", "is", "is_not",
 ];
-const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max"];
+const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "count_distinct", "sum_distinct", "avg_distinct"];
 pub(crate) const FUNCTIONS: &[&str] = &[
-    "i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max", "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil",
+    "i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max", "count_distinct", "sum_distinct", "avg_distinct", "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil",
     "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
     "bool", "Bytes", "Uuid", "Json",
 ];
@@ -189,6 +189,42 @@ struct Row {
     selected_only: Vec<String>,
     /// The query's database.
     db: String,
+    /// Values proven non-NULL here (by `.is_some()` / `.is_null()` tests in an enclosing `&&`,
+    /// `||`, `if` or an earlier `.where`): reading one gives `T`, not `T?`.
+    nonnull: Vec<TExpr>,
+}
+
+/// Collects the values that are non-NULL whenever `e` has the value `truth`. Only bare columns and
+/// parameters are collected. SQL's three-valued logic agrees: when such a value is NULL, the test
+/// alone decides `AND` (false) or `OR` (true), and a CASE branch runs only when its condition is true.
+pub(super) fn nonnull_facts(e: &TExpr, truth: bool, out: &mut Vec<TExpr>) {
+    match &e.kind {
+        TKind::IsNull { expr, negated } if *negated == truth => {
+            let x = expr.unguarded();
+            if matches!(x.kind, TKind::Column { .. } | TKind::Param { .. }) {
+                out.push(x.clone());
+            }
+        }
+        TKind::Binary { op: BinOp::And, lhs, rhs } if truth => {
+            nonnull_facts(lhs, true, out);
+            nonnull_facts(rhs, true, out);
+        }
+        TKind::Binary { op: BinOp::Or, lhs, rhs } if !truth => {
+            nonnull_facts(lhs, false, out);
+            nonnull_facts(rhs, false, out);
+        }
+        TKind::Unary { op: UnOp::Not, expr } => nonnull_facts(expr, !truth, out),
+        _ => {}
+    }
+}
+
+impl Row {
+    /// This row with the facts of `cond` having the value `truth` added.
+    pub(super) fn knowing(&self, cond: &TExpr, truth: bool) -> Row {
+        let mut r = self.clone();
+        nonnull_facts(cond, truth, &mut r.nonnull);
+        r
+    }
 }
 
 /// Where the output column `name` of `row.selected` is written.

@@ -222,17 +222,33 @@ fn natural_name(e: &Expr) -> Option<(String, Span)> {
 }
 
 /// The first column reference in `e` that is neither a grouping key nor inside an aggregate.
-fn ungrouped(e: &TExpr, keys: &[TExpr]) -> Option<Span> {
+fn ungrouped(e: &TExpr, keys: &[TExpr], covered: &[String]) -> Option<Span> {
     // a guard checks the value, it does not change which value it is
     if keys.iter().any(|k| k.unguarded().same(e.unguarded())) || matches!(e.kind, TKind::Agg { .. }) {
         return None;
     }
-    if let TKind::Column { .. } = e.kind {
-        return Some(e.span.clone());
+    if let TKind::Column { table, .. } = &e.kind {
+        return (!covered.contains(table)).then(|| e.span.clone());
     }
     // a correlated subquery sees the grouped row too: its references to the outer tables must be
     // grouping keys (inner tables have their own aliases, so they never match the outer ones)
-    e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys))
+    e.children().into_iter().chain(subquery_outer_refs(e)).find_map(|c| ungrouped(c, keys, covered))
+}
+
+/// Sources whose whole row is fixed by the grouping keys: every column of a unique key without
+/// NULLs (such as the primary key) is a key, so each group holds one row of that source. On the
+/// optional side of an outer join the row may also be all NULL, which is fixed as well.
+fn group_cover(q: &QState, keys: &[TExpr]) -> Vec<String> {
+    let is_key = |alias: &str, col: &str| keys.iter().any(|k| matches!(&k.unguarded().kind, TKind::Column { table, name } if table == alias && name == col));
+    q.sources
+        .iter()
+        .filter(|s| {
+            s.table.unique_keys.iter().any(|u| {
+                !u.is_empty() && u.iter().all(|c| s.table.column(c).is_some_and(|c| !c.ty.nullable) && is_key(&s.alias, c))
+            })
+        })
+        .map(|s| s.alias.clone())
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -329,7 +345,12 @@ fn select_aliases(s: &Select) -> Vec<String> {
 
 impl<'p> Checker<'p, '_> {
     pub(super) fn row_of(&self, q: &QState, agg: AggCtx) -> Row {
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone() }
+        // the rows a `.where` keeps satisfy its condition
+        let mut nonnull = Vec::new();
+        for w in &q.wheres {
+            nonnull_facts(w, true, &mut nonnull);
+        }
+        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone(), nonnull }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.
@@ -741,7 +762,7 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let keys = q.group.as_ref().map(|g| g.0.clone()).unwrap_or_default();
-        if let Some(s) = ungrouped(&p, &keys) {
+        if let Some(s) = ungrouped(&p, &keys, &group_cover(q, &keys)) {
             self.not_grouped(s, "after `.group_by(...)`, a `.where(...)` filters groups");
             return false;
         }
@@ -943,8 +964,9 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         if let Some((gkeys, _)) = &q.group {
+            let covered = group_cover(q, gkeys);
             for k in &keys {
-                if let Some(s) = ungrouped(&k.expr, gkeys) {
+                if let Some(s) = ungrouped(&k.expr, gkeys, &covered) {
                     self.not_grouped(s, "after `.group_by(...)`, ordering keys must be grouped or aggregated");
                     return false;
                 }
@@ -1957,8 +1979,9 @@ impl<'p> Checker<'p, '_> {
         if q.group.is_some() || q.select_has_agg() {
             let keys = q.group.as_ref().map(|g| g.0.clone()).unwrap_or_default();
             let why = if q.group.is_some() { "after `.group_by(...)` each output row is a group" } else { "a query that aggregates without `.group_by(...)` returns a single row" };
+            let covered = group_cover(&q, &keys);
             for c in &cols {
-                if let Some(s) = ungrouped(&c.expr, &keys) {
+                if let Some(s) = ungrouped(&c.expr, &keys, &covered) {
                     self.not_grouped(s, why);
                     return None;
                 }
