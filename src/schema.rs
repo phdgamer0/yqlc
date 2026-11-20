@@ -74,6 +74,8 @@ pub struct Table {
     pub conflict_clause: bool,
     /// `Db.values([...])`: a table of constants written in the query, read whole by design.
     pub constant: bool,
+    /// A table-valued function (`Db.table_info(name)` is `pragma_table_info(name)`): its arguments.
+    pub fn_args: Option<Vec<crate::ir::TExpr>>,
 }
 
 /// A trigger, as far as the compiler needs it: its name (trigger names share the database's
@@ -507,7 +509,7 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             }
         }
         let triggers = triggers_of(conn, &name)?;
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, constant: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers, checks, conflict_clause });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, constant: false, fn_args: None, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers, checks, conflict_clause });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();

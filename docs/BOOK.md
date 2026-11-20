@@ -3298,6 +3298,15 @@ To see what the database holds, read SQLite's catalog: `Music.sqlite_schema` (an
 Music.sqlite_schema.where(.type == "trigger").select(.name, .tbl_name as on_table).order_by(.name)!;
 ```
 
+`Music.table_info(name)` lists the columns of a table or view, one row each (`cid`, `name`, `type`,
+`notnull`, `dflt_value`, `pk`). The name can come from another query, so this counts the columns
+of every view:
+
+```yql
+Music.sqlite_schema.where(.type == "view")
+    .select(s => (s.name, Music.table_info(s.name).all_rows().select(count() as n) as columns))!;
+```
+
 ### 15.4 Removing rows and tables
 
 ```yql

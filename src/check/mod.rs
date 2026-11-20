@@ -1334,7 +1334,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             let cols = e.select.cols.iter().map(|c| OutCol { expr: texpr(TKind::Column { table: n.clone(), name: c.name.clone() }, c.expr.ty.clone(), name.span.clone()), name: c.name.clone() }).collect();
             let select = Select {
                 compound: Vec::new(),
-                from: From { table: n.clone(), alias: n.clone(), keys: Vec::new(), collations: Vec::new() },
+                from: From { table: n.clone(), alias: n.clone(), keys: Vec::new(), collations: Vec::new(), args: None },
                 joins: Vec::new(),
                 distinct: false,
                 cols,
@@ -1560,6 +1560,46 @@ impl<'p, 'l> Checker<'p, 'l> {
         key
     }
 
+    /// `Db.table_info(name)`: the columns of a table or view, one row each (SQLite's
+    /// `pragma_table_info`). The name is any `String`, also a column of an enclosing query.
+    fn table_info(&mut self, db: String, args: &'p [Arg], span: Span, row: Option<&Row>) -> Option<Val> {
+        let [a] = args else {
+            self.emit(Diagnostic::error("E0308", "`.table_info(...)` takes the name of a table").primary(span, "expected one argument").help("e.g. `Db.table_info(\"Track\")`"));
+            return None;
+        };
+        if !self.no_as(&Ident { name: "table_info".into(), span: span.clone() }, args) {
+            return None;
+        }
+        let t = self.scalar(&a.expr, row)?;
+        if t.ty.is_error() {
+            return None;
+        }
+        if !t.ty.base.is_str() {
+            self.emit(Diagnostic::error("E0301", format!("`.table_info(...)` takes the name of a table, found `{}`", t.ty)).primary(t.span.clone(), "not a string"));
+            return None;
+        }
+        if !self.not_null(&t, "as a table name") {
+            return None;
+        }
+        let col = |n: &str, base: Base, nullable: bool| crate::schema::Column { name: n.to_string(), ty: Ty { base, nullable }, collation: "BINARY".to_string(), format_checked: true, length_checked: true, type_checked: true, ..Default::default() };
+        let table = Table {
+            name: "table_info".to_string(),
+            sql_name: Some("pragma_table_info".to_string()),
+            columns: vec![
+                col("cid", Base::I64, false),
+                col("name", Base::Str(None), false),
+                col("type", Base::Str(None), false),
+                col("notnull", Base::Bool, false),
+                col("dflt_value", Base::Str(None), true),
+                col("pk", Base::I64, false),
+            ],
+            is_view: true,
+            fn_args: Some(vec![t]),
+            ..Default::default()
+        };
+        Some(Val::Table { db, table: Rc::new(table), span })
+    }
+
     /// `Db.values([{ a: 1, b: "x" }, …])`: a constant table. It becomes a CTE
     /// (`WITH "values"("a", "b") AS (VALUES (1, 'x'), …)`), queried like a `let`.
     fn values_table(&mut self, db: String, args: &'p [Arg], span: Span) -> Option<Val> {
@@ -1642,7 +1682,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let cols = names.iter().zip(&rows[0]).map(|((n, _), e)| OutCol { name: n.clone(), expr: e.clone() }).collect();
         let sel = Select {
             compound: Vec::new(),
-            from: From { table: String::new(), alias: String::new(), keys: Vec::new(), collations: Vec::new() },
+            from: From { table: String::new(), alias: String::new(), keys: Vec::new(), collations: Vec::new(), args: None },
             joins: Vec::new(),
             distinct: false,
             cols,
@@ -1780,7 +1820,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         let shape = Select {
             compound: Vec::new(),
-            from: From { table: String::new(), alias: String::new(), keys: Vec::new(), collations: Vec::new() },
+            from: From { table: String::new(), alias: String::new(), keys: Vec::new(), collations: Vec::new(), args: None },
             joins: Vec::new(),
             distinct: false,
             cols,
@@ -2309,6 +2349,10 @@ impl<'p, 'l> Checker<'p, 'l> {
                         self.emit(Diagnostic::error("E0206", format!("a row has no method `{}`", name.name)).primary(name.span.clone(), "unknown method").help("pick a column first, e.g. `t.Name`"));
                         Val::Error
                     }
+                    Val::Db(db) if name.name == "table_info" && self.is_sqlite(&db) => match self.table_info(db, args, call_span.clone(), row) {
+                        Some(v) => v,
+                        None => Val::Error,
+                    },
                     Val::Db(db) if name.name == "values" => match self.values_table(db, args, call_span.clone()) {
                         Some(v) => v,
                         None => Val::Error,

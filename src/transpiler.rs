@@ -761,7 +761,11 @@ fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
 }
 
 fn source(f: &From) -> String {
-    if f.alias == f.table { quote_ident(&f.table) } else { format!("{} AS {}", quote_ident(&f.table), quote_ident(&f.alias)) }
+    let name = match &f.args {
+        Some(args) => format!("{}({})", quote_ident(&f.table), args.iter().map(expr).collect::<Vec<_>>().join(", ")),
+        None => quote_ident(&f.table),
+    };
+    if f.alias == f.table && f.args.is_none() { name } else { format!("{name} AS {}", quote_ident(&f.alias)) }
 }
 
 fn conjunction(preds: &[TExpr]) -> String {

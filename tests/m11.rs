@@ -293,4 +293,10 @@ fn read_the_catalog() {
     let r = rows("M.sqlite_schema.where(.type == \"table\" && .name == \"Album\").select(.tbl_name)!;");
     assert_eq!(r, vec![vec![Value::Text("Album".into())]]);
     assert_eq!(codes("M.sqlite_schema.where(.name == \"x\").delete()!;"), vec!["E0336"]);
+    // the columns of a table, also for each row of an enclosing query
+    assert_eq!(rows("M.table_info(\"Genre\").all_rows().select(.name, .notnull, .pk).order_by(.cid)!;"), vec![vec![Value::Text("GenreId".into()), int(1), int(1)], vec![Value::Text("Name".into()), int(0), int(0)]]);
+    let r = rows("M.sqlite_schema.where(.type == \"table\" && .name.starts_with(\"Med\")).select(s => (s.name, M.table_info(s.name).all_rows().select(count() as n) as columns))!;");
+    assert_eq!(r, vec![vec![Value::Text("MediaType".into()), int(2)]]);
+    assert_eq!(codes("M.table_info(3).all_rows().select(.name)!;"), vec!["E0301"]);
+    assert_eq!(codes("M.table_info(\"Genre\").select(.name)!;"), vec!["E0304"]);
 }

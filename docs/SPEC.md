@@ -1902,7 +1902,10 @@ Keyword case applies to SQLite's keywords only, never to quoted names, strings o
   indexes are).
 - **SQLite's catalog**: `Db.sqlite_schema` and `Db.sqlite_temp_schema` are read-only tables with the
   columns `type`, `name`, `tbl_name` (`String`), `rootpage` (`i64?`) and `sql` (`String?`). Writing
-  them is E0336. Table-valued functions such as `pragma_table_info(name)` are not supported yet.
+  them is E0336. `Db.table_info(name)` is SQLite's `pragma_table_info(name)`: one row per column of
+  the table or view `name` (a non-NULL `String`, which may be a column of an enclosing query), with
+  `cid` (`i64`), `name`, `type` (`String`), `notnull` (`bool`), `dflt_value` (`String?`) and `pk`
+  (`i64`). It is read-only and needs `.all_rows()` or a filter like any table.
 - **`@strict`** after the columns of `create table` makes a STRICT table, whose column types SQLite
   enforces itself. A column is declared with a STRICT type: `INTEGER` (`i64`, `bool`; `INT` for an
   `i64` primary key without `@auto`, which is not the rowid alias), `REAL` (`f64`), `TEXT` (strings,

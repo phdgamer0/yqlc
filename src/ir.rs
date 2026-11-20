@@ -311,6 +311,8 @@ pub struct From {
     pub keys: Vec<(Vec<String>, bool)>,
     /// The table's columns with a collation other than BINARY.
     pub collations: Vec<(String, String)>,
+    /// A table-valued function's arguments (`pragma_table_info(name)`).
+    pub args: Option<Vec<TExpr>>,
 }
 
 impl From {
@@ -601,8 +603,12 @@ impl Select {
     /// Mutable access to the expressions of this select itself (not of its compound parts).
     pub fn own_exprs_mut(&mut self) -> Vec<&mut TExpr> {
         let mut v: Vec<&mut TExpr> = Vec::new();
+        v.extend(self.from.args.iter_mut().flatten());
         v.extend(self.cols.iter_mut().map(|c| &mut c.expr));
-        v.extend(self.joins.iter_mut().filter_map(|j| j.on.as_mut()));
+        for j in &mut self.joins {
+            v.extend(j.source.args.iter_mut().flatten());
+            v.extend(j.on.iter_mut());
+        }
         v.extend(self.wheres.iter_mut());
         v.extend(self.group_by.iter_mut());
         v.extend(self.having.iter_mut());
@@ -615,8 +621,12 @@ impl Select {
     /// Mutable access to every expression of this select and its compound parts.
     pub fn exprs_mut(&mut self) -> Vec<&mut TExpr> {
         let mut v: Vec<&mut TExpr> = Vec::new();
+        v.extend(self.from.args.iter_mut().flatten());
         v.extend(self.cols.iter_mut().map(|c| &mut c.expr));
-        v.extend(self.joins.iter_mut().filter_map(|j| j.on.as_mut()));
+        for j in &mut self.joins {
+            v.extend(j.source.args.iter_mut().flatten());
+            v.extend(j.on.iter_mut());
+        }
         v.extend(self.wheres.iter_mut());
         v.extend(self.group_by.iter_mut());
         v.extend(self.having.iter_mut());
@@ -661,6 +671,8 @@ impl Select {
     /// Every expression of this select and its compound parts (not of nested subqueries).
     pub fn exprs(&self) -> Vec<&TExpr> {
         let mut v: Vec<&TExpr> = Vec::new();
+        v.extend(self.from.args.iter().flatten());
+        v.extend(self.joins.iter().flat_map(|j| j.source.args.iter().flatten()));
         v.extend(self.cols.iter().map(|c| &c.expr));
         v.extend(self.joins.iter().filter_map(|j| j.on.as_ref()));
         v.extend(self.wheres.iter());
