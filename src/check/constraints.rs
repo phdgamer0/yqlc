@@ -333,13 +333,15 @@ impl<'p> Checker<'p, '_> {
             TKind::Func { func: Func::Extract(_), .. } => (0, 9999),
             // dates are in the years 0000-9999
             TKind::Func { func: Func::DiffDays, .. } => (-3_660_000, 3_660_000),
+            TKind::Func { func: Func::DiffSeconds, .. } => (-316_224_000_000, 316_224_000_000),
             TKind::Func { func: Func::Abs, args } => {
                 let m = magnitude(self.int_range(&args[0], row).unwrap_or(ty));
                 (0, m)
             }
             TKind::Func { func: Func::Greatest | Func::Least, args } => args.iter().map(|a| self.int_range(a, row).unwrap_or(ty)).reduce(union).unwrap_or(ty),
             // a group has at least one row
-            TKind::Agg { func: AggFunc::Count, arg: None } if row.is_some_and(|r| r.agg == AggCtx::Grouped) => (1, i128::from(i64::MAX)),
+            // (and so has every value that is never NULL)
+            TKind::Agg { func: AggFunc::Count | AggFunc::CountDistinct, arg } if row.is_some_and(|r| r.agg == AggCtx::Grouped) && arg.as_ref().is_none_or(|a| !a.ty.nullable) => (1, i128::from(i64::MAX)),
             TKind::Agg { func: AggFunc::Count | AggFunc::CountDistinct, .. } => (0, i128::from(i64::MAX)),
             TKind::Agg { func: AggFunc::Min | AggFunc::Max, arg: Some(a) } => self.int_range(a, row).unwrap_or(ty),
             TKind::Cast { expr, .. } if expr.ty.base == Base::Bool => (0, 1),

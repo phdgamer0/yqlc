@@ -388,7 +388,7 @@ impl<'p> Checker<'p, '_> {
         let call = name.span.start..sp.end;
         let want: &[Base] = match m {
             "year" | "month" | "day" => &[Base::Date, Base::DateTime],
-            "hour" | "minute" | "second" => &[Base::Time, Base::DateTime],
+            "hour" | "minute" | "second" | "diff_seconds" => &[Base::Time, Base::DateTime],
             _ => &[Base::Date, Base::DateTime],
         };
         if m == "date" && t.ty.base == Base::Date {
@@ -408,7 +408,7 @@ impl<'p> Checker<'p, '_> {
         if !self.not_null(&t, &format!("with `.{m}()`")) {
             return None;
         }
-        if m == "diff_days" {
+        if m == "diff_days" || m == "diff_seconds" {
             if !self.arg_count(name, args, 1, &call) {
                 return None;
             }
@@ -418,17 +418,18 @@ impl<'p> Checker<'p, '_> {
             }
             if o.ty.base != t.ty.base {
                 self.emit(
-                    Diagnostic::error("E0301", format!("`.diff_days()` needs two values of the same type, found `{}` and `{}`", t.ty.base, o.ty))
+                    Diagnostic::error("E0301", format!("`.{m}()` needs two values of the same type, found `{}` and `{}`", t.ty.base, o.ty))
                         .primary(o.span.clone(), format!("this is `{}`", o.ty))
                         .secondary(t.span.clone(), format!("this is `{}`", t.ty))
                         .help(format!("convert one side with `{}(...)`", t.ty.base)),
                 );
                 return None;
             }
-            if !self.not_null(&o, "in `.diff_days()`") {
+            if !self.not_null(&o, &format!("in `.{m}()`")) {
                 return None;
             }
-            return Some(texpr(TKind::Func { func: Func::DiffDays, args: vec![t, o] }, Ty::new(Base::I64), sp));
+            let func = if m == "diff_days" { Func::DiffDays } else { Func::DiffSeconds };
+            return Some(texpr(TKind::Func { func, args: vec![t, o] }, Ty::new(Base::I64), sp));
         }
         if !self.arg_count(name, args, 0, &call) {
             return None;

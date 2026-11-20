@@ -256,6 +256,8 @@ pub enum ExprKind {
     Record(Vec<(Ident, Expr)>),
     /// `if c { a } else if d { b } else { e }`: `branches` are the (condition, value) pairs.
     If { branches: Vec<(Expr, Expr)>, otherwise: Box<Expr> },
+    /// `if c { stmt!; … } else { … }` in a trigger body: statements that run when `c` is true
+    TriggerIf { cond: Box<Expr>, then: Vec<(Expr, Span)>, otherwise: Vec<(Expr, Span)> },
     /// `match x { 1 => a, 2 => b, _ => c }`
     Match { scrutinee: Box<Expr>, arms: Vec<(Pattern, Expr)> },
     Paren(Box<Expr>),

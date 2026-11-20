@@ -14,6 +14,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `.update(r => { … })`: update values whose subqueries read the row being updated.
 - `i64(text)`, `f64(text)`, `Decimal(text)`: text to number, NULL for text that is not a number.
 - `#allow(...)` before a statement inside a trigger body or `tx` block.
+- `.on_conflict(...).update((old, new) => { … })`: upserts that read the row that was to be inserted.
+- `.rename("New")` renames a table; `.add_index(..., name: "idx")` names an index.
+- `a.diff_seconds(b)` for `DateTime` and `Time`.
+- `if … { … } else { … }` and `skip()!;` in trigger bodies; the `.when(...)` condition narrows the body.
+- `x.map(v => …)` on nullable values.
+- `Db.sqlite_schema` and `Db.sqlite_temp_schema`: SQLite's catalog as read-only tables.
 
 ### Changed
 

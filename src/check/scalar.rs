@@ -4,11 +4,8 @@ use super::*;
 impl<'p> Checker<'p, '_> {
     /// Checks an expression that must be a scalar value. Returns None after reporting an error.
     pub(super) fn scalar(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
-        let mut t = self.scalar_unnarrowed(e, row)?;
-        if t.ty.nullable && let Some(r) = row && r.nonnull.iter().any(|n| n.same(t.unguarded())) {
-            t.ty.nullable = false;
-        }
-        Some(t)
+        let t = self.scalar_unnarrowed(e, row)?;
+        Some(self.narrow(t, row))
     }
 
     fn scalar_unnarrowed(&mut self, e: &'p Expr, row: Option<&Row>) -> Option<TExpr> {
@@ -78,6 +75,7 @@ impl<'p> Checker<'p, '_> {
             | ExprKind::Paren(_)
             | ExprKind::CreateTable(_)
             | ExprKind::CreateTrigger(_)
+            | ExprKind::TriggerIf { .. }
             | ExprKind::AddColumn { .. }
             | ExprKind::Error => match self.expr(e, row) {
                 Val::Scalar(t) => Some(t),
@@ -1190,7 +1188,7 @@ impl<'p> Checker<'p, '_> {
             AggFunc::Count => {
                 // a NOT NULL column of an outer join's optional side is NULL exactly when the row
                 // has no match: counting it counts the matches, which is what it is written for
-                let counts_matches = matches!(&a.kind, TKind::Column { table, name: col }
+                let counts_matches = matches!(&a.unguarded().kind, TKind::Column { table, name: col }
                     if row.sources.iter().any(|s| s.alias == *table && s.nullable && s.table.column(col).is_some_and(|c| !c.ty.nullable)));
                 // `count_distinct` counts different values, and NULL is not one
                 if a.ty.nullable && func == AggFunc::Count && !counts_matches {
@@ -1288,7 +1286,52 @@ impl<'p> Checker<'p, '_> {
             }
         };
         match m {
-            "year" | "month" | "day" | "hour" | "minute" | "second" | "date" | "diff_days" => self.date_method(t, name, args, sp, row),
+            "year" | "month" | "day" | "hour" | "minute" | "second" | "date" | "diff_days" | "diff_seconds" => self.date_method(t, name, args, sp, row),
+            "map" => {
+                // `x.map(v => f(v))`: NULL when `x` is, else `f(x)`: `CASE WHEN x IS NOT NULL THEN f(x) END`
+                if !self.arg_count(name, args, 1, &call) || !self.no_as(name, args) {
+                    return None;
+                }
+                let ExprKind::Lambda { params, body } = &args[0].expr.kind else {
+                    self.emit(Diagnostic::error("E0312", "`.map(...)` takes a lambda").primary(args[0].expr.span.clone(), "expected e.g. `v => v + 1`"));
+                    return None;
+                };
+                let [p] = params.as_slice() else {
+                    self.emit(Diagnostic::error("E0329", "the lambda of `.map(...)` takes one parameter").primary(args[0].expr.span.clone(), "the value, e.g. `v => v + 1`"));
+                    return None;
+                };
+                if !t.ty.nullable {
+                    self.emit(
+                        Diagnostic::lint(Lint::UselessNullCheck, format!("`.map(...)` on a value that is never NULL (`{}`)", t.ty))
+                            .primary(t.span.clone(), "this can never be NULL")
+                            .help("compute with the value directly"),
+                    );
+                }
+                self.check_shadow(p);
+                let mut inner = t.clone();
+                inner.ty.nullable = false;
+                let saved = self.locals.insert(p.name.clone(), Local { kind: LocalKind::Value(inner), span: p.span.clone(), used: Cell::new(false) });
+                let v = self.scalar(body, row);
+                let used = self.locals.get(&p.name).is_some_and(|l| l.used.get());
+                match saved {
+                    Some(l) => {
+                        self.locals.insert(p.name.clone(), l);
+                    }
+                    None => {
+                        self.locals.remove(&p.name);
+                    }
+                }
+                let v = v?;
+                if v.ty.is_error() {
+                    return None;
+                }
+                if !used {
+                    self.emit(Diagnostic::lint(Lint::UnusedParam, format!("`{}` is never used", p.name)).primary(p.span.clone(), "the value is not used").help("use `if x.is_some() { … } else { null }` for a value that does not depend on it"));
+                }
+                let ty = Ty { base: v.ty.base.clone(), nullable: true };
+                let test = texpr(TKind::IsNull { expr: Box::new(t), negated: true }, Ty::bool(), sp.clone());
+                Some(texpr(TKind::Case { scrutinee: None, whens: vec![(test, v)], otherwise: None }, ty, sp))
+            }
             "is" | "is_not" => {
                 if !self.arg_count(name, args, 1, &call) || !self.no_as(name, args) {
                     return None;

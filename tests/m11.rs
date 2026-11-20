@@ -204,3 +204,93 @@ fn lint_attributes_inside_bodies() {
     assert_eq!(codes("let trigger t = M.Genre.after_insert().run(new => {\n    #allow(unindexed_filter, \"a test\");\n    M.Genre.where(.GenreId == new.GenreId).update({ Name: \"x\" })!;\n})!;"), vec!["E0703"]);
     assert!(codes("M.tx {\n    #allow(useless_default, \"a test\")\n    M.Genre.where(.GenreId == 1).update({ Name: \"x\" ?? \"y\" })!;\n}").is_empty());
 }
+
+#[test]
+fn upsert_reads_the_incoming_row() {
+    let r = rows(
+        "M.Genre.insert({ GenreId: 1, Name: \"Rock2\" }).on_conflict(.GenreId).update((old, new) => { Name: ((old.Name ?? \"\") ++ \"+\" ++ (new.Name ?? \"\")).truncate(120) })!;\n\
+         M.Genre.where(.GenreId == 1).select(.Name)!;",
+    );
+    assert_eq!(r, vec![vec![Value::Text("Rock+Rock2".into())]]);
+    // one parameter: the existing row
+    assert!(codes("M.Genre.insert({ GenreId: 1, Name: \"x\" }).on_conflict(.GenreId).update(old => { Name: ((old.Name ?? \"\") ++ \"!\").truncate(120) })!;").is_empty());
+    // with two rows, a bare column is ambiguous
+    assert_eq!(codes("M.Genre.insert({ GenreId: 1, Name: \"x\" }).on_conflict(.GenreId).update((old, new) => { Name: .Name })!;"), vec!["E0323"]);
+}
+
+#[test]
+fn rename_a_table() {
+    let r = rows("M.Genre.rename(\"Genres\")!;\nM.Track.where(.TrackId == 1).join(M.Genres).select(.Genres.Name)!;");
+    assert_eq!(r, vec![vec![Value::Text("Rock".into())]]);
+    assert_eq!(codes("M.Genre.rename(\"Genres\")!;\nM.Genre.where(.GenreId == 1).select(.Name)!;"), vec!["E0201"]);
+    assert_eq!(codes("M.Genre.rename(\"album\")!;"), vec!["E0346"]);
+    assert_eq!(codes("M.Genre.rename(\"sqlite_x\")!;"), vec!["E0347"]);
+    // a `let` that read the old table is stale
+    assert_eq!(codes("let g = M.Genre.where(.GenreId < 3).select(.Name);\nM.Genre.rename(\"Genres\")!;\ng.all_rows().select(.Name)!;"), vec!["E0350"]);
+}
+
+#[test]
+fn name_an_index() {
+    let db = fresh_db();
+    let (c, src) = comp(&db, "M.Track.add_index(.Name, name: \"track_by_name\")!;");
+    assert!(c.diags.iter().all(|d| d.severity == Severity::Info), "{}", yqlc::render_human(&c, "t.yql", &src, false, false));
+    assert!(c.outputs[0].sql.contains("CREATE INDEX \"track_by_name\" ON \"Track\""), "{}", c.outputs[0].sql);
+    let _ = std::fs::remove_file(db);
+    assert_eq!(codes("M.Track.add_index(.Name, name: \"IFK_TrackAlbumId\")!;"), vec!["E0346"]);
+    assert_eq!(codes("M.Track.add_index(.Name, name: \"1x\")!;"), vec!["E0347"]);
+    assert_eq!(codes("M.Track.add_index(.Name, unique: \"x\")!;"), vec!["E0308"]);
+}
+
+#[test]
+fn seconds_between() {
+    let r = rows("M.Invoice.where(.InvoiceId == 1).select(.InvoiceDate.diff_seconds(.InvoiceDate - hours(1)) as s, (.InvoiceDate - minutes(1)).diff_seconds(.InvoiceDate) as t)!;");
+    assert_eq!(r, vec![vec![int(3600), int(-60)]]);
+    assert_eq!(codes("M.Invoice.where(.InvoiceId == 1).select(date\"2024-01-01\".diff_seconds(date\"2024-01-02\") as s)!;"), vec!["E0316"]);
+}
+
+#[test]
+fn trigger_branches_and_skip() {
+    let t = "M.create table Log { id: i64 @pk @auto, msg: String }!;\n\
+             let trigger g = M.Genre.before_insert().run(new => {\n\
+                 if new.Name.is_null() {\n        skip()!;\n    } else if new.Name.len() > 10 {\n        M.Log.insert({ msg: \"long \" ++ new.Name })!;\n    } else {\n        M.Log.insert({ msg: \"short \" ++ new.Name })!;\n    }\n})!;\n\
+             M.Genre.insert({ GenreId: 100, Name: \"Polka\" })!;\n\
+             M.Genre.insert({ GenreId: 101, Name: \"Psychedelic Polka\" })!;\n\
+             M.Genre.insert({ GenreId: 102, Name: null })!;\n";
+    assert_eq!(rows(&format!("{t}M.Log.all_rows().select(.msg).order_by(.id)!;")), vec![vec![Value::Text("short Polka".into())], vec![Value::Text("long Psychedelic Polka".into())]]);
+    assert_eq!(rows(&format!("{t}M.Genre.where(.GenreId > 99).select(.GenreId).order_by(.GenreId)!;")), vec![vec![int(100)], vec![int(101)]]);
+    // an insert with ON CONFLICT in a branch keeps its own values, whatever text they hold
+    let t2 = "M.create table Log { id: i64 @pk, msg: String }!;\n\
+              let trigger g = M.Genre.after_insert().run(new => {\n    if new.Name.is_some() {\n        M.Log.insert({ id: 1, msg: \"x ON CONFLICT (\" }).on_conflict(.id).update({ msg: \"dup\" })!;\n    }\n})!;\n\
+              M.Genre.insert({ GenreId: 100, Name: \"A\" })!;\nM.Genre.insert({ GenreId: 101, Name: \"B\" })!;\n";
+    assert_eq!(rows(&format!("{t2}M.Log.all_rows().select(.msg)!;")), vec![vec![Value::Text("dup".into())]]);
+    // `skip()` only before the write
+    assert_eq!(codes("let trigger g = M.Genre.after_insert().run(new => { skip()!; })!;"), vec!["E0358"]);
+    // an `if` reads only the trigger's rows
+    assert_eq!(codes("let trigger g = M.Genre.before_insert().run(new => { if M.Genre.where(.GenreId == 1).exists() { skip()!; } })!;"), vec!["E0358"]);
+    // the `when` condition narrows the body
+    assert!(codes("M.create table Log { id: i64 @pk @auto, msg: String }!;\nlet trigger g = M.Genre.after_insert().when(new => new.Name.is_some()).run(new => { M.Log.insert({ msg: new.Name })!; })!;").is_empty());
+}
+
+#[test]
+fn map_a_nullable_value() {
+    let r = rows("M.Track.where(.TrackId < 3).select(.Composer.map(c => c.len() * 2) as n).order_by(.TrackId)!;");
+    let plain = rows("M.Track.where(.TrackId < 3).select(.Composer).order_by(.TrackId)!;");
+    for (a, b) in r.iter().zip(&plain) {
+        match &b[0] {
+            Value::Null => assert_eq!(a[0], Value::Null),
+            Value::Text(s) => assert_eq!(a[0], int(2 * s.chars().count() as i64)),
+            v => panic!("{v:?}"),
+        }
+    }
+    // NULL stays NULL even where the body would not give NULL
+    assert_eq!(rows("M.Track.where(.Composer.is_null()).order_by(.TrackId).limit(1).select(.Composer.map(c => if c.len() > 3 { 1 } else { 2 }) as n)!;"), vec![vec![Value::Null]]);
+    assert_eq!(codes("M.Track.where(.TrackId < 3).select(.Name.map(c => c.len()) as n)!;"), vec!["useless_null_check"]);
+    assert_eq!(codes("M.Track.where(.TrackId < 3).select(.Composer.map(c => 1) as n)!;"), vec!["unused_param"]);
+}
+
+#[test]
+fn read_the_catalog() {
+    let r = rows("M.sqlite_schema.where(.type == \"table\" && .name == \"Album\").select(.tbl_name)!;");
+    assert_eq!(r, vec![vec![Value::Text("Album".into())]]);
+    assert_eq!(codes("M.sqlite_schema.where(.name == \"x\").delete()!;"), vec!["E0336"]);
+}

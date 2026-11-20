@@ -41,6 +41,8 @@ pub enum Func {
     TimeOf,
     /// `a.diff_days(b)`
     DiffDays,
+    /// `a.diff_seconds(b)`
+    DiffSeconds,
     /// `x ± interval`: args `[x, n]`
     DateAdd { unit: Unit, sub: bool },
     Ceil,
@@ -454,6 +456,8 @@ pub enum Ddl {
     CreateTable(TableSpec),
     AddColumn { table: String, col: ColumnSpec },
     RenameColumn { table: String, from: String, to: String },
+    /// `.rename("New")`: `ALTER TABLE … RENAME TO …`
+    RenameTable { table: String, to: String },
     DropColumn { table: String, column: String },
     AddIndex { table: String, name: String, cols: Vec<String> },
     Drop { table: String },
@@ -485,10 +489,12 @@ pub struct TriggerSpec {
 /// A statement of a trigger's body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TriggerStmt {
-    /// An insert, update or delete.
-    Write(Box<StmtKind>),
+    /// An insert, update or delete, run only when `cond` (from enclosing `if`s) is true.
+    Write(Box<StmtKind>, Option<TExpr>),
     /// `fail("message")`: the write that fired the trigger fails with `yqlc: message`.
-    Fail(String),
+    Fail(String, Option<TExpr>),
+    /// `skip()`: the row is not written, and the rest of the trigger does not run (`RAISE(IGNORE)`).
+    Skip(Option<TExpr>),
 }
 
 impl Ddl {
@@ -499,7 +505,7 @@ impl Ddl {
             Ddl::CreateView { name, .. } => name,
             Ddl::CreateTrigger(t) => &t.table,
             Ddl::DropTrigger { table, .. } => table,
-            Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } | Ddl::DropView { name: table } => table,
+            Ddl::AddColumn { table, .. } | Ddl::RenameColumn { table, .. } | Ddl::RenameTable { table, .. } | Ddl::DropColumn { table, .. } | Ddl::AddIndex { table, .. } | Ddl::Drop { table } | Ddl::Truncate { table } | Ddl::DropView { name: table } => table,
         }
     }
 }
@@ -710,8 +716,12 @@ impl StmtKind {
             StmtKind::Ddl(Ddl::CreateTrigger(t)) => {
                 let mut v: Vec<&mut TExpr> = t.when.iter_mut().collect();
                 for s in &mut t.body {
-                    if let TriggerStmt::Write(k) = s {
-                        v.extend(k.exprs_mut());
+                    match s {
+                        TriggerStmt::Write(k, c) => {
+                            v.extend(k.exprs_mut());
+                            v.extend(c.iter_mut());
+                        }
+                        TriggerStmt::Fail(_, c) | TriggerStmt::Skip(c) => v.extend(c.iter_mut()),
                     }
                 }
                 v

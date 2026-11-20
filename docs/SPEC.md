@@ -909,6 +909,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
   accept `T?`. `x.is(y)` is SQL `x IS y` (equality where NULL equals NULL) and `x.is_not(y)` is
   `x IS NOT y`; both are `bool`, never NULL, need operands of the same kind, and `x.is(null)` is
   E0302 (use `.is_null()`). Between values that are never NULL they raise `useless_null_check`.
+- **`x.map(v => f(v))`** on a nullable `x`: NULL when `x` is NULL, else `f(x)`, as
+  `CASE WHEN x IS NOT NULL THEN f(x) END` (`T?` of `f`'s type). Inside, `v` is `x` as a `T`. On a value
+  that is never NULL it raises `useless_null_check`; a `v` the body does not use raises `unused_param`.
 - **Narrowing**: a bare column or parameter tested for NULL is `T` (not `T?`) where the test
   guarantees it is not NULL: on the right of `x.is_some() && …` and of `x.is_null() || …`, in the
   branch of `if x.is_some()` (and in the `else` of `if x.is_null()`, and in later branches after
@@ -1071,7 +1074,9 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - After a write only `.returning(...)` may follow (and for inserts `.on_conflict(...)` then `.update({...})` /
   `.ignore()`). `.returning` is like `.select` without aggregates, and is emitted unqualified.
 - `.on_conflict(cols)` must name exactly a primary key or a non-partial unique index/constraint (E0335).
-  The upsert `.update` sees the existing row through `.Col`. `INSERT … SELECT … ON CONFLICT` gets a
+  The upsert `.update` sees the existing row through `.Col`, or through the parameter of
+  `.update(old => { … })`; `.update((old, new) => { … })` also names the row that was to be inserted
+  (SQLite's `excluded`). With two rows a bare `.Col` is ambiguous (E0323). `INSERT … SELECT … ON CONFLICT` gets a
   `WHERE 1` when the select has no filter (SQLite's parser needs it).
 - Lints: `update_pk` (warn), `plaintext_secret` (deny; a string literal or parameter written to a column
   whose name contains password/passwd/pwd/secret/token/api_key/apikey), and `delete_without_returning_in_tx` (warn).
@@ -1213,9 +1218,16 @@ These rules were not spelled out above and were fixed while implementing the SQL
   column needs a NULL default.
 - **`.rename_column(.Old, "New")`**: the new name is a string literal shaped like an identifier.
   The model renames the column in indexes, keys and every foreign key that points at it.
+- **`.rename("New")`** renames a table (`ALTER TABLE … RENAME TO …`). The name is a string literal
+  shaped like an identifier, not starting with `sqlite_` (E0347), and not a table or view of the
+  database in any letter case (E0346). Foreign keys that point at the table follow it, as SQLite
+  rewrites them; the old name is then unknown (E0201, with the rename as a note), and `let`s and views
+  that read the table are stale (E0350).
 - **`.drop_column(.Col)`** is E0348 for a key column, a unique, indexed or foreign-key column, a column
   other tables refer to, and a table's only column. **`.add_index(.A, …)`** and `@index(A, …)` create
   `Table_A_…_idx`, or `…_idx_2`, `_3` … when the name is taken (index and table names share one namespace).
+  `.add_index(.A, name: "by_a")` gives the index a name instead: a string literal shaped like an
+  identifier, not starting with `sqlite_` (E0347), and not taken (E0346). Other named arguments are E0308.
 - **STRICT tables** only take `INTEGER`, `REAL`, `TEXT` and `BLOB` columns from `.add_column(...)`:
   `i64`, `f64`, `String` and `Bytes` (E0347 otherwise). `String<0>` columns are E0347.
 - **`.drop()` and `.truncate()`** need `.all_rows()` (E0304) and cannot be filtered (E0332).
@@ -1272,6 +1284,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
   does not enforce the format); comments, string literals and quoted names are ignored.
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
   truncated toward zero, as `i64` (computed on Unix seconds, or milliseconds for `DateTime`, so it is exact).
+  `a.diff_seconds(b)` needs two `DateTime`s or two `Time`s and returns the whole seconds from `b`
+  to `a`, truncated toward zero, as `i64` (computed on milliseconds).
 - Conversions: `Date(x)` from `DateTime` (`date(x)`), `DateTime(x)` from `Date` (midnight), `Time(x)`
   from `DateTime`. From a `String` they parse with SQLite's date functions and the result is
   **nullable** (`Date?`), because text SQLite cannot read becomes NULL. SQLite's parser is lenient: an
@@ -1695,6 +1709,16 @@ name.drop()!;
 - **`fail("message")!;`** as a statement makes the write that fired the trigger fail with
   `yqlc: message` (`SELECT RAISE(ABORT, …)`). The message is a string literal. A fn of the file
   named `fail` takes the name instead.
+- **`skip()!;`** keeps the row from being written and ends the trigger (`SELECT RAISE(IGNORE)`).
+  Only in `before_` and `instead_of_` triggers (E0358): an `after_` trigger runs once the row is
+  written. A fn named `skip` takes the name instead.
+- **`if c { stmt!; … } else if d { … } else { … }`** in a body runs statements conditionally. SQLite
+  has no IF in triggers, so each statement of a branch gets the branch's condition: a write in its
+  WHERE (an insert reads its rows through `SELECT … WHERE c`), `fail` and `skip` as
+  `SELECT RAISE(…) WHERE c`; an `else` branch gets `NOT COALESCE(c, FALSE)`. Since every statement
+  tests the condition again, it may read only the trigger's rows and constants: a query in it is
+  E0358. Tests in `c` narrow the rows' values in its branches (§16), and the `.when(...)` condition
+  narrows the whole body.
 - **Where.** At the top level of the script or in `Db.tx { … }`; never in an exported fn (E0349).
 - Triggers run for each affected row. SQLite does not run triggers recursively by default.
 
@@ -1876,3 +1900,8 @@ Keyword case applies to SQLite's keywords only, never to quoted names, strings o
 - **`unindexed_filter`** is not raised when no condition of the filter reads only one table (a
   comparison between the columns of two joined tables is checked on each joined row whatever the
   indexes are).
+- **SQLite's catalog**: `Db.sqlite_schema` and `Db.sqlite_temp_schema` are read-only tables with the
+  columns `type`, `name`, `tbl_name` (`String`), `rootpage` (`i64?`) and `sql` (`String?`). Writing
+  them is E0336. Table-valued functions such as `pragma_table_info(name)` are not supported yet.
+- **STRICT tables** cannot be created by YQL: their columns may only be `INTEGER`, `REAL`, `TEXT`,
+  `BLOB` or `ANY`, so a `Date`, `Uuid` or `Decimal` column would read back as another type.
