@@ -174,6 +174,7 @@ fn pair_token(s: &[char], i: usize, first: char) -> Option<(usize, &'static str,
 }
 
 struct Lexer<'a> {
+    src: &'a str,
     s: Vec<char>,
     offs: Vec<usize>,
     i: usize,
@@ -183,6 +184,11 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
+    /// The source text from char index `from` to the current position.
+    fn text(&self, from: usize) -> &str {
+        &self.src[self.offs[from]..self.offs[self.i]]
+    }
+
     fn peek(&self, k: usize) -> Option<char> {
         self.s.get(self.i + k).copied()
     }
@@ -325,7 +331,7 @@ pub fn tokenize_str(src: &str) -> Lexed {
     for ch in &s {
         offs.push(offs[offs.len() - 1] + ch.len_utf8());
     }
-    let mut lx = Lexer { s, offs, i: 0, l: 1, c: 1, out: &mut out };
+    let mut lx = Lexer { src, s, offs, i: 0, l: 1, c: 1, out: &mut out };
     while lx.i < lx.s.len() {
         let ch = lx.s[lx.i];
         let start = (lx.i, lx.l, lx.c);
@@ -344,11 +350,11 @@ pub fn tokenize_str(src: &str) -> Lexed {
             }
         }
         else if ch.is_alphabetic() || ch == '_' {
-            let mut word = String::new();
+            let from = lx.i;
             while lx.i < lx.s.len() && (lx.s[lx.i].is_alphanumeric() || lx.s[lx.i] == '_') {
-                word.push(lx.s[lx.i]);
                 lx.bump();
             }
+            let word = lx.text(from).to_string();
             let prefixed = string_prefix(&word).filter(|_| matches!(lx.peek(0), Some('"') | Some('\'')));
             if let Some(tt) = prefixed {
                 if let Some(body) = lx.string_body() {
@@ -361,19 +367,17 @@ pub fn tokenize_str(src: &str) -> Lexed {
             }
         }
         else if ch.is_ascii_digit() {
-            let mut word = String::new();
+            let from = lx.i;
             while lx.i < lx.s.len() && lx.s[lx.i].is_ascii_digit() {
-                word.push(lx.s[lx.i]);
                 lx.bump();
             }
             if lx.peek(0) == Some('.') && lx.peek(1).is_some_and(|c| c.is_ascii_digit()) {
-                word.push('.');
                 lx.bump();
                 while lx.i < lx.s.len() && lx.s[lx.i].is_ascii_digit() {
-                    word.push(lx.s[lx.i]);
                     lx.bump();
                 }
             }
+            let mut word = lx.text(from).to_string();
             if lx.peek(0).is_some_and(|c| c.is_alphanumeric() || c == '_') {
                 let suf_i = lx.i;
                 let mut suffix = String::new();
