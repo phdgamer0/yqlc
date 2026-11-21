@@ -761,7 +761,11 @@ fn str_match(kind: StrMatch, x: &TExpr, pat: &TExpr) -> String {
 }
 
 fn source(f: &From) -> String {
-    if f.alias == f.table { quote_ident(&f.table) } else { format!("{} AS {}", quote_ident(&f.table), quote_ident(&f.alias)) }
+    let name = match &f.args {
+        Some(args) => format!("{}({})", quote_ident(&f.table), args.iter().map(expr).collect::<Vec<_>>().join(", ")),
+        None => quote_ident(&f.table),
+    };
+    if f.alias == f.table && f.args.is_none() { name } else { format!("{name} AS {}", quote_ident(&f.alias)) }
 }
 
 fn conjunction(preds: &[TExpr]) -> String {
@@ -972,8 +976,15 @@ fn quoted_list(cols: &[String]) -> String {
 /// table's key is this one column (then an `i64` key is `BIGINT`, so it is not a rowid alias).
 pub fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
     let q = quote_ident(&c.name);
-    let decl = crate::types::sqlite_decl(&c.ty.base, c.auto, c.pk && single_pk).unwrap_or_default();
-    let mut out = format!("{q} {decl}");
+    let mut out = if c.strict {
+        let decl = crate::types::sqlite_strict_decl(&c.ty.base, c.auto, c.pk && single_pk).unwrap_or_default();
+        // the YQL type, where the declared one would read back as another (SQLite keeps comments)
+        let note = if crate::types::strict_needs_type_comment(&c.ty.base) { format!(" /* yqlc: {} */", c.ty.base) } else { String::new() };
+        format!("{q} {decl}{note}")
+    }
+    else {
+        format!("{q} {}", crate::types::sqlite_decl(&c.ty.base, c.auto, c.pk && single_pk).unwrap_or_default())
+    };
     if c.auto {
         // the rowid alias: never NULL, filled in on insert
         out.push_str(" PRIMARY KEY");
@@ -1002,6 +1013,8 @@ pub fn column_sql(c: &ColumnSpec, pk_here: bool, single_pk: bool) -> String {
     // always an integer)
     let storage: &[&str] = match &c.ty.base {
         _ if c.auto => &[],
+        // a STRICT table checks the storage class itself (an ANY column, for Decimal, does not)
+        b if c.strict && *b != Base::Decimal => &[],
         // only text equals a listed text, so the list is the whole check
         Base::Enum(_) => &[],
         Base::I64 => &["integer"],
@@ -1099,7 +1112,7 @@ fn ddl(d: &Ddl) -> String {
             }
             lines.extend(t.uniques.iter().map(|u| format!("UNIQUE ({})", quoted_list(u))));
             lines.extend(t.checks.iter().map(table_check_sql));
-            let mut out = format!("CREATE TABLE {} (\n  {}\n);", quote_ident(&t.name), lines.join(",\n  "));
+            let mut out = format!("CREATE TABLE {} (\n  {}\n){};", quote_ident(&t.name), lines.join(",\n  "), if t.strict { " STRICT" } else { "" });
             for (name, cols) in &t.indexes {
                 let _ = write!(out, "\n{}", create_index(name, &t.name, cols));
             }

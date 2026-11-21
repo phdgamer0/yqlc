@@ -74,6 +74,8 @@ pub struct Table {
     pub conflict_clause: bool,
     /// `Db.values([...])`: a table of constants written in the query, read whole by design.
     pub constant: bool,
+    /// A table-valued function (`Db.table_info(name)` is `pragma_table_info(name)`): its arguments.
+    pub fn_args: Option<Vec<crate::ir::TExpr>>,
 }
 
 /// A trigger, as far as the compiler needs it: its name (trigger names share the database's
@@ -489,6 +491,9 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
         if !is_view {
             let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1", [&name], |r| r.get(0)).unwrap_or(None);
             if let Some(sql) = sql {
+                if strict {
+                    strict_types(&mut columns, &sql);
+                }
                 mark_format_checks(&mut columns, &sql);
                 mark_type_checks(&mut columns, &sql, strict);
                 for c in columns.iter_mut() {
@@ -504,7 +509,7 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
             }
         }
         let triggers = triggers_of(conn, &name)?;
-        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, constant: false, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers, checks, conflict_clause });
+        tables.push(Table { name, columns, fks, indexes, unique_keys, is_view, is_cte: false, constant: false, fn_args: None, index_names, strict, view_reads: Vec::new(), has_collate, temp_view: false, sql_name: None, triggers, checks, conflict_clause });
     }
     normalize_references(&mut tables);
     let names: Vec<String> = tables.iter().map(|t| t.name.clone()).collect();
@@ -608,6 +613,51 @@ fn view_types(sql: &str) -> Option<std::collections::HashMap<String, Ty>> {
     Some(v.as_object()?.iter().filter_map(|(k, t)| Some((k.clone(), Ty::parse(t.as_str()?)?))).collect())
 }
 
+/// The YQL types that `create table … @strict` wrote next to columns whose STRICT type alone would
+/// read back as another type: `"d" TEXT /* yqlc: Date */`. Only a comment directly after a
+/// column's quoted name and declared type counts, and only if the type fits the declared one.
+fn strict_types(columns: &mut [Column], sql: &str) {
+    const OPEN: &str = "/* yqlc: ";
+    let mut from = 0;
+    while let Some(i) = sql[from..].find(OPEN).map(|i| i + from) {
+        let Some(len) = sql[i + OPEN.len()..].find(" */") else { return };
+        let ty = &sql[i + OPEN.len()..i + OPEN.len() + len];
+        from = i + OPEN.len() + len;
+        // before it: `"name" DECL `
+        let before = sql[..i].trim_end();
+        let Some(decl_at) = before.rfind(' ') else { continue };
+        let decl = &before[decl_at + 1..];
+        let named = before[..decl_at].trim_end();
+        let Some(name) = quoted_name_before(named) else { continue };
+        let Some(t) = Ty::parse(ty) else { continue };
+        let fits = crate::types::sqlite_strict_decl(&t.base, false, false).is_some_and(|d| d.eq_ignore_ascii_case(decl)) || (decl.eq_ignore_ascii_case("INT") && matches!(t.base, Base::I64 | Base::Bool));
+        if let Some(c) = columns.iter_mut().find(|c| c.name == name)
+            && fits
+            && crate::types::strict_needs_type_comment(&t.base)
+        {
+            c.ty.base = t.base;
+        }
+    }
+}
+
+/// The identifier quoted with `"…"` at the end of `s` (a `""` inside it is one `"`).
+fn quoted_name_before(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.last() != Some(&b'"') {
+        return None;
+    }
+    let mut i = b.len() - 1;
+    loop {
+        // the previous quote: either the opening one, or half of a `""`
+        let q = s[..i].rfind('"')?;
+        if q > 0 && b[q - 1] == b'"' {
+            i = q - 1;
+            continue;
+        }
+        return Some(s[q + 1..b.len() - 1].replace("\"\"", "\""));
+    }
+}
+
 /// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
 /// YQL type says. The checks are the ones `create table` writes, e.g.
 /// `CHECK (typeof(c) IN ('integer', 'null'))`.
@@ -636,8 +686,8 @@ fn mark_type_checks(columns: &mut [Column], sql: &str, strict: bool) {
                 Base::Str(Some(_)) => c.length_checked && (strict_is("TEXT") || typeof_is(&["text"])),
                 Base::Str(None) => no_nul && (strict_is("TEXT") || typeof_is(&["text"])),
                 Base::Date | Base::Time | Base::DateTime => c.format_checked,
-                Base::Uuid => no_nul && at_code(&format!("check({n}glob'{}')", crate::transpiler::UUID_GLOB)) && typeof_is(&["text"]),
-                Base::Json => no_nul && at_code(&format!("check(json_valid({n}))")) && typeof_is(&["text"]),
+                Base::Uuid => no_nul && at_code(&format!("check({n}glob'{}')", crate::transpiler::UUID_GLOB)) && (strict_is("TEXT") || typeof_is(&["text"])),
+                Base::Json => no_nul && at_code(&format!("check(json_valid({n}))")) && (strict_is("TEXT") || typeof_is(&["text"])),
                 Base::Bytes => strict_is("BLOB") || typeof_is(&["blob"]),
                 _ => false,
             };

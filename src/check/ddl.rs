@@ -8,7 +8,7 @@ use super::*;
 use crate::schema::{Column, ForeignKey};
 
 const COLUMN_ATTRS: &[&str] = &["pk", "auto", "unique", "ref", "on_delete", "on_update", "check"];
-const TABLE_ATTRS: &[&str] = &["pk", "unique", "index", "check"];
+const TABLE_ATTRS: &[&str] = &["pk", "unique", "index", "check", "strict"];
 const FK_ACTIONS: &[&str] = &["cascade", "restrict", "set_null", "set_default", "no_action"];
 
 /// A name the tokenizer reads as one identifier, so `.Name` can refer to it.
@@ -123,6 +123,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             }
         }
         // table attributes
+        let mut strict = false;
         let mut pk: Vec<String> = Vec::new();
         let mut uniques: Vec<Vec<String>> = Vec::new();
         let mut indexes: Vec<(String, Vec<String>)> = Vec::new();
@@ -139,12 +140,20 @@ impl<'p, 'l> Checker<'p, 'l> {
                 else if let Some(s) = did_you_mean(n, TABLE_ATTRS.iter().copied()) {
                     d = d.suggest(format!("did you mean `@{s}`?"), a.name.span.clone(), s, Applicability::MaybeIncorrect);
                 }
-                self.emit(d.note("table attributes are `@pk(a, b)`, `@unique(a, b)`, `@index(a, b)` and `@check(cond)`"));
+                self.emit(d.note("table attributes are `@pk(a, b)`, `@unique(a, b)`, `@index(a, b)`, `@check(cond)` and `@strict`"));
                 ok = false;
                 continue;
             }
             // checks need every column: below
             if n == "check" {
+                continue;
+            }
+            if n == "strict" {
+                if !a.args.is_empty() {
+                    self.emit(Diagnostic::error("E0347", "`@strict` takes no arguments").primary(a.span.clone(), "remove the arguments"));
+                    ok = false;
+                }
+                strict = true;
                 continue;
             }
             let names: Vec<&ColumnDef> = ct.columns.iter().collect();
@@ -245,7 +254,12 @@ impl<'p, 'l> Checker<'p, 'l> {
             return None;
         }
         let pk = if pk_attr.is_some() { pk } else { Vec::new() };
-        let spec = TableSpec { name: name.clone(), columns: specs, pk, uniques, indexes, checks: table_checks };
+        if strict {
+            for c in &mut specs {
+                c.strict = true;
+            }
+        }
+        let spec = TableSpec { name: name.clone(), columns: specs, pk, uniques, indexes, checks: table_checks, strict };
         // a default that a check of the table rejects
         let model = self.table_from_specs(name, &spec.columns, &spec.pk, &spec.uniques, &spec.indexes, &spec.checks);
         for (c, def) in spec.columns.iter().zip(&ct.columns) {
@@ -379,7 +393,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         if ty.base == Base::F64 {
             self.lint_float_money(&def.name.name, def.name.span.clone(), "the column holds", Some(def.ty.span.clone()));
         }
-        let mut spec = ColumnSpec { name: def.name.name.clone(), ty: ty.clone(), pk: false, auto: false, unique: false, default: None, refs: None, checks: Vec::new() };
+        let mut spec = ColumnSpec { name: def.name.name.clone(), ty: ty.clone(), pk: false, auto: false, unique: false, default: None, refs: None, checks: Vec::new(), strict: false };
         let mut seen: Vec<&str> = Vec::new();
         for a in &def.attrs {
             let n = a.name.name.as_str();
@@ -694,7 +708,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             .iter()
             .map(|c| {
                 let is_pk = pk_cols.contains(&c.name);
-                let decl = crate::types::sqlite_decl(&c.ty.base, c.auto, is_pk && single).unwrap_or_default();
+                let decl = if c.strict { crate::types::sqlite_strict_decl(&c.ty.base, c.auto, is_pk && single).unwrap_or_default().to_string() } else { crate::types::sqlite_decl(&c.ty.base, c.auto, is_pk && single).unwrap_or_default() };
                 Column { name: c.name.clone(), ty: c.ty.clone(), decl, pk: is_pk, has_default: c.default.is_some(), generated: false, rowid_alias: c.auto, format_checked: is_date(&c.ty.base), length_checked: matches!(c.ty.base, Base::Str(Some(_))), type_checked: true, collation: "BINARY".into(), range: None }
             })
             .collect();
@@ -734,7 +748,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // a view's values are checked by its own SQL, unless the file trusts its data
         let checked = !self.trusts_types();
         let new_table = match ddl {
-            Ddl::CreateTable(t) => Some(self.table_from_specs(&t.name, &t.columns, &t.pk, &t.uniques, &t.indexes, &t.checks)),
+            Ddl::CreateTable(t) => Some(Table { strict: t.strict, ..self.table_from_specs(&t.name, &t.columns, &t.pk, &t.uniques, &t.indexes, &t.checks) }),
             Ddl::CreateView { name, select, .. } => Some(Table {
                 name: name.clone(),
                 columns: select
@@ -776,7 +790,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 tables.insert(name.clone(), Rc::new(new_table.expect("built above")));
             }
             Ddl::AddColumn { table, col } => edit(tables, table, &mut |t| {
-                let decl = crate::types::sqlite_decl(&col.ty.base, false, false).unwrap_or_default();
+                let decl = if col.strict { crate::types::sqlite_strict_decl(&col.ty.base, false, false).unwrap_or_default().to_string() } else { crate::types::sqlite_decl(&col.ty.base, false, false).unwrap_or_default() };
                 t.columns.push(Column { name: col.name.clone(), ty: col.ty.clone(), decl, pk: false, has_default: col.default.is_some(), generated: false, rowid_alias: false, format_checked: is_date(&col.ty.base), length_checked: matches!(col.ty.base, Base::Str(Some(_))), type_checked: true, collation: "BINARY".into(), range: None });
                 if let Some(r) = &col.refs {
                     t.fks.push(foreign_key(&col.name)(r));
@@ -868,8 +882,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let t = &q.sources[0].table;
-        // a view can be dropped (it holds no rows of its own)
-        if t.is_view && !(m == "drop" && !t.is_cte) {
+        // a view can be dropped (it holds no rows of its own); SQLite's catalog cannot
+        let catalog = t.fn_args.is_some() || t.name.to_ascii_lowercase().starts_with("sqlite_");
+        if t.is_view && (catalog || !(m == "drop" && !t.is_cte)) {
             let what = if t.is_cte { "a `let`" } else { "a view" };
             self.emit(Diagnostic::error("E0336", format!("`.{m}()` changes a table, and `{}` is {what}", t.name)).primary(call.clone(), "not a table").note("schema changes apply to tables of the database"));
             return false;
@@ -930,15 +945,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             return false;
         }
         let Some(mut spec) = self.column_spec(&q.db, col, true) else { return false };
-        let decl = crate::types::sqlite_decl(&spec.ty.base, false, false).unwrap_or_default();
-        if table.strict && !matches!(decl.as_str(), "INTEGER" | "REAL" | "TEXT" | "BLOB") {
-            self.emit(
-                Diagnostic::error("E0347", format!("`{}` is a STRICT table, which only has INTEGER, REAL, TEXT, BLOB and ANY columns", table.name))
-                    .primary(col.ty.span.clone(), format!("`{}` would be declared `{decl}`", spec.ty))
-                    .help("use `i64`, `f64`, `String` or `Bytes`"),
-            );
-            return false;
-        }
+        // a STRICT table's column gets a STRICT type, and its YQL type in a comment
+        spec.strict = table.strict;
         // the existing rows get the default: it must pass the column's checks
         let mut cols = table.columns.clone();
         cols.push(Column { name: spec.name.clone(), ty: spec.ty.clone(), collation: "BINARY".into(), ..Default::default() });

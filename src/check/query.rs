@@ -2144,5 +2144,5 @@ fn ir_from(s: &Source) -> From {
         .map(|k| (k.clone(), k.iter().all(|c| t.column(c).is_some_and(|c| !c.ty.nullable))))
         .collect();
     let collations = t.columns.iter().filter(|c| c.collation != "BINARY").map(|c| (c.name.clone(), c.collation.clone())).collect();
-    From { table: t.sql_name.clone().unwrap_or_else(|| t.name.clone()), alias: s.alias.clone(), keys, collations }
+    From { table: t.sql_name.clone().unwrap_or_else(|| t.name.clone()), alias: s.alias.clone(), keys, collations, args: t.fn_args.clone() }
 }

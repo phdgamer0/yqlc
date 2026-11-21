@@ -3211,6 +3211,12 @@ Music.create table Genre { id: i64 @pk @auto }!;
 | `@pk(a, b)` | the table | a primary key of several columns |
 | `@unique(a, b)` | the table | a unique combination of columns |
 | `@index(a, b)` | the table | an index, named `Table_a_b_idx` |
+| `@strict` | the table | a STRICT table: SQLite itself checks every column's type |
+
+`@strict` makes SQLite refuse a value of the wrong type in any column, for every program that
+writes the table, not only yours. YQL declares each column with one of the few types a STRICT table
+allows and writes the YQL type next to it where that is not enough (`"day" TEXT /* yqlc: Date */`),
+so the table reads back with the same types.
 
 A table has one primary key, and its columns cannot be nullable. `@auto` makes the column
 SQLite's `INTEGER PRIMARY KEY`, which is the fastest key there is. After the newest row is
@@ -3290,6 +3296,15 @@ To see what the database holds, read SQLite's catalog: `Music.sqlite_schema` (an
 
 ```yql
 Music.sqlite_schema.where(.type == "trigger").select(.name, .tbl_name as on_table).order_by(.name)!;
+```
+
+`Music.table_info(name)` lists the columns of a table or view, one row each (`cid`, `name`, `type`,
+`notnull`, `dflt_value`, `pk`). The name can come from another query, so this counts the columns
+of every view:
+
+```yql
+Music.sqlite_schema.where(.type == "view")
+    .select(s => (s.name, Music.table_info(s.name).all_rows().select(count() as n) as columns))!;
 ```
 
 ### 15.4 Removing rows and tables

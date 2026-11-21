@@ -293,4 +293,18 @@ fn read_the_catalog() {
     let r = rows("M.sqlite_schema.where(.type == \"table\" && .name == \"Album\").select(.tbl_name)!;");
     assert_eq!(r, vec![vec![Value::Text("Album".into())]]);
     assert_eq!(codes("M.sqlite_schema.where(.name == \"x\").delete()!;"), vec!["E0336"]);
+    // the columns of a table, also for each row of an enclosing query
+    assert_eq!(rows("M.table_info(\"Genre\").all_rows().select(.name, .notnull, .pk).order_by(.cid)!;"), vec![vec![Value::Text("GenreId".into()), int(1), int(1)], vec![Value::Text("Name".into()), int(0), int(0)]]);
+    let r = rows("M.sqlite_schema.where(.type == \"table\" && .name.starts_with(\"Med\")).select(s => (s.name, M.table_info(s.name).all_rows().select(count() as n) as columns))!;");
+    assert_eq!(r, vec![vec![Value::Text("MediaType".into()), int(2)]]);
+    assert_eq!(codes("M.table_info(3).all_rows().select(.name)!;"), vec!["E0301"]);
+    assert_eq!(codes("M.table_info(\"Genre\").select(.name)!;"), vec!["E0304"]);
+}
+
+#[test]
+fn table_info_stays_out_of_views_and_triggers() {
+    assert_eq!(codes("let view v = M.table_info(\"Genre\").all_rows().select(.name)!;"), vec!["E0349"]);
+    assert_eq!(codes("let trigger tr = M.MediaType.after_insert().when(new => M.table_info(\"Genre\").all_rows().exists()).run(new => { fail(\"x\")!; })!;"), vec!["E0349"]);
+    assert_eq!(codes("M.table_info(\"Genre\").all_rows().drop()!;"), vec!["E0336"]);
+    assert_eq!(codes("M.sqlite_schema.all_rows().drop()!;"), vec!["E0336"]);
 }
