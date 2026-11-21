@@ -5,8 +5,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-21
+
 ### Added
 
+- Release builds for Linux, macOS (Apple silicon and Intel) and Windows, and the VS Code extension, attached to each GitHub release.
 - NULL narrowing: after `x.is_some() &&`, `x.is_null() ||`, in `if x.is_some()` branches and after `.where(x.is_some())`, `x` is `T`.
 - `x.is(y)` / `x.is_not(y)`: comparisons where NULL equals NULL (`IS` / `IS NOT`).
 - `count_distinct(x)`, `sum_distinct(x)`, `avg_distinct(x)`.
@@ -31,6 +34,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `count_nullable` no longer fires on `count(col)` that counts the matches of an outer join.
 - `unindexed_filter` no longer fires on filters that only compare columns of two joined tables.
 - Names used in a failed statement are not reported as unused, and a failed `let view` causes no follow-on errors.
+- Faster compiles: schema introspection reuses its prepared queries, the manifest is indented in one pass, and large files compile in linear time (a typical file takes about a third of the work it did).
 
 ## [0.1.0]
 
@@ -63,5 +67,6 @@ The first release. The SQLite dialect is complete; PostgreSQL, MySQL and T-SQL a
 - `yqlc lsp`: diagnostics, quick fixes, completion, hovers with result types, row counts as inlay hints and formatting.
 - A VS Code extension and a Neovim plugin, with highlighting of `yql` code blocks in Markdown.
 
-[Unreleased]: https://github.com/phdgamer0/yqlc/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/phdgamer0/yqlc/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/phdgamer0/yqlc/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/phdgamer0/yqlc/releases/tag/v0.1.0

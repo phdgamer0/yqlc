@@ -2,7 +2,7 @@
   "name": "yql",
   "displayName": "YQL",
   "description": "Syntax highlighting (also in Markdown code blocks and the Markdown preview) and language server client for YQL, the typesafe query language compiled to SQL by yqlc.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "yqlc",
   "license": "BUSL-1.1",
   "repository": {

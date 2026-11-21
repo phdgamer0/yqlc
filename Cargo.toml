@@ -1,6 +1,6 @@
 [package]
 name = "yqlc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Compiler from YQL, a typesafe query language, to SQL"
 authors = ["Yazdan Samari"]
