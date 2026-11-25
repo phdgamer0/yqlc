@@ -7,6 +7,7 @@
 ## Contents
 
 - [Preface](#preface)
+- [0. Start Here: YQL for Beginners](#0-start-here-yql-for-beginners)
 - [1. Getting Started](#1-getting-started)
 - [2. A Tour of YQL](#2-a-tour-of-yql)
 - [3. Programs and Statements](#3-programs-and-statements)
@@ -32,6 +33,7 @@
 - [Appendix C. Error Codes](#appendix-c-error-codes)
 - [Appendix D. Lints](#appendix-d-lints)
 - [Appendix E. What Is Not Implemented Yet](#appendix-e-what-is-not-implemented-yet)
+- [Appendix F. Function and Method Reference](#appendix-f-function-and-method-reference)
 
 ---
 
@@ -60,11 +62,14 @@ Four principles shape the whole language:
 4. **The output is ordinary SQL.** There is no runtime and no driver. You can read every line yqlc
    produces.
 
-This book teaches YQL from the ground up. Chapters 1 and 2 get you running. Chapters 3 to 9 cover
+This book teaches YQL from the ground up. If you have never used a database, start with chapter 0:
+it explains tables, rows, types and NULL, and takes you from your first query to joins, grouping,
+writes and functions. Chapters 1 and 2 get you running. Chapters 3 to 9 cover
 the core language: statements, the safety rules, values, types, NULL, expressions and queries.
 Chapters 10 to 15 build on them with joins, grouping, reusable definitions, writes and schema
 changes. Chapters 16 to 18 are about the tool itself, and chapter 19 collects complete, realistic programs. The
-appendices are references to come back to.
+appendices are references to come back to; Appendix F lists every function and method with an
+example for each.
 
 Every example uses the *Chinook* sample database (a music store) in
 `test_db/Chinook_Sqlite.sqlite`, and every YQL example in this book is compiled by the test suite
@@ -89,7 +94,1020 @@ Every example uses the *Chinook* sample database (a music store) in
 
 ---
 
+## 0. Start Here: YQL for Beginners
+
+This chapter is for you if you have never used a database. It assumes no knowledge of SQL, and
+none of YQL. It builds up from "what is a table" to writing queries, joining tables, counting,
+changing data and writing functions that an application can call. Every other chapter of the book
+goes deeper into one piece of what you see here, and each section ends with a pointer to it.
+
+If you already know SQL, skip to chapter 1: YQL will feel familiar, and chapter 2 shows it side by
+side with the SQL it produces.
+
+- [0.1 What is a database?](#01-what-is-a-database)
+- [0.2 What is a query? What is SQL? Why YQL?](#02-what-is-a-query-what-is-sql-why-yql)
+- [0.3 Your first program](#03-your-first-program)
+- [0.4 Reading rows: `where` and `select`](#04-reading-rows-where-and-select)
+- [0.5 Putting rows in order, and taking a few](#05-putting-rows-in-order-and-taking-a-few)
+- [0.6 Missing values: NULL](#06-missing-values-null)
+- [0.7 Combining tables: joins](#07-combining-tables-joins)
+- [0.8 Counting and grouping](#08-counting-and-grouping)
+- [0.9 Changing data](#09-changing-data)
+- [0.10 Functions: queries your application can call](#010-functions-queries-your-application-can-call)
+- [0.11 Reading an error](#011-reading-an-error)
+- [0.12 Where to go next](#012-where-to-go-next)
+
+### 0.1 What is a database?
+
+A **database** is a program that stores information and answers questions about it. Your phone's
+contacts, a shop's orders and a music library are all stored this way. The information lives in
+**tables**.
+
+A table is a grid, like one sheet of a spreadsheet. Each **row** describes one thing, and each
+**column** describes one property that every row has. Here is a small part of the `Artist` table of
+the *Chinook* music store, the database this whole book uses:
+
+```text
+ArtistId  Name
+--------  -----------------
+       1  AC/DC
+       2  Accept
+       3  Aerosmith
+       4  Alanis Morissette
+```
+
+The table has two columns, `ArtistId` and `Name`, and these four rows (there are 275 in all). Row 1 says:
+"there is an artist with id 1, and it is called AC/DC".
+
+The `ArtistId` is the row's **key**. No two artists share it, so a key names exactly one row.
+Keys are how tables refer to each other. The `Album` table says which artist made each album by
+storing the artist's key in its `ArtistId` column:
+
+```text
+AlbumId  Title                                  ArtistId
+-------  -------------------------------------  --------
+      1  For Those About To Rock We Salute You         1
+      2  Balls to the Wall                             2
+      3  Restless and Wild                             2
+      4  Let There Be Rock                             1
+```
+
+Albums 1 and 4 belong to artist 1 (AC/DC). Albums 2 and 3 belong to artist 2 (Accept). Nothing
+is written twice: the name "Accept" is stored once, in `Artist`, and `Album` only points at it.
+A column that holds another table's key is called a **foreign key**.
+
+The most important table is `Track`, the songs. These are the columns we will use:
+
+```text
+TrackId  Name                                     AlbumId  GenreId  Milliseconds  UnitPrice
+-------  ---------------------------------------  -------  -------  ------------  ---------
+      1  For Those About To Rock (We Salute You)        1        1        343719       0.99
+      2  Balls to the Wall                              2        1        342562       0.99
+      3  Fast As a Shark                                3        1        230619       0.99
+```
+
+Chinook has 3503 tracks. The `AlbumId` of a track is a foreign key to `Album`, and the `GenreId` one to
+`Genre` (`Genre(GenreId, Name)` holds `1 Rock`, `2 Jazz`, `3 Metal`, …). `Track` has one more column, `Composer`,
+which is not filled in for every track:
+
+```text
+TrackId  Name                                   Composer
+-------  -------------------------------------  ----------------------------
+     62  Real Thing                             Jerry Cantrell, Layne Staley
+     63  Desafinado                             NULL
+     64  Garota De Ipanema                      NULL
+     65  Samba De Uma Nota Só (One Note Samba)  NULL
+```
+
+(The text `NULL` stands for an empty cell here. `sqlite3` shows it as blank space. The next
+paragraphs explain what it means.)
+
+Other tables you will meet: `Genre(GenreId, Name)`, `Customer(CustomerId, FirstName, LastName,
+Email, Country, …)` and `Invoice(InvoiceId, CustomerId, InvoiceDate, Total, …)`. An invoice belongs
+to a customer in the same way an album belongs to an artist.
+
+**Types.** Every column holds one *kind* of value, called its **type**. `Name` holds text,
+`Milliseconds` holds whole numbers, `UnitPrice` holds a price, `InvoiceDate` holds a date and
+time. The database knows the types, and YQL reads them from it. The ones you will see first:
+
+| YQL type | What it holds | Example |
+|---|---|---|
+| `i64` | a whole number | `343719` |
+| `f64` | a number with a fraction (approximate) | `2.5` |
+| `Decimal` | an exact decimal number, used for money | `0.99d` |
+| `String` | text | `"AC/DC"` |
+| `bool` | true or false | `true` |
+| `Date`, `DateTime` | a calendar date, a date with a time | `date"2021-01-01"` |
+
+(`i64` means "integer of 64 bits". You will not need to think about the bits.)
+
+**NULL.** A cell can also be **empty**: the database stores a special value, `NULL`, that means
+"there is no value here". Track 63, `Desafinado`, has no composer in the data. That is not the
+same as an empty text `""`, and not the same as `0`: it means "unknown or not applicable".
+A column may hold NULL only if it is declared that way. In YQL the type of such a column ends in a
+question mark: `Composer` is `String<220>?` (text of at most 220 characters, or NULL) and `Name`,
+which is always there, is `String<200>`. The
+question mark is the single most important symbol in the language, and §0.6 explains why.
+
+> **In the book:** types are chapter 6, NULL is chapter 7.
+
+### 0.2 What is a query? What is SQL? Why YQL?
+
+A **query** is a question you ask the database: "which tracks are longer than ten minutes?", "how
+many albums does each artist have?", "what is customer 5's email address?". A query is *not*
+a loop you write over the rows. You describe the rows you want, and the database finds them.
+
+Almost every database in the world understands one language for this, **SQL** (often pronounced
+"sequel"). A SQL query looks like English:
+
+```sql
+SELECT "Name", "Milliseconds" FROM "Track" WHERE "Milliseconds" > 5000000;
+```
+
+That says: from the `Track` table, keep the rows whose `Milliseconds` is more than five million,
+and show their `Name` and `Milliseconds`. The database runs it and returns a table of results:
+
+```text
+Name                     Milliseconds
+-----------------------  ------------
+Occupation / Precipice        5286953
+Through a Looking Glass       5088838
+```
+
+SQL is powerful, but the database checks very little *before* it runs. A misspelled column is
+caught when the query runs. Forgetting the `WHERE` in an `UPDATE` or `DELETE` is not caught at all:
+the database obediently changes or erases **every row**. Comparing with a missing value quietly
+drops rows. These mistakes usually show up when an application is already in use.
+
+**YQL** is a language that compiles to SQL. You write the query in YQL; the compiler, `yqlc`, checks
+it against your database's real tables and types, and only if everything is right does it write the
+SQL for you. The compiler runs **before** your program, which is why it is called an
+*ahead-of-time* compiler. The SQL you get is plain and readable; you give it to your database (or
+your application) the way you would any SQL.
+
+```text
+   your .yql file  ──►  yqlc (checks it)  ──►  .sql file  ──►  the database runs it
+                         │
+                         └─ a mistake? you get an error message, and no SQL is written
+```
+
+The same query in YQL looks like this:
+
+```yql
+Music.Track.where(.Milliseconds > 5000000).select(.Name, .Milliseconds)!;
+```
+
+Read it from left to right: take the table `Track` of the database `Music`, keep the rows where
+`Milliseconds` is more than 5000000, choose the columns `Name` and `Milliseconds`, and run it
+(`!`). If you misspell `Milliseconds`, or compare it with a text, or leave out the filter, `yqlc`
+tells you at once, and tells you how to fix it.
+
+> **In the book:** the philosophy is in the Preface, and chapter 2 is a quick tour.
+
+### 0.3 Your first program
+
+You need two things: the compiler and a database to read. The book's examples use Chinook, which
+is in the repository as `test_db/Chinook_Sqlite.sqlite`. It is a **SQLite** file. SQLite is the
+smallest database there is: the whole database is one file, with no server to install. You also
+need the `sqlite3` command-line tool to run the SQL (most systems have it; if yours does not, install
+the package named `sqlite3`).
+
+Build the compiler from the repository root (§1.1):
+
+```text
+$ cargo build --release
+$ ./target/release/yqlc --version
+```
+
+Make a file called `first.yql` in the repository root:
+
+```text
+#Music = sqlite("test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook dates are canonical");
+
+Music.Genre.all_rows().all_cols().limit(5)!;
+```
+
+Every program starts with a line that **names a database**. `#Music = sqlite("…")` says: from here
+on, `Music` means this SQLite file. The name is yours to choose. `yqlc` opens the file and reads the
+list of its tables and their types, which is what lets it check everything that follows. (The
+second line, `#allow(…)`, switches off a safety check that is useful for your own data and
+unnecessary for Chinook; §18.5 explains it. Put it in every file in this chapter.)
+
+Then comes the first **statement**: `Music.Genre` is the table, `.all_rows().all_cols()` says "all of the
+rows and all of the columns" (§0.4 explains why you have to say it), `.limit(5)` stops after five rows and
+the `!` runs it. Every statement ends with `;`.
+
+Compile it:
+
+```text
+$ ./target/release/yqlc -c first.yql -o first.sql
+$ cat first.sql
+-- Generated by yqlc 0.1.1 from first.yql. Do not edit.
+-- database: Music (sqlite)
+
+-- statement 1
+SELECT "Genre"."GenreId", "Genre"."Name" FROM "Genre" LIMIT 5;
+```
+
+Hand it to SQLite to run it:
+
+```text
+$ sqlite3 -header -column test_db/Chinook_Sqlite.sqlite < first.sql
+GenreId  Name
+-------  ------------------
+      1  Rock
+      2  Jazz
+      3  Metal
+      4  Alternative & Punk
+      5  Rock And Roll
+```
+
+That is the whole cycle: **write YQL, compile it to SQL, run the SQL**. (A real application would
+use a SQLite library to run the SQL instead of the `sqlite3` tool; §0.10 and §17.4 explain how an
+application gets queries from `yqlc`.)
+
+If the file has a mistake, `yqlc` prints a message and writes no SQL at all. Try changing `Genre`
+to `Genr`:
+
+```yql error=E0201
+Music.Genr.all_rows().all_cols()!;
+```
+
+```text
+error[E0201]: unknown table `Genr` in `Music`
+ --> app.yql:3:7
+  |
+3 | Music.Genr.all_rows().all_cols()!;
+  |       ^^^^ no such table
+  |
+  = help: did you mean `Genre`?
+  |
+3 | Music.Genre.all_rows().all_cols()!;
+  |       ~~~~~
+```
+
+(`yqlc explain E0201` prints a longer explanation of any error code.)
+
+> **In the book:** chapter 1 (installation, the command line) and §3.4 (database handles).
+
+### 0.4 Reading rows: `where` and `select`
+
+A query **starts from a table** and then refines it with **methods**, written with a dot, one after
+another. Each method takes the rows it receives and hands a changed set on to the next, like
+stations on an assembly line. The two you need most:
+
+- `.where(condition)` keeps only the rows for which the condition is true.
+- `.select(column, …)` chooses which columns to show.
+
+Inside these methods a leading dot means "the current row": `.Milliseconds` is the `Milliseconds`
+of the row being looked at. Conditions use the operators you know: `==` (equal, written
+with two equal signs), `!=`, `<`, `<=`, `>`, `>=`, and `&&` ("and") and `||` ("or").
+
+```yql
+Music.Album.where(.ArtistId == 1).all_cols()!;
+```
+
+```sql
+SELECT "Album"."AlbumId", "Album"."Title", "Album"."ArtistId" FROM "Album" WHERE "Album"."ArtistId" = 1;
+```
+
+```text
+AlbumId  Title                                  ArtistId
+-------  -------------------------------------  --------
+      1  For Those About To Rock We Salute You         1
+      4  Let There Be Rock                             1
+```
+
+Notice that there is no `.select(…)` here. Instead there is **`.all_cols()`**, which says "return every column". Now
+choose columns, and combine conditions:
+
+```yql
+Music.Track.where(.TrackId <= 3).select(.Name, .Milliseconds, .UnitPrice)!;
+Music.Track.where(.Milliseconds > 5000000 || .TrackId == 1).select(.TrackId, .Name)!;
+```
+
+```sql
+SELECT "Track"."Name", "Track"."Milliseconds", "Track"."UnitPrice" FROM "Track" WHERE "Track"."TrackId" <= 3;
+SELECT "Track"."TrackId", "Track"."Name" FROM "Track" WHERE ("Track"."Milliseconds" > 5000000) OR ("Track"."TrackId" = 1);
+```
+
+```text
+Name                                     Milliseconds  UnitPrice
+---------------------------------------  ------------  ---------
+For Those About To Rock (We Salute You)        343719       0.99
+Balls to the Wall                              342562       0.99
+Fast As a Shark                                230619       0.99
+
+TrackId  Name
+-------  ---------------------------------------
+      1  For Those About To Rock (We Salute You)
+   2820  Occupation / Precipice
+   3224  Through a Looking Glass
+```
+
+The pieces of the SQL carry the same words: `FROM` the table, `WHERE` the condition, and
+`SELECT` the columns. YQL simply writes them in the order you think of them. (The `"Track"."Name"`
+form is how yqlc always writes a column in SQL: the table, a dot, the column, so it never gets
+confused when several tables are involved.)
+
+You can compute new columns and give them a name with `as`:
+
+```yql
+Music.Track.where(.TrackId <= 3).select(.Name, .Milliseconds // 1000 as seconds)!;
+```
+
+`//` is whole-number division. The result has a column named `seconds`: 343, 342 and 230.
+
+**Two safety rules.** If you ask a question with no filter, you are asking for *everything*, and
+that is usually a mistake: a table with ten million rows would be read into memory. If you
+`select` nothing, you get *all the columns*, including ones you did not need. YQL makes you say so:
+
+- A query with no `where` must say **`.all_rows()`**, right after the table.
+- A query with no `.select(…)` must say **`.all_cols()`**.
+
+Forgetting either is an error, and the compiler tells you what to write:
+
+```yql error=E0305
+Music.Track.all_rows()!;
+```
+
+```text
+error[E0305]: a query without `.select(...)` needs `.all_cols()`
+ --> app.yql:3:1
+  |
+3 | Music.Track.all_rows()!;
+  | ^^^^^^^^^^^^^^^^^^^^^^ this returns every column of `Track`
+  |
+  = note: selecting all columns must be explicit
+  = help: if you really want every column, say so
+  |
+3 | Music.Track.all_rows().all_cols()!;
+  |                       +++++++++++
+  = help: or pick the columns you need
+  |
+3 | Music.Track.all_rows().select(.TrackId, .Name)!;
+  |                       ++++++++++++++++++++++++
+```
+
+(The `3` is the line number; the lines above it are the database and `#allow` lines of the file.)
+The markers also have to be true. Writing `.all_rows()` on a query that has a `where` is an error too, because
+the marker would say something that is not so:
+
+```yql error=E0306
+Music.Track.where(.TrackId == 1).all_rows().select(.Name)!;
+```
+
+```text
+error[E0306]: redundant `.all_rows()`
+ --> app.yql:3:33
+  |
+3 | Music.Track.where(.TrackId == 1).all_rows().select(.Name)!;
+  |                                 ^^^^^^^^^^^ `.all_rows()` is not needed
+  |            --------------------- the query is filtered here
+  |
+  = note: safety markers are only allowed where they acknowledge something; a redundant one is an error
+  = help: remove `.all_rows()`
+```
+
+Other common slips and what `yqlc` says about them:
+
+```yql error=E0202
+Music.Track.where(.Nme == "x").select(.Name)!;
+```
+
+```text
+error[E0202]: unknown column `Nme` on `Track`
+ --> app.yql:3:20
+  |
+3 | Music.Track.where(.Nme == "x").select(.Name)!;
+  |                    ^^^ no such column
+  |
+  = help: did you mean `Name`?
+```
+
+```yql error=E0301
+Music.Track.where(.Name == 5).select(.Name)!;
+```
+
+```text
+error[E0301]: mismatched types: `String<200>` == `i64`
+ --> app.yql:3:28
+  |
+3 | Music.Track.where(.Name == 5).select(.Name)!;
+  |                            ^ this is `i64`
+  |                   ----- this is `String<200>`
+  |
+  = note: YQL never converts types implicitly
+```
+
+The second is the heart of YQL: **types are exact**. A text is never a number, and an
+integer is not a price. SQL would run `Name = 5` happily and find nothing; YQL refuses. (`String<200>` is
+text of at most 200 characters, the declared length of `Name`.) A price column is a `Decimal`, so the literal must be one too:
+write `0.99d`, not `1`:
+
+```yql error=E0301
+Music.Track.where(.UnitPrice > 1).select(.Name).limit(3)!;
+```
+
+```yql
+Music.Track.where(.UnitPrice > 1d).select(.Name).limit(3)!;
+```
+
+And the last mistake every beginner makes: forgetting the `!`. A query is only a *description* of
+rows until you fire it. Without the `!`, the compiler says the query is never run (E0105):
+
+```yql error=E0105
+Music.Track.where(.TrackId == 1).select(.Name);
+```
+
+> **In the book:** §3.5 (firing), chapter 4 (markers), §8.1 and §8.4 (operators), §9.1 to §9.3 (the shape of a query, filtering, selecting).
+
+### 0.5 Putting rows in order, and taking a few
+
+A database does not promise any order for the rows it returns. If the order matters, ask for it
+with `.order_by(…)`. Add `.desc()` to a key to sort from largest to smallest:
+
+```yql
+Music.Track.where(.TrackId < 5).order_by(.Name).select(.TrackId, .Name)!;
+Music.Track.where(.TrackId < 5).order_by(.Name.desc()).select(.TrackId, .Name)!;
+```
+
+```sql
+SELECT "Track"."TrackId", "Track"."Name" FROM "Track" WHERE "Track"."TrackId" < 5 ORDER BY "Track"."Name";
+SELECT "Track"."TrackId", "Track"."Name" FROM "Track" WHERE "Track"."TrackId" < 5 ORDER BY "Track"."Name" DESC;
+```
+
+```text
+TrackId  Name                                     TrackId  Name
+-------  ---------------------------------------  -------  ---------------------------------------
+      2  Balls to the Wall                              4  Restless and Wild
+      3  Fast As a Shark                                1  For Those About To Rock (We Salute You)
+      1  For Those About To Rock (We Salute You)        3  Fast As a Shark
+      4  Restless and Wild                              2  Balls to the Wall
+```
+
+(The two result tables are shown side by side.) To get only the first few rows, add
+**`.limit(n)`**, and to skip some first, **`.offset(n)`**. Together they make *pages*: the "top 3
+longest tracks", then the next 3:
+
+```yql
+Music.Track.all_rows().order_by(.Milliseconds.desc()).limit(3).select(.Name, .Milliseconds)!;
+Music.Track.all_rows().order_by(.Milliseconds.desc()).limit(3).offset(3).select(.Name, .Milliseconds)!;
+```
+
+```sql
+SELECT "Track"."Name", "Track"."Milliseconds" FROM "Track" ORDER BY "Track"."Milliseconds" DESC LIMIT 3;
+SELECT "Track"."Name", "Track"."Milliseconds" FROM "Track" ORDER BY "Track"."Milliseconds" DESC LIMIT 3 OFFSET 3;
+```
+
+```text
+Name                         Milliseconds        Name                          Milliseconds
+---------------------------  ------------        ----------------------------  ------------
+Occupation / Precipice            5286953        The Man With Nine Lives            2956998
+Through a Looking Glass           5088838        Battlestar Galactica, Pt. 2        2956081
+Greetings from Earth, Pt. 1       2960293        Battlestar Galactica, Pt. 1        2952702
+```
+
+Two things to notice. `.limit(3)` does **not** count as a filter: you still need `.all_rows()`,
+because the database must look at every row to know which three are the longest. And
+`.first()` is `.limit(1)` for the case where you want one row, or none. Use it with a
+`where` that names a single row (a key):
+
+```yql
+Music.Track.where(.TrackId == 1).select(.Name).first()!;
+```
+
+> **In the book:** §9.4 (ordering), §9.5 (limits), §9.6 (distinct).
+
+### 0.6 Missing values: NULL
+
+Chinook's `Composer` column is `String?`: the question mark says "may be NULL". 977 of the 3503
+tracks have no composer. Why does YQL care so much?
+
+In SQL, NULL means "unknown", and a comparison with an unknown value is itself unknown, neither true
+nor false. `Composer = 'AC/DC'` is unknown for a track without a composer, and a `WHERE` keeps
+only the rows where the answer is *true*, so such a track silently vanishes. `Composer <> 'AC/DC'`
+makes it vanish too: it is neither equal nor different. This is the source of an endless list of
+real bugs ("why are these customers missing from my report?").
+
+YQL's answer: a value of type `T?` **cannot be used where a `T` is expected**. You must say what a
+missing value should mean. Comparing a nullable column directly is an error:
+
+```yql error=E0302
+Music.Track.where(.Composer == "AC/DC").select(.Name)!;
+```
+
+```text
+error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison
+ --> app.yql:3:19
+  |
+3 | Music.Track.where(.Composer == "AC/DC").select(.Name)!;
+  |                   ^^^^^^^^^ this is `String<220>?`
+  |
+  = note: NULL never compares equal to anything in SQL, so rows would silently disappear or produce NULL
+  = help: provide a default for NULL
+  |
+3 | Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
+  |                   ~~~~~~~~~~~~~~~~~
+  = help: or test it first: values are not NULL after `x.is_some() && …`, in `if x.is_some() { … }`, and after `.where(x.is_some())`
+```
+
+The tools, using tracks 62 to 65 as the example (their composers are
+`Jerry Cantrell, Layne Staley`, and three missing ones):
+
+| You write | It means | In SQL |
+|---|---|---|
+| `x ?? "none"` | `x`, or `"none"` when `x` is NULL | `COALESCE(x, 'none')` |
+| `x.is_null()` | is there no value? | `x IS NULL` |
+| `x.is_some()` | is there a value? | `x IS NOT NULL` |
+| `x.is(y)` | equal to `y`, where "NULL equals NULL" | `x IS y` |
+
+```yql
+Music.Track.where(.TrackId >= 62 && .TrackId <= 65).select(.TrackId, .Composer ?? "(none)" as composer)!;
+Music.Track.where(.Composer.is_null()).select(.TrackId, .Name).limit(3)!;
+Music.Track.where(.Composer.is_some()).select(.TrackId, .Composer).limit(1)!;
+```
+
+```sql
+SELECT "Track"."TrackId", COALESCE("Track"."Composer", '(none)') AS "composer" FROM "Track" WHERE ("Track"."TrackId" >= 62) AND ("Track"."TrackId" <= 65);
+SELECT "Track"."TrackId", "Track"."Name" FROM "Track" WHERE "Track"."Composer" IS NULL LIMIT 3;
+SELECT "Track"."TrackId", "Track"."Composer" FROM "Track" WHERE "Track"."Composer" IS NOT NULL LIMIT 1;
+```
+
+```text
+TrackId  composer                      TrackId  Name                                    TrackId  Composer
+-------  ----------------------------  -------  -------------------------------------  -------  -----------------------------------------
+     62  Jerry Cantrell, Layne Staley       63  Desafinado                                   1  Angus Young, Malcolm Young, Brian Johnson
+     63  (none)                             64  Garota De Ipanema
+     64  (none)                             65  Samba De Uma Nota Só (One Note Samba)
+     65  (none)
+```
+
+Once you have tested a column, YQL remembers: after `.where(.Composer.is_some())`, the
+`Composer` of the remaining rows is a plain `String`. There is deliberately **no "unwrap"** that
+says "trust me, it is there". Either you handle the missing case, or you have proven it cannot happen.
+
+A related rule: arithmetic never silently produces NULL either. Dividing by a value that could be
+zero gives a `T?` (SQL answers NULL for division by zero), so `a / b` with an unknown `b` has to be
+handled like any other nullable. Dividing by a constant like `1000` is fine.
+
+> **In the book:** chapter 7 has the whole story, including `.map`, `.is_not` and where NULLs come from.
+
+### 0.7 Combining tables: joins
+
+Data is split across tables so that nothing is stored twice. The price is that a question often
+needs several tables: "the title of each album with the *name* of its artist". `Album` has
+`ArtistId` (a number) and `Artist` has the name. A **join** puts rows from two tables side by side
+when a condition holds, here when the album's `ArtistId` equals the artist's `ArtistId`.
+
+Take the first three albums and the first three artists:
+
+```text
+Album                                              Artist
+AlbumId  Title                          ArtistId   ArtistId  Name
+-------  -----------------------------  --------   --------  ---------
+      1  For Those About To Rock ...           1 ──────────►         1  AC/DC
+      2  Balls to the Wall                     2 ──────────►         2  Accept
+      3  Restless and Wild                     2 ──────────►         2  Accept
+```
+
+Each album is paired with the artist row whose key matches its `ArtistId`. Albums 2 and 3 both
+point at Accept, so Accept appears twice. The result is a new, wider table:
+
+```yql
+Music.Album.where(.AlbumId <= 3).join(Music.Artist).select(.Album.Title, .Artist.Name as artist)!;
+```
+
+```sql
+SELECT "Album"."Title", "Artist"."Name" AS "artist" FROM "Album" JOIN "Artist" ON "Album"."ArtistId" = "Artist"."ArtistId" WHERE "Album"."AlbumId" <= 3;
+```
+
+```text
+Title                                  artist
+-------------------------------------  ------
+For Those About To Rock We Salute You  AC/DC
+Balls to the Wall                      Accept
+Restless and Wild                      Accept
+```
+
+You did not write the matching condition. `Album.ArtistId` is declared in the database as a
+**foreign key** to `Artist`, so `yqlc` uses it (in SQL it is the `ON` part). If there is no
+foreign key, or several, or you want a different condition, give one with a lambda:
+`.join(Music.Artist, (al, ar) => al.ArtistId == ar.ArtistId)`.
+
+Once a query has two tables, a bare `.Name` is ambiguous (`Track` and `Genre` both have one). Say
+which table you mean with `.Table.Column`, as above:
+
+```yql error=E0323
+Music.Track.join(Music.Genre).select(.Name)!;
+```
+
+```text
+error[E0323]: `.Name` is ambiguous in a query over several tables
+ --> app.yql:3:38
+  |
+3 | Music.Track.join(Music.Genre).select(.Name)!;
+  |                                      ^^^^^ which table?
+  |
+  = help: qualify it as `.Table.Col`, or use a lambda: `(t, a) => t.Col`
+```
+
+Joins chain: tracks to their album, and the album to its artist:
+
+```yql
+Music.Track.where(.TrackId <= 3).join(Music.Album).join(Music.Artist).select(.Track.Name, .Album.Title, .Artist.Name as artist)!;
+```
+
+```text
+Name                                     Title                                  artist
+---------------------------------------  -------------------------------------  ------
+For Those About To Rock (We Salute You)  For Those About To Rock We Salute You  AC/DC
+Balls to the Wall                        Balls to the Wall                      Accept
+Fast As a Shark                          Restless and Wild                      Accept
+```
+
+**Inner and left joins.** `.join` is an *inner* join: a row with no partner disappears. Some
+Chinook artists, such as Milton Nascimento & Bebeto (id 25) and Azymuth (id 26), have no album.
+`.left_join` keeps every row of the *left* table (here, `Artist`) and fills the missing side with NULL:
+
+```yql
+Music.Artist.where(.ArtistId >= 25 && .ArtistId <= 28).left_join(Music.Album).select(.Artist.Name, .Album.Title)!;
+Music.Artist.where(.ArtistId >= 25 && .ArtistId <= 28).join(Music.Album).select(.Artist.Name, .Album.Title)!;
+```
+
+```text
+Name                        Title                                     Name          Title
+--------------------------  ----------------------------------------  ------------  ----------------------------------------
+Milton Nascimento & Bebeto  NULL                                      Gilberto Gil  As Canções de Eu Tu Eles
+Azymuth                     NULL                                      Gilberto Gil  Quanta Gente Veio Ver (Live)
+Gilberto Gil                As Canções de Eu Tu Eles                  Gilberto Gil  Quanta Gente Veio ver--Bônus De Carnaval
+Gilberto Gil                Quanta Gente Veio Ver (Live)
+Gilberto Gil                Quanta Gente Veio ver--Bônus De Carnaval
+João Gilberto               NULL
+```
+
+On the left (`left_join`) the artists without albums are kept, with `NULL` titles; on the right
+(`join`) they are gone. Because those titles can be NULL, YQL makes the type of `.Album.Title`
+after a `left_join` a `String?`, and the rules of §0.6 apply to it. There are also `right_join`,
+`full_join` and `cross_join`; the last one pairs *every* row with every row, which is rarely what
+you want, so it is an error unless you allow it on purpose:
+
+```yql error=cross_join
+Music.Album.where(.AlbumId < 3).cross_join(Music.Artist).select(.Album.Title, .Artist.Name)!;
+```
+
+> **In the book:** chapter 10 covers all of it.
+
+### 0.8 Counting and grouping
+
+So far each result row was one table row. Often you want a *summary*: how many tracks are there,
+what is the longest one, how many albums does each artist have? A summary function that combines
+many rows into one value is called an **aggregate**. The common ones:
+
+| Aggregate | Result |
+|---|---|
+| `count()` | the number of rows |
+| `sum(x)` | the total of `x` |
+| `min(x)`, `max(x)` | the smallest, the largest |
+| `avg(x)` | the average |
+
+Used alone, an aggregate summarizes the whole table into **one row**:
+
+```yql
+Music.Track.all_rows().select(count() as tracks, sum(.Milliseconds) as total_ms, min(.Milliseconds) as shortest, max(.Milliseconds) as longest)!;
+```
+
+```sql
+SELECT COUNT(*) AS "tracks", SUM("Track"."Milliseconds") AS "total_ms", MIN("Track"."Milliseconds") AS "shortest", MAX("Track"."Milliseconds") AS "longest" FROM "Track";
+```
+
+```text
+tracks   total_ms   shortest  longest
+------  ----------  --------  -------
+  3503  1378778040      1071  5286953
+```
+
+**Groups.** What if you want one summary *per album*? `.group_by(key)` sorts the rows into piles,
+one pile for each different value of the key, and the aggregates are then computed **for each pile**.
+Take the four tracks of albums 2 and 3:
+
+```text
+TrackId  AlbumId  Name                  Milliseconds
+-------  -------  --------------------  ------------
+      2        2  Balls to the Wall           342562     ── group AlbumId = 2
+      3        3  Fast As a Shark             230619  ┐
+      4        3  Restless and Wild           252051  ├─── group AlbumId = 3
+      5        3  Princess of the Dawn        375418  ┘
+```
+
+Grouping by `AlbumId` makes two piles, and the output has **one row per pile**. The aggregates
+count and add up what is inside each pile:
+
+```yql
+Music.Track.where(.AlbumId.is_some() && (.AlbumId == 2 || .AlbumId == 3)).group_by(.AlbumId).select(.AlbumId, count() as tracks, sum(.Milliseconds) as total_ms)!;
+```
+
+```sql
+SELECT "Track"."AlbumId", COUNT(*) AS "tracks", SUM("Track"."Milliseconds") AS "total_ms" FROM "Track" WHERE ("Track"."AlbumId" IS NOT NULL) AND (("Track"."AlbumId" = 2) OR ("Track"."AlbumId" = 3)) GROUP BY "Track"."AlbumId";
+```
+
+```text
+AlbumId  tracks  total_ms
+-------  ------  --------
+      2       1    342562
+      3       3    858088
+```
+
+(The `.AlbumId.is_some()` is the NULL rule of §0.6: `AlbumId` is nullable, so it is tested before it is compared.)
+
+The rule for a grouped query: each column in `.select` must be either **a key you grouped by** or
+**inside an aggregate**. A pile has many `Name`s, so asking for "the Name" of a pile makes no sense,
+and YQL rejects it:
+
+```yql error=E0307
+Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, .Name, count() as n)!;
+```
+
+```text
+error[E0307]: `.Name` is not grouped
+ --> app.yql:3:60
+  |
+3 | Music.Track.all_rows().group_by(.AlbumId).select(.AlbumId, .Name, count() as n)!;
+  |                                                            ^^^^^ neither a `.group_by(...)` key nor inside an aggregate
+  |
+  = note: after `.group_by(...)` each output row is a group
+  = help: add it to `.group_by(...)`, or aggregate it, e.g. `max(...)`
+```
+
+**Filtering groups.** A `.where` placed *before* `.group_by` removes rows before they are piled.
+A `.where` placed *after* the `.select` removes whole piles, and may use the names you gave with `as`.
+"Artists with at least ten albums, the most first":
+
+```yql
+Music.Album.all_rows().group_by(.ArtistId).select(.ArtistId, count() as albums).where(.albums >= 10).order_by(.albums.desc())!;
+```
+
+```sql
+SELECT "Album"."ArtistId", COUNT(*) AS "albums" FROM "Album" GROUP BY "Album"."ArtistId" HAVING COUNT(*) >= 10 ORDER BY COUNT(*) DESC;
+```
+
+```text
+ArtistId  albums
+--------  ------
+      90      21
+      22      14
+      58      11
+      50      10
+     150      10
+```
+
+(In SQL, the second kind of filter is called `HAVING`.) Combine grouping with a join to see names instead of ids:
+
+```yql
+Music.Album.all_rows().join(Music.Artist).group_by(.Artist.Name).select(.Artist.Name as artist, count() as albums).order_by(.albums.desc(), .artist).limit(3)!;
+```
+
+```text
+artist        albums
+------------  ------
+Iron Maiden       21
+Led Zeppelin      14
+Deep Purple       11
+```
+
+> **In the book:** chapter 11, including `count_distinct`, window functions (running totals, ranks) and "top N of each group".
+
+### 0.9 Changing data
+
+Everything so far *read* data. Three methods *change* it. They end in `!` like everything else,
+and they follow the same safety rules: a change to a whole table must say so.
+
+**Insert** adds a row. Give a record with the columns you want to set:
+
+```yql
+Music.Genre.insert({ Name: "Synthwave" })!;
+```
+
+```sql
+INSERT INTO "Genre" ("Name") VALUES ('Synthwave');
+```
+
+`GenreId` is not given: it is the table's automatic key, and the database picks the next free number
+(here 26). Columns that are neither nullable nor automatic must be given, or the compiler complains:
+
+```yql error=E0333
+Music.Album.insert({ Title: "Demo" })!;
+```
+
+```text
+error[E0333]: missing value for `ArtistId`
+ --> app.yql:3:20
+  |
+3 | Music.Album.insert({ Title: "Demo" })!;
+  |                    ^^^^^^^^^^^^^^^^^ `Album` requires this column
+  |
+  = note: these columns are NOT NULL and have no default
+```
+
+**Update** changes the columns of the rows that match a `where`. The values may refer to the
+row's own columns:
+
+```yql
+Music.Genre.where(.GenreId == 26).update({ Name: "Retrowave" })!;
+```
+
+```sql
+UPDATE "Genre" SET "Name" = 'Retrowave' WHERE "Genre"."GenreId" = 26;
+```
+
+**Delete** removes the rows that match:
+
+```yql
+Music.Genre.where(.GenreId == 26).delete()!;
+```
+
+```sql
+DELETE FROM "Genre" WHERE "Genre"."GenreId" = 26;
+```
+
+The classic SQL disaster is an `UPDATE` or `DELETE` that forgot its `WHERE`. In YQL it does not
+compile:
+
+```yql error=E0304
+Music.Genre.update({ Name: "x" })!;
+```
+
+```text
+error[E0304]: an update without a filter needs `.all_rows()`
+ --> app.yql:3:1
+  |
+3 | Music.Genre.update({ Name: "x" })!;
+  | ^^^^^^^^^^^ this updates every row of `Genre`
+  |
+  = note: reading, updating or deleting a whole table must be explicit
+  = help: if you really mean every row, say so
+  |
+3 | Music.Genre.all_rows().update({ Name: "x" })!;
+  |            +++++++++++
+  = help: or add a filter
+  |
+3 | Music.Genre.where(<condition>).update({ Name: "x" })!;
+  |            +++++++++++++++++++
+```
+
+Running the three statements in order on a copy of Chinook gives these `Genre` rows with an id above 25,
+after each step:
+
+```text
+after insert        after update          after delete
+GenreId  Name       GenreId  Name         GenreId  Name
+-------  ---------  -------  ---------    -------  ----
+     26  Synthwave       26  Retrowave    (no rows)
+```
+
+`yqlc` also reports how many rows a write would touch **before you run it**, when the database is
+SQLite. For an update of `GenreId == 25` it prints `info[impact]: this update affects 1 row of
+`Genre`` and `1 of 25 rows (4.0%)`. (It counts in the database file as it is when you compile, so for the
+genre 26 above, which does not exist yet, it says 0 rows.) Chapter 14 explains how to turn that count into a limit.
+
+Statements that must succeed or fail together go in a **transaction**:
+
+```yql
+Music.tx {
+    Music.Genre.insert({ GenreId: 40, Name: "New" })!;
+    Music.Track.where(.TrackId == 1).update({ GenreId: 40 })!;
+}
+```
+
+> **In the book:** chapter 14 (writes, `returning`, upserts, transactions, row counts) and chapter 15 (creating and changing tables).
+
+### 0.10 Functions: queries your application can call
+
+A program that runs a query once is a script. An application runs the same query again and again with
+different values: "the albums of artist **x**", "the track with id **y**". In YQL that is a
+**function**, written with `fn`. Its parameters are named and typed, and the `!` at the end of its
+body makes it an **exported** query:
+
+```yql
+fn albums_of(artist: i64) = Music.Album.where(.ArtistId == artist).select(.AlbumId, .Title)!;
+```
+
+```sql
+-- name: albums_of :many
+-- params: ?1 artist i64
+SELECT "Album"."AlbumId", "Album"."Title" FROM "Album"
+  WHERE "Album"."ArtistId" = CASE WHEN typeof(?1) = 'integer' THEN ?1 ELSE json_extract('{}', 'yqlc: parameter artist is not a valid i64') END;
+```
+
+The comment lines are a header that a tool or your application can read: the query's **name**,
+whether it returns `:many` rows (`:one` for at most one, `:exec` for a write), and its parameters.
+`?1` is a **placeholder**: the application hands the real value to the database
+separately from the SQL text. This is how SQL injection is avoided: the value is *never* pasted into
+the query text. (The wrapping `CASE … END` is a check that the application really passed an integer.) With `-o out/`
+yqlc also writes a JSON file, the **manifest**, that lists every exported query with the types of its parameters
+and result columns, so that code can be generated from it.
+
+Running it with `artist` set to 1 gives the albums of AC/DC:
+
+```text
+AlbumId  Title
+-------  -------------------------------------
+      1  For Those About To Rock We Salute You
+      4  Let There Be Rock
+```
+
+A function that returns a single row says so with `-> T?` (a row, or nothing); a function that
+changes data returns the number of rows it changed:
+
+```yql
+fn track_by_id(id: i64) -> Track? = Music.Track.where(.TrackId == id).all_cols().first()!;
+fn rename_genre(id: i64, name: String<120>) = Music.Genre.where(.GenreId == id).update({ Name: name })!;
+```
+
+A function **without** the `!` is a *template*: it is not exported, it is pasted into the queries
+that call it, which makes it a way of avoiding repetition:
+
+```yql
+fn longer_than(ms: i64) = Music.Track.where(.Milliseconds > ms);
+fn long_track_names(ms: i64) = longer_than(ms).select(.Name, .Milliseconds).order_by(.Milliseconds)!;
+longer_than(5000000).select(.Name)!;
+```
+
+An exported function cannot be called from another one (it is a finished statement, not a piece
+of a query), which is the error you get for trying:
+
+```yql error=E0326
+fn f(id: i64) = Music.Track.where(.TrackId == id).select(.Name)!;
+f(1)!;
+```
+
+> **In the book:** chapter 12 (naming pieces of queries with `alias` and `let`) and chapter 13 (functions, parameters, return types, the manifest).
+
+### 0.11 Reading an error
+
+Every diagnostic has the same layout, and you have seen it all through this chapter:
+
+```text
+error[E0302]: `String<220>?` may be NULL and cannot be used in a comparison    <- the code and the message
+ --> app.yql:3:19                                                              <- file, line, column
+  |
+3 | Music.Track.where(.Composer == "AC/DC").select(.Name)!;                    <- your source
+  |                   ^^^^^^^^^ this is `String<220>?`                         <- the exact spot
+  |
+  = note: NULL never compares equal to anything in SQL, ...                    <- why
+  = help: provide a default for NULL                                           <- what to do
+```
+
+The code (`E0302`) can be given to `yqlc explain E0302` for a longer explanation with examples.
+Some messages are **lints** instead of errors; they carry a name (`cross_join`) instead of a
+number, and describe code that is legal but suspicious. Lints that you really mean can be turned off for one item, with a
+reason that is recorded: `#allow(cross_join, "both tables have a handful of rows")`. `yqlc fix FILE`
+applies the suggested fixes that are safe by itself. The compiler reports *all* the errors in a file in one run, so you
+can fix several at once, and writes no SQL until there are none left.
+
+> **In the book:** chapter 16 and Appendix C (every error code).
+
+### 0.12 Where to go next
+
+You can now read and write most everyday queries. A suggested path:
+
+1. Chapter 2, a one-page tour, to see the rest of what exists.
+2. Chapters 5 to 8 (literals, types, NULL, expressions) fill in everything about values: text
+   functions, dates, `if`/`match`.
+3. Chapter 9 (more on queries: subqueries, `union`), chapters 10 and 11 (joins and grouping in full).
+4. Chapters 12 and 13 to organize larger programs, chapter 14 for writes.
+5. Appendix F is the **reference of every function and method**, in one place, with an example for each.
+6. Chapter 19 is a cookbook of complete, realistic programs, and the `examples/` folder of the
+   repository holds working programs for you to read and run.
+
+A short glossary of the words of this chapter:
+
+| Word | Meaning |
+|---|---|
+| database | the program and file that stores your tables |
+| table, row, column | a grid of data, one record, one property of the records |
+| key | a column whose value names one row |
+| foreign key | a column that holds another table's key |
+| type | the kind of value a column holds (`i64`, `String`, `Decimal`, …) |
+| NULL, `T?` | the missing value, and a type that may hold it |
+| query | a question asked of the database |
+| SQL | the language databases understand |
+| YQL | the language this book teaches; compiles to SQL |
+| compile | check a program and translate it, before anything runs |
+| fire (`!`) | run a statement |
+| aggregate | a function that summarizes many rows (`count`, `sum`, …) |
+| join | pair rows of two tables by a condition |
+| group | the rows that share a value of the `group_by` key |
+| function (`fn`) | a named query with parameters |
+| manifest | the JSON file that describes the exported queries |
+
+---
+
 ## 1. Getting Started
+
+This chapter installs the compiler and runs a first program. (New to databases? Chapter 0 comes
+first, and explains the words used here.)
 
 ### 1.1 Building the compiler
 
@@ -494,7 +1512,10 @@ cat.Music.Track.where(cat.long && long).select(.Name)!;
 ## 4. Safety Markers
 
 Two kinds of query are so often written by accident that YQL won't run them unless you say
-so: queries over **every row**, and queries returning **every column**.
+so: queries over **every row**, and queries returning **every column**. The reason is that the
+database does exactly what it is told. A forgotten filter on a `delete` empties a table, and on a
+`select` it reads millions of rows into your program. The markers make you write down, in the
+code, that you meant it, and the compiler checks that the claim is true (§4.3).
 
 ### 4.1 `.all_rows()`
 
@@ -712,6 +1733,10 @@ There is no literal for `Json`.
 ## 6. Types
 
 ### 6.1 The types
+
+A **type** says what kind of value something is: a whole number, a piece of text, a date. YQL
+checks types before anything runs, so that `"5" + 1` or a price compared with a name is
+an error you see now, not a wrong answer you find later.
 
 | Type | Meaning |
 |---|---|
@@ -1560,7 +2585,9 @@ Music.Track.all_rows().select(raw<i64>("count(*)") as n)!;
 
 ### 9.1 The shape of a query
 
-A query starts from a table and passes through methods, each of which returns a new query:
+A query starts from a table and passes through methods, each of which returns a new query.
+Think of an assembly line: the table goes in at the left, each method takes the rows it is
+given and passes on a changed set, and the `!` at the end collects what comes out:
 
 ```text
 Music.Track            -- every row of Track (needs a marker before it can run)
@@ -1842,6 +2869,10 @@ To filter or reshape combined rows, name the combination with `let` (§12.1) and
 
 ### 10.1 Joining by foreign key
 
+A **join** puts the rows of two tables side by side when a condition holds, so that a question
+can use data that is stored in separate tables (§0.7 shows it step by step). The condition is
+nearly always "this column holds the other table's key", a **foreign key**.
+
 Chinook declares `Track.AlbumId → Album.AlbumId`. Because there is exactly one foreign key
 between the two tables, `.join` can work out the condition:
 
@@ -2004,6 +3035,10 @@ SELECT "Album"."Title", "Track"."n" AS "tracks" FROM "Album"
 ## 11. Grouping and Aggregates
 
 ### 11.1 Groups
+
+A **group** is the set of rows that share the same value of some column: all the tracks of one
+album, all the invoices of one customer. A summary such as "how many" or "how much" is then
+computed once per group (§0.8 has a worked picture).
 
 `.group_by(keys…)` turns the rows into **groups**, one output row per group. From then on,
 each output column must be either a grouping key or an **aggregate**:
@@ -2274,7 +3309,9 @@ same length. Use `rank()` instead of `row_number()` to keep every track that tie
 
 ## 12. Naming Things: Aliases
 
-An **alias** gives a name to an expression or a query:
+Long queries are easier to read, and easier to change, when their parts have names. This
+chapter shows how to name an expression or a query once and use it in many places. An **alias**
+gives a name to an expression or a query:
 
 ```yql
 alias long = .Milliseconds > 300000;
@@ -2461,6 +3498,11 @@ SELECT "bands"."label", COUNT(*) AS "tracks" FROM "Track" JOIN "bands" ON … GR
   on it is E0306). It cannot be written to (E0336).
 
 ## 13. Functions
+
+A **function** is a named query with **parameters**: values that the caller supplies each time.
+An application does not run one fixed query; it runs "the albums of artist *x*" for many values of
+*x*. Writing that as a function lets the compiler check it once and lets the application call it by
+name with real values (§0.10 is a gentle first look).
 
 Functions come in two kinds, and the `!` decides which:
 
@@ -2803,7 +3845,9 @@ Music.Track.where(.TrackId == 1).select(.Name)!;
 ## 14. Changing Data
 
 Reading data is half the story. This chapter covers the statements that change it, and the
-checks that make sure a write does exactly what it says.
+checks that make sure a write does exactly what it says. A write is more dangerous than a read:
+it cannot be undone by running another query, so YQL applies the same safety rules as for reads,
+plus a count of the rows it would touch before it runs (§14.8).
 
 ### 14.1 Inserting rows
 
@@ -5119,3 +6163,446 @@ error on the command line) rather than a confusing message:
 
 A non-literal length in `.truncate(n)` is not a missing feature: the length is part of the
 result's type, so it must be an integer literal (E0313).
+
+---
+
+## Appendix F. Function and Method Reference
+
+Every function and method that a YQL program can call, grouped by what it works on. This is a
+quick reference: each entry has the signature, what it does in a sentence or two, a short example
+and, where it helps, the SQL it becomes on SQLite. The "More" column gives the section that
+explains the idea in full. The examples under each table are compiled by the test suite, so they are
+known to work. (`x` stands for any value, `n` for a number, `s` for a text, `q` for a query.)
+
+**Functions and methods.** A **method** is called on a value with a dot: `.Name.lower()` or
+`Music.Track.limit(3)`. A **function** is called with the value inside the parentheses:
+`abs(x)`, `count()`. Window functions are both: `rank().over(…)`. Calls on *queries* start from a
+table and are described in F.1 to F.5. Calls on *values* (a column, a literal, a parameter) are in
+F.6 to F.12. All of them follow the rules of chapter 6 and 7: arguments must have the right type,
+and most of them refuse an argument that may be NULL (`T?`) until you have dealt with the NULL.
+
+- [F.1 Reading rows: query methods](#f1-reading-rows-query-methods)
+- [F.2 Joining and combining queries](#f2-joining-and-combining-queries)
+- [F.3 Writing rows](#f3-writing-rows)
+- [F.4 Changing the schema](#f4-changing-the-schema)
+- [F.5 Triggers, views and transactions](#f5-triggers-views-and-transactions)
+- [F.6 NULL handling and comparisons](#f6-null-handling-and-comparisons)
+- [F.7 Text](#f7-text)
+- [F.8 Numbers](#f8-numbers)
+- [F.9 Dates and times](#f9-dates-and-times)
+- [F.10 Conversions](#f10-conversions)
+- [F.11 Aggregates](#f11-aggregates)
+- [F.12 Window functions](#f12-window-functions)
+- [F.13 Keywords that build values and queries](#f13-keywords-that-build-values-and-queries)
+
+### F.1 Reading rows: query methods
+
+Query methods are chained after a table, in the order a query is written (§9.1). The row of a
+query is available inside them as `.Column`.
+
+| Signature | What it does | More |
+|---|---|---|
+| `.all_rows()` | Safety marker: "this reads or changes every row". Required when there is no `where`; an error when there is one. | §4.1 |
+| `.all_cols()` | Safety marker: "return every column" (SQL `SELECT *`). Required when there is no `.select`. | §4.2 |
+| `.where(cond)` | Keeps the rows for which `cond` is true. After `.group_by` it filters whole groups (SQL `HAVING`). | §9.2, §11.3 |
+| `.select(expr [as name], …)` | Chooses the output columns. Give a computed column a name with `as`. | §9.3 |
+| `.order_by(key, …)` | Sorts the rows. `.Col.desc()` sorts downwards, `.Col.asc()` upwards (the default). NULLs come last. | §9.4 |
+| `.limit(n)` | Returns at most `n` rows. It does not count as a filter. | §9.5 |
+| `.offset(n)` | Skips the first `n` rows. Used with `.limit` to make pages. | §9.5 |
+| `.first()` | At most one row (`LIMIT 1`). In an exported function the result type ends in `?`. | §9.5, §13.5 |
+| `.distinct()` | Removes duplicate rows from the result. | §9.6 |
+| `.group_by(key, …)` | One output row per different value of the keys. The `.select` may then use only the keys and aggregates. | §11.1 |
+| `.exists()` | `true` if the query has at least one row. Used inside a condition. | §9.7 |
+| `.desc()`, `.asc()` | Direction of a sort key, only inside `.order_by(…)` and `order_by:` of a window. | §9.4 |
+
+```yql
+Music.Genre.where(.GenreId < 4).all_cols()!;
+Music.Genre.all_rows().all_cols().limit(3)!;
+Music.Track.where(.TrackId < 5).select(.Name, .Milliseconds // 1000 as seconds)!;
+Music.Track.all_rows().order_by(.Milliseconds.desc(), .Name.asc()).limit(3).offset(3).select(.Name)!;
+Music.Track.where(.TrackId == 1).select(.Name).first()!;
+Music.Genre.all_rows().select(.Name).distinct()!;
+Music.Album.all_rows().group_by(.ArtistId).select(.ArtistId, count() as albums).where(.albums >= 10)!;
+Music.Artist.where(a => Music.Album.where(b => b.ArtistId == a.ArtistId).exists()).select(.Name).limit(2)!;
+```
+
+`.where(.albums >= 10)` after a `.select` is the group filter (`HAVING COUNT(*) >= 10`). Every
+statement above is a query, and the `!` at its end runs it.
+
+### F.2 Joining and combining queries
+
+| Signature | What it does | More |
+|---|---|---|
+| `.join(Db.Table [, (a, b) => cond])` | Inner join: pairs rows of two tables that satisfy the condition. Without a condition the foreign key is used. Rows without a partner disappear. | §10.1 |
+| `.left_join(Db.Table [, cond])` | Keeps every row of the left side; the right side's columns become nullable. | §10.4 |
+| `.right_join(Db.Table [, cond])` | Keeps every row of the joined table; the left side's columns become nullable. Must come before any `.where`. | §10.4 |
+| `.full_join(Db.Table [, cond])` | Keeps every row of both sides; every column becomes nullable. | §10.4 |
+| `.cross_join(Db.Table)` | Every pair of rows. Denied by default (lint `cross_join`). | §10.4 |
+| `q1.union(q2)` | The rows of both queries, without duplicates. | §9.8 |
+| `q1.union_all(q2)` | The rows of both queries, keeping duplicates. | §9.8 |
+| `q1.intersect(q2)` | The rows that are in both queries. | §9.8 |
+| `q1.except(q2)` | The rows of `q1` that are not in `q2`. | §9.8 |
+| `x.in(q)` | `true` if the value is one of the rows of the one-column query `q`. | §9.7 |
+
+```yql
+Music.Album.where(.AlbumId < 4).join(Music.Artist).select(.Album.Title, .Artist.Name as artist)!;
+Music.Artist.where(.ArtistId < 4).left_join(Music.Album).select(.Artist.Name, .Album.Title)!;
+Music.Album.right_join(Music.Artist).where(.Artist.ArtistId < 4).select(.Album.Title, .Artist.Name)!;
+Music.Album.where(.AlbumId < 4).join(Music.Artist, (al, ar) => al.ArtistId == ar.ArtistId).select(.Album.Title, .Artist.Name)!;
+Music.Genre.where(.GenreId < 3).select(.GenreId).union(Music.Genre.where(.GenreId > 23).select(.GenreId))!;
+Music.Genre.where(.GenreId < 3).select(.GenreId).union_all(Music.Genre.where(.GenreId < 2).select(.GenreId))!;
+Music.Genre.where(.GenreId < 5).select(.GenreId).intersect(Music.Genre.where(.GenreId > 2).select(.GenreId))!;
+Music.Genre.where(.GenreId < 5).select(.GenreId).except(Music.Genre.where(.GenreId > 2).select(.GenreId))!;
+Music.Genre.where(.GenreId.in(Music.Track.where(.TrackId < 4).select(.GenreId ?? 0 as g))).select(.Name)!;
+```
+
+The two queries of `union`, `union_all`, `intersect` and `except` must produce the same columns.
+`union` of `GenreId` 1, 2 with 24, 25 gives `1 2 24 25`; `union_all` of `1 2` with `1` gives `1 2 1`.
+
+### F.3 Writing rows
+
+A write is fired with `!` like a read. A write with no `where` needs `.all_rows()` (§4.1).
+A fired write returns the number of changed rows (`:execrows`), or the rows that `.returning` names.
+
+| Signature | What it does | More |
+|---|---|---|
+| `.insert({ Col: value, … })` | Inserts one row. Columns that are NULL-able or have a default may be left out. | §14.1 |
+| `.insert([{ … }, { … }])` | Inserts several rows. | §14.1 |
+| `.insert(q)` | Inserts the rows of a query (its columns must fit the table). | §14.1 |
+| `.update({ Col: value, … })` | Changes the matching rows. A value may use the row's own columns (`.Milliseconds + 1000`). | §14.2 |
+| `.update(r => { Col: value, … })` | The same, naming the row so that a value can read other tables (a correlated subquery). | §14.2 |
+| `.delete()` | Deletes the matching rows. | §14.4 |
+| `.returning(expr, …)` | After an insert, update or delete: return these values of the written rows. | §14.5 |
+| `.on_conflict(.Col, …)` | After `.insert`: what to do when the row clashes with an existing key. Follow it with `.ignore()` or `.update({…})`. | §14.6 |
+| `.ignore()` | After `.on_conflict`: skip the row that clashes. | §14.6 |
+
+```yql
+Music.Genre.insert({ Name: "Synthwave" })!;
+Music.Genre.insert([{ Name: "Vaporwave" }, { Name: "Chillwave" }])!;
+Music.Genre.insert({ Name: "Lofi" }).returning(.GenreId)!;
+Music.Track.where(.TrackId == 5).update({ Milliseconds: .Milliseconds + 1000 })!;
+Music.Genre.where(.GenreId > 100).delete().returning(.GenreId)!;
+Music.Genre.insert({ GenreId: 1, Name: "Rock" }).on_conflict(.GenreId).ignore()!;
+Music.Genre.insert({ GenreId: 1, Name: "Rock" }).on_conflict(.GenreId).update({ Name: "Rock" })!;
+```
+
+`.on_conflict(.GenreId).update(…)` is an *upsert*: insert, or update the row that is in the way.
+The SQL of the first statement is `INSERT INTO "Genre" ("Name") VALUES ('Synthwave');`.
+
+### F.4 Changing the schema
+
+These methods change tables, not rows. They take effect in order: later statements of the file
+see the new shape (chapter 15). Dropping and truncating need `.all_rows()` before them.
+
+| Signature | What it does | More |
+|---|---|---|
+| `Db.create table T { col: Type @attr = default, …, @index(…) }` | Creates a table. Column attributes: `@pk`, `@auto`, `@unique`, `@ref(…)`, `@check(…)`, … | §15.1, §15.2 |
+| `.add_column(name: T @attr = default)` | Adds a column. A NOT NULL column needs a default. | §15.3 |
+| `.rename_column(.Old, "New")` | Renames a column; indexes, foreign keys and views follow. | §15.3 |
+| `.rename("New")` | Renames the table; foreign keys and views follow. | §15.3 |
+| `.drop_column(.Col)` | Removes a column and its data. Not allowed for keys, indexed columns and foreign keys. | §15.3 |
+| `.add_index(.A, .B, …, name: "idx")` | Adds an index (a lookup structure that makes filters on those columns fast). Named `Table_A_B_idx` unless `name:` is given. | §15.3 |
+| `.all_rows().drop()` | Drops the table with all its rows. | §15.4 |
+| `.all_rows().truncate()` | Deletes every row but keeps the table. | §15.4 |
+
+```yql
+Music.create table Review {
+    id: i64 @pk @auto,
+    track: i64 @ref(Music.Track.TrackId),
+    stars: i64,
+    title: String<80>,
+    body: String?,
+}!;
+Music.Review.add_column(verified: bool = false)!;
+Music.Review.rename_column(.title, "headline")!;
+Music.Review.add_index(.stars)!;
+Music.Review.rename("Opinion")!;
+
+Music.tx {
+    Music.Opinion.drop_column(.body)!;
+    Music.Opinion.all_rows().truncate()!;
+    Music.Opinion.all_rows().drop()!;
+}
+```
+
+The last three destroy data, so the compiler wants them inside a transaction (lint `drop_in_script`,
+§15.4): if a later statement fails, they are undone.
+
+### F.5 Triggers, views and transactions
+
+A **trigger** is a set of statements the database runs by itself when rows of a table change. A
+**view** is a saved query that reads like a table. A **transaction** makes several statements
+succeed or fail together.
+
+| Signature | What it does | More |
+|---|---|---|
+| `let trigger name = Db.T.after_insert().run(new => { …! })!;` | Creates a trigger. The timing is `before_`, `after_` or `instead_of_` plus `insert`, `update` or `delete`. | §15.8 |
+| `.after_update(.Col, …)` | An update trigger that runs only for updates that set one of these columns. | §15.8 |
+| `.when(row => cond)` | Optional: run the trigger only for rows where the condition is true. | §15.8 |
+| `.run(row => { stmt!; … })` | The statements of the trigger. The lambda names the row: `new`, `old`, or `(old, new)` for updates. | §15.8 |
+| `fail("message")!;` | In a trigger body: makes the write that fired the trigger fail with the message. | §15.8 |
+| `skip()!;` | In a `before_` or `instead_of_` trigger: do not write the row, and end the trigger. | §15.8 |
+| `name.drop()!;` | Drops a trigger by its name. | §15.8 |
+| `let view name = q!;` | Creates a view in the database. `let temp name = q!;` creates one for the connection only. | §12.3 |
+| `Db.tx { stmt!; … }` | Runs the statements in one transaction: all of them take effect, or none do. | §14.7 |
+
+```yql
+Music.create table TrackLog { id: i64 @pk @auto, what: String<20>, track: i64 }!;
+
+let trigger log_new_track = Music.Track.after_insert().run(new => {
+    Music.TrackLog.insert({ what: "added", track: new.TrackId })!;
+})!;
+
+let trigger keep_invoices = Music.Invoice.before_delete()
+    .when(old => old.Total > 0d)
+    .run(old => { fail("paid invoices are kept")!; })!;
+
+let trigger tidy_genres = Music.Genre.before_insert().run(new => {
+    if new.Name.is_null() {
+        skip()!;
+    }
+})!;
+
+let trigger log_price = Music.Track.after_update(.UnitPrice).run((old, new) => {
+    Music.TrackLog.insert({ what: "price changed", track: new.TrackId })!;
+})!;
+
+keep_invoices.drop()!;
+
+let view long_tracks = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .Name)!;
+
+Music.tx {
+    Music.Genre.insert({ GenreId: 40, Name: "New" })!;
+    Music.Track.where(.TrackId == 1).update({ GenreId: 40 })!;
+}
+```
+
+### F.6 NULL handling and comparisons
+
+A value of type `T?` may be NULL and cannot be used where a `T` is needed (chapter 7). These
+are the tools for it, and for comparing and testing values.
+
+| Signature | What it does | SQL | More |
+|---|---|---|---|
+| `x ?? d` | `x`, or the default `d` when `x` is NULL. Needs parentheses in most expressions. | `COALESCE(x, d)` | §7.3 |
+| `x.is_null()` | `true` if `x` is NULL. | `x IS NULL` | §7.3 |
+| `x.is_some()` | `true` if `x` is not NULL. After it, `x` counts as not NULL. | `x IS NOT NULL` | §7.3 |
+| `x.is(y)` | Equal to `y`, where NULL equals NULL. Never NULL itself. | `x IS y` | §7.3 |
+| `x.is_not(y)` | Not equal to `y`, where NULL equals NULL. Never NULL itself. | `x IS NOT y` | §7.3 |
+| `x.map(v => f(v))` | NULL when `x` is NULL, otherwise `f` of its value. | `CASE WHEN x IS NOT NULL THEN … END` | §7.3 |
+| `x.in([a, b, …])` | `true` if `x` equals one of the listed values. | `x IN (a, b, …)` | §8.7 |
+| `x.between(lo, hi)` | `lo <= x && x <= hi`, both ends included. | `x BETWEEN lo AND hi` | §8.7 |
+| `a == b`, `a != b`, `<`, `<=`, `>`, `>=` | Comparisons. Both sides need the same type and may not be NULL. | `=`, `<>`, … | §8.4 |
+| `a && b`, `a \|\| b`, `!a` | Logic: and, or, not. (`and`, `or`, `not` mean the same.) | `AND`, `OR`, `NOT` | §8.4 |
+| `greatest(a, b, …)` | The largest of several values of one row. | `max(a, b, …)` | §8.11 |
+| `least(a, b, …)` | The smallest of several values of one row. | `min(a, b, …)` | §8.11 |
+
+```yql
+Music.Track.where(.TrackId >= 62 && .TrackId <= 65).select(.TrackId, .Composer ?? "(none)" as composer)!;
+Music.Track.where(.Composer.is_null()).select(.TrackId).limit(3)!;
+Music.Track.where(.Composer.is_some()).select(.TrackId, .Composer).limit(3)!;
+Music.Customer.where(.Country.is("Norway")).select(.FirstName)!;
+Music.Customer.where(.Country.is_not("USA")).select(.FirstName).limit(3)!;
+Music.Track.where(.TrackId < 3).select(.Composer.map(c => c.len()) as n)!;
+Music.Track.where(.GenreId.is_some() && .GenreId.in([1, 2])).select(.Name).limit(3)!;
+Music.Track.where(.TrackId.between(1, 5) && !(.TrackId == 3)).select(.Name)!;
+Music.Track.where(.TrackId < 3).select(greatest(.TrackId, 2) as g, least(.TrackId, 2) as l)!;
+```
+
+### F.7 Text
+
+All of these need a text that is not NULL. Matching is case-sensitive.
+
+| Signature | Result | What it does | More |
+|---|---|---|---|
+| `a ++ b` | `String` | Joins two texts. Lengths add up. | §8.5 |
+| `s.len()` | `i64` | The number of characters. | §8.5 |
+| `s.lower()`, `s.upper()` | `String` | Lowercase, uppercase. On SQLite only ASCII letters change (lint `ascii_case_mapping`). | §8.5, §18.2 |
+| `s.trim()` | `String` | Removes spaces, tabs and line breaks at both ends. | §8.5 |
+| `s.contains(t)` | `bool` | `true` if `s` contains `t`. `t` is plain text, never a pattern. | §8.5 |
+| `s.starts_with(t)` | `bool` | `true` if `s` begins with `t`. | §8.5 |
+| `s.ends_with(t)` | `bool` | `true` if `s` ends with `t`. | §8.5 |
+| `s.like("pattern")` | `bool` | Matches the whole text against a pattern: `%` is any text, `_` is one character. | §8.6 |
+| `s.truncate(n)` | `String<n>` | Cuts the text to at most `n` characters. `n` is a literal. | §8.5, §6.5 |
+| `s.substr(start, len)` | `String` | `len` characters from position `start`, counting from 0. | §8.5 |
+| `s.repeat(k)` | `String` | The text `k` times. | §8.5 |
+
+```yql
+#allow(ascii_case_mapping, "the track names are mostly ASCII")
+Music.Track.where(.Name.len() > 80).select(.Name.lower() as l, .Name.upper() as u, .Name.trim() as t)!;
+Music.Track.where(.Name.contains("Rock")).select(.Name).limit(3)!;
+Music.Track.where(.Name.starts_with("The ") && .Name.ends_with("?")).select(.Name)!;
+Music.Track.where(.Name.like("A%")).select(.Name).limit(3)!;
+Music.Track.where(.TrackId < 3).select(.Name ++ "!" as loud, .Name.truncate(10) as short, .Name.substr(0, 4) as first4, "ab".repeat(3) as rep)!;
+```
+
+`.contains("Rock")` is `instr("Track"."Name", 'Rock') > 0` in SQL, and `.like("A%")` is
+`"Track"."Name" GLOB 'A*'`. User input should go through `.contains`, `.starts_with` or `.ends_with`:
+a `%` in their argument is just a percent sign.
+
+### F.8 Numbers
+
+| Signature | Result | What it does | More |
+|---|---|---|---|
+| `a + b`, `a - b`, `a * b` | same type | Arithmetic. Both sides have the same type. Integer overflow is checked. | §8.2 |
+| `a / b` | same type | Division. On integers it truncates toward zero (`-7 / 2` is `-3`). SQL gives NULL for a zero divisor, so the type is `T?` unless the divisor is known not to be zero. | §8.2 |
+| `a // b` | integer | Floor division of integers: `-7 // 2` is `-4`. | §8.2 |
+| `a % b` | integer | The remainder of integers, with the sign of the dividend: `-7 % 2` is `-1`. | §8.2 |
+| `-a` | same type | Negation. | §8.2 |
+| `abs(x)` | same type | The value without its sign. | §8.8 |
+| `ceil(x)` | same type | Rounds an `f64` or `Decimal` up to a whole number. | §8.11 |
+| `floor(x)` | same type | Rounds an `f64` or `Decimal` down to a whole number. | §8.11 |
+| `round(x, digits)` | same type | Rounds to `digits` decimals (a literal from 0 to 15; default 0). Halves go away from zero. | §8.11 |
+| `greatest(a, b, …)`, `least(a, b, …)` | same type | The largest or smallest of several values (see F.6). | §8.11 |
+
+```yql
+Music.Track.where(.TrackId < 3).select(abs(.TrackId - 5) as a, .TrackId * 2 as twice, .TrackId // 2 as half, .TrackId % 2 as odd)!;
+Music.Track.where(.TrackId < 3).select(ceil(f64(.TrackId) / 2.0) as c, floor(f64(.TrackId) / 2.0) as f, round(f64(.TrackId) / 3.0, 2) as r)!;
+Music.Track.where(.TrackId < 3).select(f64(.Milliseconds) / 60000.0 as minutes)!;
+```
+
+`f64(.TrackId) / 2.0` converts the integer first, because YQL never mixes an integer and a float
+(§6.3). The sums, averages, minimums and maximums of many rows are aggregates (F.11).
+
+### F.9 Dates and times
+
+Dates are text in SQLite; YQL checks their format (§8.10, §18.4).
+
+| Signature | Result | What it does | More |
+|---|---|---|---|
+| `now()` | `DateTime` | The current date and time in UTC, the same everywhere in one statement. | §8.10 |
+| `today()` | `Date` | The current date in UTC. | §8.10 |
+| `d.year()`, `d.month()`, `d.day()` | `i32` | A part of a `Date` or `DateTime`. The month is 1 to 12. | §8.10 |
+| `t.hour()`, `t.minute()`, `t.second()` | `i32` | A part of a `Time` or `DateTime`. | §8.10 |
+| `dt.date()` | `Date` | The date part of a `DateTime`. | §8.10 |
+| `a.diff_days(b)` | `i64` | Whole days from `b` to `a`, rounded toward zero. | §8.10 |
+| `a.diff_seconds(b)` | `i64` | Whole seconds from `b` to `a`, for `DateTime` or `Time`. | §8.10 |
+| `d + days(n)`, `d - days(n)` | like `d` | Adds or subtracts days. Also `months(n)` and `years(n)`; for a `DateTime` also `hours(n)`, `minutes(n)` and `seconds(n)`. | §8.10 |
+
+An interval (`days(30)`) is not a value on its own: it can only be added to or subtracted from a date,
+written after it. A month that is too short overflows: `date"2024-01-31" + months(1)` is
+`2024-03-02` (§18.4).
+
+```yql
+Music.Invoice.where(.InvoiceId < 3).select(.InvoiceDate.year() as y, .InvoiceDate.month() as mo, .InvoiceDate.day() as d, .InvoiceDate.date() as dt)!;
+Music.Invoice.where(.InvoiceId < 3).select(.InvoiceDate.hour() as h, .InvoiceDate.minute() as mi, .InvoiceDate.second() as s)!;
+Music.Invoice.where(.InvoiceId < 3).select(.InvoiceDate.date().diff_days(date"2021-01-01") as days, .InvoiceDate.diff_seconds(datetime"2021-01-01 00:00:00") as secs)!;
+Music.Invoice.where(.InvoiceId < 3).select(.InvoiceDate + days(30) as due, .InvoiceDate + hours(2) as h, .InvoiceDate - minutes(5) as m)!;
+Music.Invoice.where(.InvoiceId < 3).select(.InvoiceDate + seconds(1) as s, .InvoiceDate + months(1) as mo, .InvoiceDate + years(1) as y)!;
+Music.Invoice.where(.InvoiceId < 3).select(now() as n, today() as t)!;
+```
+
+### F.10 Conversions
+
+YQL never converts between types by itself. You call the **type as a function** (§6.4).
+A conversion keeps nullability, and converting a value to the type it already has is an error (E0319).
+
+| Signature | What it does |
+|---|---|
+| `i32(x)` | To `i32`, from `i64`, `f64`, `Decimal` or `bool`. A value out of range fails the statement. |
+| `i64(x)` | To `i64`, from `i32`, `f64`, `Decimal`, `bool`, or text (then the result is `i64?`). Truncates toward zero. |
+| `f64(x)` | To `f64`, from `i32`, `i64`, `Decimal`, or text (then `f64?`). |
+| `Decimal(x)` | To `Decimal`, from `i32`, `i64`, `f64`, or text (then `Decimal?`). |
+| `String(x)` | To text, from any type except `bool` and `Bytes`. |
+| `bool(x)` | An integer as a `bool`: 0 is false, anything else is true. |
+| `Bytes(s)` | The UTF-8 bytes of a text. |
+| `Uuid(s)` | A UUID read from text (lowercased); `Uuid?`, NULL if the text is not one. |
+| `Json(s)` | A JSON document read from text; `Json?`, NULL if the text is not valid JSON. |
+| `Date(x)` | The date of a `DateTime`, or a `Date?` read from text. |
+| `DateTime(x)` | Midnight of a `Date`, or a `DateTime?` read from text. |
+| `Time(x)` | The time of a `DateTime`, or a `Time?` read from text. |
+| `T(x)` for an `enum` type `T` | Text that is one of the values, or NULL (§6.6). |
+
+```yql
+Music.Track.where(.TrackId < 3).select(i32(.TrackId) as i, i64(.UnitPrice) as l, f64(.TrackId) as f, Decimal(.TrackId) as d, String(.TrackId) as s, bool(.TrackId) as b)!;
+Music.Track.where(.TrackId < 3).select(Bytes(.Name) as b, Uuid("x") as u, Json("{}") as j)!;
+Music.Track.where(.TrackId < 3).select(Date("2021-01-01") as d, DateTime("2021-01-01 00:00:00") as dt, Time("10:00:00") as t)!;
+Music.Track.where(.TrackId == 1).select(i64("12") as twelve, i64(String(.TrackId) ++ "0") as ten)!;
+```
+
+### F.11 Aggregates
+
+An aggregate summarizes many rows into one value (chapter 11). Alone in a `.select` it
+summarizes the whole query into one row; with `.group_by` it gives one value per group.
+
+| Signature | Result | What it does | SQL |
+|---|---|---|---|
+| `count()` | `i64` | The number of rows. | `COUNT(*)` |
+| `count(x)` | `i64` | The number of rows where `x` is not NULL. Lint `count_nullable` if `x` may be NULL. | `COUNT(x)` |
+| `count_distinct(x)` | `i64` | The number of different non-NULL values of `x`. | `COUNT(DISTINCT x)` |
+| `sum(x)` | the number's type | The total. NULL for no rows. | `SUM(x)` |
+| `sum_distinct(x)` | the number's type | The total of the different values. | `SUM(DISTINCT x)` |
+| `avg(x)` | `f64` or `Decimal` | The average. | `AVG(x)` |
+| `avg_distinct(x)` | `f64` or `Decimal` | The average of the different values. | `AVG(DISTINCT x)` |
+| `min(x)`, `max(x)` | the type of `x` | The smallest, the largest. | `MIN(x)`, `MAX(x)` |
+
+```yql
+Music.Track.all_rows().select(count() as n, count_distinct(.GenreId) as genres, sum_distinct(.Milliseconds) as sd)!;
+Music.Track.all_rows().select(sum(.Milliseconds) as total, avg(.Milliseconds) as mean, min(.Milliseconds) as shortest, max(.Milliseconds) as longest, avg_distinct(.Milliseconds) as ad)!;
+#allow(count_nullable, "counting the tracks that have a composer")
+Music.Track.all_rows().select(count(.Composer) as with_composer)!;
+```
+
+`sum` and `avg` of a `Decimal` are not exact on SQLite and raise the lint `inexact_decimal`
+(§18.2). `sum`, `avg`, `min` and `max` of an empty set are NULL, so without `.group_by` their type is
+nullable: write `(sum(.x) ?? 0)`.
+
+### F.12 Window functions
+
+A window function computes a value from related rows but keeps every row (§11.4). It is
+written as a call followed by `.over(partition_by: keys, order_by: keys)`; both arguments are optional
+and take one expression or a list. Window functions can only appear in `.select(…)` and `.order_by(…)`.
+Every one except the aggregates needs `order_by:`.
+
+| Signature | Result | The value for each row |
+|---|---|---|
+| `row_number().over(…)` | `i64` | 1, 2, 3, … in window order. |
+| `rank().over(…)` | `i64` | The position, with gaps after ties (1, 1, 3). |
+| `dense_rank().over(…)` | `i64` | The position, without gaps (1, 1, 2). |
+| `percent_rank().over(…)` | `f64` | `(rank - 1) / (rows - 1)`, from 0 to 1. |
+| `cume_dist().over(…)` | `f64` | The fraction of rows up to and including this one. |
+| `ntile(n).over(…)` | `i64` | The bucket from 1 to `n` (`n` is a positive literal). |
+| `lag(x [, k [, default]]).over(…)` | type of `x` | `x` of the row `k` rows before (default 1). NULL when there is none, unless a default is given. |
+| `lead(x [, k [, default]]).over(…)` | type of `x` | `x` of the row `k` rows after. |
+| `first_value(x).over(…)` | type of `x` | `x` of the first row of the window. |
+| `count(…)`, `sum(…)`, `avg(…)`, `min(…)`, `max(…)` with `.over(…)` | as in F.11 | The aggregate over the window; every row is kept. |
+
+```yql
+Music.Artist.where(.ArtistId < 4).select(.Name, row_number().over(order_by: .Name) as n, rank().over(order_by: .Name) as r, lag(.Name).over(order_by: .Name) as prev, lead(.Name).over(order_by: .Name) as next, first_value(.Name).over(order_by: .Name) as first)!;
+Music.Artist.where(.ArtistId < 4).select(.ArtistId, dense_rank().over(order_by: .ArtistId) as dr, percent_rank().over(order_by: .ArtistId) as pr, cume_dist().over(order_by: .ArtistId) as cd, ntile(2).over(order_by: .ArtistId) as nt, count().over(order_by: .ArtistId) as running)!;
+Music.Track.where(.TrackId <= 5).select(.Name, count().over(partition_by: .AlbumId) as album_tracks, row_number().over(partition_by: .AlbumId, order_by: .Milliseconds.desc()) as pos)!;
+```
+
+For the three artists, `row_number` gives `1 2 3`, `prev` is empty for the first row and `next`
+is empty for the last.
+
+### F.13 Keywords that build values and queries
+
+These are not functions, but you will look for them here.
+
+| Form | What it does | More |
+|---|---|---|
+| `fn f(p: T) = q;` | A template: a function that returns a query and is inlined where called. | §13.1 |
+| `fn f(p: T) = q!;` | An exported function: a named, prepared statement with parameters. | §13.2 |
+| `alias name = expr;` | A name for an expression or query, replaced inline. No SQL of its own. | §12 |
+| `let name = q;` | A named query, written as a CTE (a named subquery) of the statements that use it. `let rec` makes it recursive. | §12.1, §12.2 |
+| `if c { a } else { b }` | A value chosen by a condition (SQL `CASE`). | §8.9 |
+| `match x { v => a, _ => b }` | A value chosen by comparing `x` with several cases (SQL `CASE`). | §8.9 |
+| `Db.values([{ … }, …])` | A small table of constants, written in the query. | §12.4 |
+| `raw<T>("sql", slots…)` | A piece of SQL you write yourself, with values only in bound `{}` slots. | §8.12 |
+| `#allow(lint, "reason")` | Silences one lint for the next item, with a recorded reason. | §16.4 |
+
+```yql
+alias long = .Milliseconds > 300000;
+let big = Music.Track.where(.Milliseconds > 600000).select(.TrackId, .Name);
+
+fn tracks_longer_than(ms: i64) = Music.Track.where(.Milliseconds > ms);
+fn long_names(ms: i64) = tracks_longer_than(ms).select(.Name).limit(10)!;
+
+Music.Track.where(long).select(.TrackId, if .Milliseconds > 600000 { "long" } else { "short" } as kind).limit(3)!;
+Music.Track.where(.TrackId < 4).select(match .MediaTypeId { 1 => "mpeg", 2 => "protected", _ => "other" } as media)!;
+big.where(.TrackId < 1000).select(.Name)!;
+```
+
+---
+
