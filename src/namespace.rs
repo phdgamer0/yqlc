@@ -8,7 +8,7 @@
 //! `lib.Music.Track` for a database) becomes the single name `lib.name`. A `.` cannot be part of
 //! a name the parser reads, so these names never clash with the file's own.
 use crate::ast::{Arg, Expr, ExprKind, FnDef, Ident, Item, ItemKind, Pattern, TypeArg, TypeExpr};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The names an item defines at the top level.
 pub fn defined_name(item: &Item) -> Option<&str> {
@@ -50,14 +50,23 @@ pub fn prefix_items(items: &mut [Item], prefix: &str) {
     }
 }
 
-/// Rewrites `ns.name` chains in the items of a file into single names, for its namespaces `ns`
-/// (and the namespaces inside them, `ns.inner`).
-pub fn qualify_items(items: &mut [Item], namespaces: &HashSet<String>) {
+/// Rewrites `ns.name` chains in the items of a file into single names: `namespaces` maps each
+/// namespace as the file writes it (`lib`, `lib.inner`) to the prefix of its definitions' names.
+pub fn qualify_items(items: &mut [Item], namespaces: &HashMap<String, String>) {
     if namespaces.is_empty() {
         return;
     }
     for item in items.iter_mut() {
         let mut q = Qualifier { namespaces, bound: Vec::new() };
+        if let ItemKind::Tx { db, .. } = &mut item.kind
+            && db.name.contains('.')
+        {
+            // `lib.Db.tx { … }`: the parser joined the names
+            let path: Vec<Ident> = db.name.split('.').map(|n| Ident { name: n.to_string(), span: db.span.clone() }).collect();
+            if let Some(k) = q.namespace_len(&path) {
+                db.name = q.joined(&path[..=k]).name;
+            }
+        }
         match &mut item.kind {
             ItemKind::Alias { value, .. } | ItemKind::Let { value, .. } | ItemKind::Fire { expr: value, .. } | ItemKind::Bare { expr: value } => q.expr(value),
             ItemKind::TypeDef { fields, .. } => {
@@ -230,7 +239,7 @@ impl Renamer<'_> {
 
 /// Turns `ns.name` chains into the single name `ns.name`.
 struct Qualifier<'a> {
-    namespaces: &'a HashSet<String>,
+    namespaces: &'a HashMap<String, String>,
     bound: Vec<String>,
 }
 
@@ -254,11 +263,17 @@ impl Qualifier<'_> {
         if path.len() < 2 || self.bound.iter().any(|b| *b == path[0].name) {
             return None;
         }
-        (1..path.len()).rev().find(|&k| self.namespaces.contains(&path[..k].iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(".")))
+        (1..path.len()).rev().find(|&k| self.namespaces.contains_key(&Self::written(&path[..k])))
     }
 
-    fn joined(path: &[Ident]) -> Ident {
-        Ident { name: path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."), span: path[0].span.start..path[path.len() - 1].span.end }
+    fn written(path: &[Ident]) -> String {
+        path.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(".")
+    }
+
+    /// `ns.name` (a namespace path and one name after it) as the definition's name.
+    fn joined(&self, path: &[Ident]) -> Ident {
+        let (ns, name) = path.split_at(path.len() - 1);
+        Ident { name: format!("{}.{}", self.namespaces[&Self::written(ns)], name[0].name), span: path[0].span.start..path[path.len() - 1].span.end }
     }
 
     fn func(&mut self, def: &mut FnDef) {
@@ -271,8 +286,15 @@ impl Qualifier<'_> {
         let before = self.bound.len();
         self.bound.extend(def.params.iter().map(|p| p.name.name.clone()));
         for l in &mut def.locals {
-            self.bound.push(l.name.name.clone());
-            self.expr(&mut l.value);
+            // a `let rec` sees its own name; the others see the locals before them
+            if l.rec {
+                self.bound.push(l.name.name.clone());
+                self.expr(&mut l.value);
+            }
+            else {
+                self.expr(&mut l.value);
+                self.bound.push(l.name.name.clone());
+            }
         }
         self.expr(&mut def.body);
         self.bound.truncate(before);
@@ -281,7 +303,7 @@ impl Qualifier<'_> {
     fn ty(&mut self, t: &mut TypeExpr) {
         if let Some(k) = self.namespace_len(&t.path) {
             let rest = t.path.split_off(k + 1);
-            t.path = std::iter::once(Self::joined(&t.path)).chain(rest).collect();
+            t.path = std::iter::once(self.joined(&t.path)).chain(rest).collect();
         }
         for a in &mut t.args {
             if let TypeArg::Ty(inner) = a {
@@ -297,14 +319,14 @@ impl Qualifier<'_> {
         {
             path.push(name.clone());
             if self.namespace_len(&path) == Some(path.len() - 1) {
-                e.kind = ExprKind::Call { name: Self::joined(&path), args: std::mem::take(args) };
+                e.kind = ExprKind::Call { name: self.joined(&path), args: std::mem::take(args) };
             }
         }
         // `ns.name…`: the name `ns.name`, then the members after it
         if let Some(path) = chain(e)
             && let Some(k) = self.namespace_len(&path)
         {
-            let mut out = Expr { kind: ExprKind::Name(Self::joined(&path[..=k])), span: path[0].span.start..path[k].span.end };
+            let mut out = Expr { kind: ExprKind::Name(self.joined(&path[..=k])), span: path[0].span.start..path[k].span.end };
             for m in &path[k + 1..] {
                 let span = out.span.start..m.span.end;
                 out = Expr { kind: ExprKind::Member { recv: Box::new(out), name: m.clone() }, span };

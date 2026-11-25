@@ -226,22 +226,37 @@ fn normalize(p: &Path) -> PathBuf {
 }
 
 /// Replaces each `use "file";` by that file's definitions (docs/SPEC.md §1). A file is
-/// imported once; a cycle is an error. Database paths in an imported file are relative to it.
+/// imported once per namespace; a cycle is an error. Database paths in an imported file are
+/// relative to it. `use "file" as lib;` puts the definitions under `lib` (`namespace.rs`).
 struct Importer<'a> {
     loader: &'a dyn SchemaLoader,
     modules: Modules,
-    done: std::collections::HashSet<String>,
+    /// Imports already expanded, by (the namespace they go into, the file): the prefix their
+    /// definitions got in the importing file (None without `as`), and the namespaces they make
+    /// visible there. A second import of the same file into the same namespace reuses them.
+    done: std::collections::HashMap<(String, String), (Option<String>, Namespaces)>,
+    /// The file each full namespace prefix belongs to: two different files imported as `lib`
+    /// (by different files) get different prefixes (`lib`, `lib~2`).
+    taken: std::collections::HashMap<String, String>,
     stack: Vec<String>,
     diags: Vec<Diagnostic>,
 }
 
+/// The namespaces a file can name: `lib` or `lib.inner` as written there, to the prefix of the
+/// definitions' names in that file's items.
+type Namespaces = std::collections::HashMap<String, String>;
+
+fn join_ns(ns: &str, name: &str) -> String {
+    if ns.is_empty() { name.to_string() } else { format!("{ns}.{name}") }
+}
+
 impl Importer<'_> {
-    /// `ns`: the namespace the items end up in (`lib` for `use "x" as lib;`, nested ones joined
-    /// with `.`), so a file imported under two names, or with and without one, is read for each.
-    fn expand(&mut self, items: Vec<ast::Item>, dir: &Path, top_use: Option<&diag::Span>, ns: &str) -> Vec<ast::Item> {
+    /// `ns`: the full prefix of the namespace the items end up in (`lib` for `use "x" as lib;`,
+    /// nested ones joined with `.`). Returns the items and the namespaces the file can name.
+    fn expand(&mut self, items: Vec<ast::Item>, dir: &Path, top_use: Option<&diag::Span>, ns: &str) -> (Vec<ast::Item>, Namespaces) {
         let mut out = Vec::new();
-        // the namespaces of this file, and the ones inside them (`lib.inner`)
-        let mut namespaces: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut namespaces = Namespaces::new();
+        let mut aliases: Vec<ast::Ident> = Vec::new();
         let own: std::collections::HashSet<String> = items.iter().filter_map(namespace::defined_name).map(str::to_string).collect();
         for item in items {
             let ast::ItemKind::Use { path, path_span, alias } = &item.kind else {
@@ -249,11 +264,11 @@ impl Importer<'_> {
                 continue;
             };
             if let Some(a) = alias {
-                let taken = own.contains(&a.name) || namespaces.contains(&a.name);
-                if taken {
+                if own.contains(&a.name) || aliases.iter().any(|x| x.name == a.name) {
                     self.diags.push(Diagnostic::error("E0205", format!("`{}` is already a name of this file", a.name)).primary(a.span.clone(), "this name is taken").help("import the file under another name"));
                     continue;
                 }
+                aliases.push(a.clone());
             }
             let rel = normalize(&dir.join(path));
             let shown = rel.display().to_string();
@@ -268,17 +283,33 @@ impl Importer<'_> {
                 self.diags.push(Diagnostic::error("E0209", format!("`{shown}` imports itself")).primary(path_span.clone(), "an import cycle").note("a file cannot import a file that imports it"));
                 continue;
             }
-            let inner_ns = match alias {
-                Some(a) if ns.is_empty() => a.name.clone(),
-                Some(a) => format!("{ns}.{}", a.name),
-                None => ns.to_string(),
+            let intended = alias.as_ref().map_or_else(|| ns.to_string(), |a| join_ns(ns, &a.name));
+            let visible = |prefix: &Option<String>, inner: &Namespaces, namespaces: &mut Namespaces| match (alias, prefix) {
+                (Some(a), Some(p)) => {
+                    namespaces.insert(a.name.clone(), p.clone());
+                    for (k, v) in inner {
+                        namespaces.insert(format!("{}.{k}", a.name), format!("{p}.{v}"));
+                    }
+                }
+                // a plain import is as if written here: its namespaces are this file's
+                _ => namespaces.extend(inner.iter().map(|(k, v)| (k.clone(), v.clone()))),
             };
-            if let Some(a) = alias {
-                namespaces.insert(a.name.clone());
-            }
-            if !self.done.insert(format!("{inner_ns}\u{0}{id}")) {
+            if let Some((prefix, inner)) = self.done.get(&(intended.clone(), id.clone())).cloned() {
+                visible(&prefix, &inner, &mut namespaces);
                 continue;
             }
+            // the prefix: the name written, unless another file already has that namespace
+            let prefix = alias.as_ref().map(|a| {
+                let mut p = a.name.clone();
+                let mut n = 2;
+                while self.taken.get(&join_ns(ns, &p)).is_some_and(|f| *f != id) {
+                    p = format!("{}~{n}", a.name);
+                    n += 1;
+                }
+                self.taken.insert(join_ns(ns, &p), id.clone());
+                p
+            });
+            let inner_ns = prefix.as_ref().map_or_else(|| ns.to_string(), |p| join_ns(ns, p));
             let use_span = top_use.cloned().unwrap_or_else(|| item.span.clone());
             let src = &mut self.modules.source;
             // a separator after the previous file, so its end-of-file position stays its own
@@ -289,21 +320,16 @@ impl Importer<'_> {
             let (prog, diags) = parse_at(&text, base);
             self.diags.extend(diags);
             let mdir = rel.parent().map(Path::to_path_buf).unwrap_or_default();
-            self.stack.push(id);
-            let mut inner = self.expand(prog.items, &mdir, Some(&use_span), &inner_ns);
+            self.stack.push(id.clone());
+            // recorded before expanding, so an import of the same file further down reuses it
+            self.done.insert((intended.clone(), id.clone()), (prefix.clone(), Namespaces::new()));
+            let (mut inner, inner_spaces) = self.expand(prog.items, &mdir, Some(&use_span), &inner_ns);
             self.stack.pop();
-            if let Some(a) = alias {
-                namespace::prefix_items(&mut inner, &a.name);
-                // the namespaces inside it are reached through it: `lib.inner.name`
-                for it in &inner {
-                    if let Some(n) = namespace::defined_name(it) {
-                        let parts: Vec<&str> = n.split('.').collect();
-                        for k in 2..parts.len() {
-                            namespaces.insert(parts[..k].join("."));
-                        }
-                    }
-                }
+            self.done.insert((intended, id), (prefix.clone(), inner_spaces.clone()));
+            if let Some(p) = &prefix {
+                namespace::prefix_items(&mut inner, p);
             }
+            visible(&prefix, &inner_spaces, &mut namespaces);
             for mut it in inner {
                 match &mut it.kind {
                     // a path relative to this file (items of files it imports were rewritten there)
@@ -326,6 +352,12 @@ impl Importer<'_> {
                 }
                 it.imported = true;
                 out.push(it);
+            }
+        }
+        // a namespace named like a definition a plain import brought in
+        for a in &aliases {
+            if out.iter().any(|it| it.imported && namespace::defined_name(it) == Some(a.name.as_str())) {
+                self.diags.push(Diagnostic::error("E0205", format!("`{}` is already a name of this file", a.name)).primary(a.span.clone(), "a file imported here defines it").help("import the file under another name"));
             }
         }
         // `lib.name` in this file's own items (imported ones were rewritten in their file)
@@ -352,7 +384,7 @@ impl Importer<'_> {
             merged.push(it);
         }
         merged.extend(mine);
-        merged
+        (merged, namespaces)
     }
 }
 
@@ -362,8 +394,8 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     if prog.items.iter().any(|i| matches!(i.kind, ast::ItemKind::Use { .. })) {
         // the main file itself is on the stack: importing it back is a cycle
         let main_id = Path::new(file_name).file_name().and_then(|n| loader.read_module(&n.to_string_lossy()).ok()).map(|m| m.0);
-        let mut imp = Importer { loader, modules: Modules { source: src.to_string(), files: Vec::new() }, done: Default::default(), stack: main_id.into_iter().collect(), diags: Vec::new() };
-        prog.items = imp.expand(std::mem::take(&mut prog.items), Path::new(""), None, "");
+        let mut imp = Importer { loader, modules: Modules { source: src.to_string(), files: Vec::new() }, done: Default::default(), taken: Default::default(), stack: main_id.into_iter().collect(), diags: Vec::new() };
+        prog.items = imp.expand(std::mem::take(&mut prog.items), Path::new(""), None, "").0;
         diags.extend(imp.diags);
         modules = imp.modules;
     }

@@ -66,6 +66,18 @@ fn infix_bp(t: T) -> Option<(u8, u8, BinOp)> {
 
 const PREFIX_BP: u8 = 13;
 
+/// `a` or `a.b.c` as one name `a.b.c` (bare names and members only).
+fn dotted_name(e: &Expr) -> Option<Ident> {
+    match &e.kind {
+        ExprKind::Name(id) => Some(id.clone()),
+        ExprKind::Member { recv, name } => {
+            let r = dotted_name(recv)?;
+            Some(Ident { name: format!("{}.{}", r.name, name.name), span: r.span.start..name.span.end })
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Parser<'a> {
     pub fn new(toks: &'a [Token], lex_errors: Vec<usize>) -> Self {
         Self { toks, pos: 0, depth: 0, lex_errors, stmt_start: 0, docs: Vec::new(), last_item_end: 0, split_gte: None, inner_attrs: Vec::new(), diags: Vec::new() }
@@ -366,9 +378,10 @@ impl<'a> Parser<'a> {
                 if self.at(T::LBrace) {
                     if let ExprKind::Member { recv, name } = &expr.kind
                         && name.name == "tx"
-                        && let ExprKind::Name(db) = &recv.kind
+                        && let Some(db) = dotted_name(recv)
                     {
-                        return self.tx_block(db.clone());
+                        // `lib.Db.tx { … }` names the database of a file imported as `lib`
+                        return self.tx_block(db);
                     }
                     let s = self.peek().span.clone();
                     self.err(Diagnostic::error("E0101", "unexpected block").primary(s, "a `{ … }` block can only follow `DB.tx`").help("transactions are written `DB.tx { stmt!; stmt!; }`"));
@@ -827,10 +840,6 @@ impl<'a> Parser<'a> {
             }
             path.push(m);
         };
-        if path.len() > 2 {
-            self.err(Diagnostic::error("E0101", "a trigger is on a table, `Db.Table`, or a view").primary(path[0].span.start..path[path.len() - 1].span.end, "too many names"));
-            return Err(Reported);
-        }
         let (timing, event) = method.name.split_once('_').expect("every event name has a `_`");
         let (timing, event) = match (timing, event) {
             ("before", e) => (TriggerTiming::Before, e),
@@ -894,13 +903,18 @@ impl<'a> Parser<'a> {
             self.err(Diagnostic::error("E0101", "a trigger needs `.run(row => { … })`").primary(at..at, "the statements it runs are missing").help("e.g. `.run(new => { Db.Log.insert({ … })!; })`"));
             return Err(Reported);
         };
-        let (db, target) = if path.len() == 2 {
-            let d = path.remove(0);
-            (Some(Expr { span: d.span.clone(), kind: ExprKind::Name(d) }), path.remove(0))
-        }
-        else {
-            (None, path.remove(0))
-        };
+        // `Db.Table`, or `lib.Db.Table` for a database of a file imported as `lib`
+        let target = path.pop().expect("at least one name");
+        let db = (!path.is_empty()).then(|| {
+            let mut names = path.into_iter();
+            let first = names.next().expect("not empty");
+            let mut e = Expr { span: first.span.clone(), kind: ExprKind::Name(first) };
+            for n in names {
+                let span = e.span.start..n.span.end;
+                e = Expr { kind: ExprKind::Member { recv: Box::new(e), name: n }, span };
+            }
+            e
+        });
         let span = start..self.prev_end();
         Ok(Expr { kind: ExprKind::CreateTrigger(Box::new(CreateTrigger { db, name: name.clone(), timing, event, of, target, when, params, body, head_span })), span })
     }

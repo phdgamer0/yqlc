@@ -472,3 +472,33 @@ fn use_as_puts_definitions_under_a_name() {
     let (c, _) = compile_main(&dir2, "use \"./l.yql\" as l;\nfn l_f() -> i64 = l.M.Genre.where(.GenreId == 2).select(count() as n)!;\n");
     assert!(c.diags.iter().any(|d| d.code_str() == "E0205"), "{:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
 }
+
+#[test]
+fn namespaces_belong_to_their_file() {
+    let dir = module_dir(
+        "ns2",
+        &[
+            ("lib/db.yql", &format!("#M = sqlite(\"{CHINOOK}\");\nuse \"./inner.yql\" as inner;\nfn twice(x: i64) = inner.double(x);\n")),
+            ("lib/inner.yql", "fn double(x: i64) = x * 2;\n"),
+            ("c.yql", "fn only_c(x: i64) = x + 100;\nfn double(x: i64) = x * 3;\n"),
+            ("b.yql", "use \"./lib/db.yql\" as lib;\nfn bf(x: i64) = lib.inner.double(x);\n"),
+            ("b2.yql", "use \"./c.yql\" as lib;\nfn b2f(x: i64) = lib.only_c(x) + lib.double(x);\n"),
+        ],
+    );
+    let ok = |main: &str| {
+        let (c, src) = compile_main(&dir, main);
+        assert!(c.diags.iter().all(|d| d.severity != yqlc::diag::Severity::Error), "{}", yqlc::render_human(&c, "main.yql", &src, false, false));
+        c
+    };
+    // the same file in the same namespace twice: nested namespaces still reachable, in both orders
+    ok("use \"./b.yql\";\nuse \"./lib/db.yql\" as lib;\nfn g(x: i64) = lib.inner.double(x) + bf(x);\n");
+    ok("use \"./lib/db.yql\" as lib;\nuse \"./b.yql\";\nfn g(x: i64) = lib.inner.double(x) + bf(x);\n");
+    // another file's `lib` is another library: no clash, and no leak
+    ok("use \"./b2.yql\";\nuse \"./lib/db.yql\" as lib;\nfn g(x: i64) = lib.twice(x) + b2f(x);\n");
+    let (c, _) = compile_main(&dir, "use \"./b2.yql\";\nuse \"./lib/db.yql\" as lib;\nfn g(x: i64) = lib.only_c(x);\ng(1)!;\n");
+    assert!(c.diags.iter().any(|d| d.code_str() == "E0203"));
+    // a transaction and a trigger on a database of the namespace
+    ok("use \"./lib/db.yql\" as lib;\nlib.M.tx {\n    lib.M.Genre.where(.GenreId == 1).update({ Name: \"x\" })!;\n}\nlet trigger tg = lib.M.Genre.after_insert().run(new => { lib.M.Genre.where(.GenreId == new.GenreId + lib.twice(1)).delete()!; })!;\n");
+    // a local alias named like the namespace sees the namespace in its own value
+    ok(&format!("use \"./lib/db.yql\" as lib;\n#N = sqlite(\"{CHINOOK}\");\nfn f() -> i64 {{\n    alias lib = lib.twice(2);\n    N.Genre.where(.GenreId == lib).select(count() as n)!\n}}\n"));
+}

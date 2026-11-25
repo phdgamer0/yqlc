@@ -1557,8 +1557,13 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   local `alias` / `let` is not a use. In the importing file, `ns.name` (and `ns.inner.name` for a
   file imported by the imported file as `inner`, and `ns.Db.Table`) refers to them, in expressions,
   calls (`ns.f(x)`) and types (`Query<ns.T>`), unless `ns` is a lambda parameter, fn parameter or
-  local there. `ns` may not be a name the importing file defines or a second namespace of it (E0205).
-  A file is read once per namespace: imported under two names, or with and without one, its
+  local there; also `ns.Db.tx { … }` and triggers on `ns.Db.Table`. `ns` may not be a name the
+  importing file defines (also through a plain `use`) or a second namespace of it (E0205).
+  A namespace belongs to the file that writes it: a plain `use` makes the imported file's
+  namespaces the importer's too (as if written there), but two files that each import a different
+  file as `lib` get separate namespaces (the second one's definitions are named `lib~2.name`
+  internally, which diagnostics show). A file is read once per namespace: imported into the same
+  namespace again (by any file) it adds nothing; under two names, or with and without one, its
   definitions exist once under each (its databases are then separate database names). An exported
   fn `ns.f` is exported as `ns_f`; two exports of one database with the same name are E0205.
 - Diagnostics in an imported file point into it (`--> lib/x.yql:4:25`). In the language server

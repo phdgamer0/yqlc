@@ -477,6 +477,11 @@ cat.Music.Track.where(cat.long && long).select(.Name)!;
   are E0205.
 - The name may not be a name the importing file defines (E0205), and a lambda parameter of the same
   name hides it.
+- A namespace belongs to the file that writes it. Two files of a program may each import a
+  different library as `lib`; each sees its own. (A plain `use` of a file brings that file's
+  namespaces along, as if its text were written there.)
+- Transactions and triggers work on the namespace's databases too: `cat.Music.tx { … }`,
+  `let trigger t = cat.Music.Track.after_insert()…`.
 - A file may be imported under several names, and with and without one: each import gets its own
   copy of the definitions, databases included (`cat.Music` and `Music` are separate database
   names even for one file, so a query cannot combine their tables; use one of them).
