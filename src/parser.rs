@@ -333,8 +333,9 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let p = self.expect(T::String, "a file path such as `\"./common.yql\"`")?;
                 let (path, path_span) = (p.value.clone(), p.span.clone());
+                let alias = if self.eat(T::As) { Some(self.ident("a name for the file's definitions, e.g. `lib`")?) } else { None };
                 self.expect_semi()?;
-                Ok(Some(ItemKind::Use { path, path_span }))
+                Ok(Some(ItemKind::Use { path, path_span, alias }))
             }
             T::Tx | T::Create | T::Rec => {
                 let span = t.span.clone();

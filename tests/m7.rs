@@ -430,3 +430,45 @@ fn nested_imports_and_file_ends() {
     let shown = yqlc::render_human(&c, "main.yql", &src, false, false);
     assert!(shown.contains("--> e.yql:"), "{shown}");
 }
+
+#[test]
+fn use_as_puts_definitions_under_a_name() {
+    let lib = format!(
+        "#M = sqlite(\"{CHINOOK}\");\nuse \"./inner.yql\" as inner;\nalias long = .Milliseconds > 1000000;\ntype OnlyName = {{ Name: String<200> }};\nlet longest = M.Track.where(long).select(.Name, .Milliseconds);\n#allow(unenforced_types, \"x\")\nfn names(q: Query<M.Track>) = q.select(.Name);\n#allow(unenforced_types, \"x\")\nfn count_long() -> i64 = M.Track.where(long).select(count() as n)!;\nfn twice(x: i64) = inner.double(x);\n"
+    );
+    let dir = module_dir(
+        "as",
+        &[
+            ("lib/db.yql", lib.as_str()),
+            ("lib/inner.yql", "fn double(x: i64) = x * 2;\n"),
+        ],
+    );
+    // the main file has its own `long`, `M` and `names`: no clash with the library's
+    let main = "use \"./lib/db.yql\" as lib;\n#M = sqlite(\"../../../test_db/Chinook_Sqlite.sqlite\");\nalias long = .Milliseconds > 10;\nfn names() = 1;\n\
+                #allow(unenforced_types, \"x\")\nlib.names(lib.M.Track.where(lib.long)).order_by(.Name).limit(1)!;\n\
+                #allow(unenforced_types, \"x\")\nlib.longest.all_rows().order_by(.Name).limit(1).select(.Name)!;\n\
+                fn first(q: Query<lib.OnlyName>) -> Query<lib.OnlyName> = q.where(.Name.len() > 0);\n\
+                #allow(unenforced_types, \"x\")\nfirst(lib.M.Track.where(.TrackId == lib.twice(1)).select(.Name)).select(.Name)!;\n\
+                #allow(unenforced_types, \"x\")\nlib.M.Track.where(.TrackId == lib.inner.double(2)).select(.Name)!;\n";
+    let (c, src) = compile_main(&dir, &main.replace("../../../test_db/Chinook_Sqlite.sqlite", CHINOOK));
+    let unused: Vec<String> = c.diags.iter().map(|d| d.code_str()).filter(|c| c != "unused_alias" && c != "unused_fn" && c != "unused_db").collect();
+    assert!(unused.is_empty(), "{}", yqlc::render_human(&c, "main.yql", &src, false, false));
+    let lib_out = c.outputs.iter().find(|o| o.name == "lib.M").expect("the library's database");
+    assert!(lib_out.sql.contains("-- name: lib_count_long :one"), "{}", lib_out.sql);
+    // a name bound by a lambda hides the namespace
+    let (c, _) = compile_main(&dir, "use \"./lib/db.yql\" as lib;\n#allow(unenforced_types, \"x\")\nlib.M.Track.where(lib => lib.TrackId == 1).select(.Name)!;\n");
+    assert!(c.diags.iter().all(|d| d.code_str() != "E0203"), "{:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+    // the namespace's name is taken
+    let (c, _) = compile_main(&dir, "use \"./lib/db.yql\" as lib;\nalias lib = .TrackId > 1;\n");
+    assert!(c.diags.iter().any(|d| d.code_str() == "E0205"));
+    // without the name, the definitions are not visible
+    let (c, _) = compile_main(&dir, "use \"./lib/db.yql\" as lib;\nlongest.all_rows().select(.Name)!;\n");
+    assert!(c.diags.iter().any(|d| d.code_str() == "E0203"));
+    // the same file with and without a name, and under two names
+    let (c, src) = compile_main(&dir, "use \"./lib/inner.yql\";\nuse \"./lib/inner.yql\" as a;\nuse \"./lib/inner.yql\" as b;\nfn f(x: i64) = double(x) + a.double(x) + b.double(x);\n");
+    assert!(c.diags.iter().all(|d| d.severity != yqlc::diag::Severity::Error), "{}", yqlc::render_human(&c, "main.yql", &src, false, false));
+    // two exports with one name
+    let dir2 = module_dir("as2", &[("l.yql", &format!("#M = sqlite(\"{CHINOOK}\");\nfn f() -> i64 = M.Genre.where(.GenreId == 1).select(count() as n)!;\n"))]);
+    let (c, _) = compile_main(&dir2, "use \"./l.yql\" as l;\nfn l_f() -> i64 = l.M.Genre.where(.GenreId == 2).select(count() as n)!;\n");
+    assert!(c.diags.iter().any(|d| d.code_str() == "E0205"), "{:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+}

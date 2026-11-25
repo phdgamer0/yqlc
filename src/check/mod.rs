@@ -1233,7 +1233,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let span = def.body.span.clone();
         let ctes = self.take_ctes();
         let result_type = def.ret.as_ref().filter(|r| r.path.len() == 1 && self.types.get(&r.path[0].name).is_some_and(|t| t.members.is_none())).map(|r| r.path[0].name.clone());
-        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params, result_type }), tx: None, one, ctes })
+        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.replace('.', "_"), doc: def.doc.clone(), params: export_params, result_type }), tx: None, one, ctes })
     }
 
     /// `let name = query;` and `let rec name = base.union_all(step);`: a named query (CTE), usable

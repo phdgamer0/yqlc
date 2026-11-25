@@ -77,7 +77,8 @@ pub enum ItemKind {
     /// `let trigger x = Db.T.after_insert().run(new => { … })!;` (the value is a `CreateTrigger`).
     Let { name: Ident, value: Expr, rec: bool, life: LetLife },
     /// `use "./common.yql";`: replaced by the definitions of that file before checking.
-    Use { path: String, path_span: Span },
+    /// `use "./common.yql" as lib;` gives them the names `lib.name`.
+    Use { path: String, path_span: Span, alias: Option<Ident> },
     /// `type Name = { field: T, … };`: a named record type.
     TypeDef { name: Ident, fields: Vec<(Ident, TypeExpr)> },
     /// `type Name = enum("a", "b");`: text that is one of these values.

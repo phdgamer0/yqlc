@@ -5,6 +5,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `use "path" as ns;`: namespaced imports (`ns.name`, `ns.f(x)`, `Query<ns.T>`); exported fns of such a file are exported as `ns_f`.
+
 ## [0.1.1] - 2026-11-21
 
 ### Added

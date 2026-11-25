@@ -7,6 +7,7 @@ pub mod diag;
 pub mod explain;
 pub mod facts;
 pub mod fmt;
+pub mod namespace;
 pub mod fix;
 pub mod ide;
 pub mod ir;
@@ -235,13 +236,25 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
-    fn expand(&mut self, items: Vec<ast::Item>, dir: &Path, top_use: Option<&diag::Span>) -> Vec<ast::Item> {
+    /// `ns`: the namespace the items end up in (`lib` for `use "x" as lib;`, nested ones joined
+    /// with `.`), so a file imported under two names, or with and without one, is read for each.
+    fn expand(&mut self, items: Vec<ast::Item>, dir: &Path, top_use: Option<&diag::Span>, ns: &str) -> Vec<ast::Item> {
         let mut out = Vec::new();
+        // the namespaces of this file, and the ones inside them (`lib.inner`)
+        let mut namespaces: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let own: std::collections::HashSet<String> = items.iter().filter_map(namespace::defined_name).map(str::to_string).collect();
         for item in items {
-            let ast::ItemKind::Use { path, path_span } = &item.kind else {
+            let ast::ItemKind::Use { path, path_span, alias } = &item.kind else {
                 out.push(item);
                 continue;
             };
+            if let Some(a) = alias {
+                let taken = own.contains(&a.name) || namespaces.contains(&a.name);
+                if taken {
+                    self.diags.push(Diagnostic::error("E0205", format!("`{}` is already a name of this file", a.name)).primary(a.span.clone(), "this name is taken").help("import the file under another name"));
+                    continue;
+                }
+            }
             let rel = normalize(&dir.join(path));
             let shown = rel.display().to_string();
             let (id, text) = match self.loader.read_module(&shown) {
@@ -255,7 +268,15 @@ impl Importer<'_> {
                 self.diags.push(Diagnostic::error("E0209", format!("`{shown}` imports itself")).primary(path_span.clone(), "an import cycle").note("a file cannot import a file that imports it"));
                 continue;
             }
-            if !self.done.insert(id.clone()) {
+            let inner_ns = match alias {
+                Some(a) if ns.is_empty() => a.name.clone(),
+                Some(a) => format!("{ns}.{}", a.name),
+                None => ns.to_string(),
+            };
+            if let Some(a) = alias {
+                namespaces.insert(a.name.clone());
+            }
+            if !self.done.insert(format!("{inner_ns}\u{0}{id}")) {
                 continue;
             }
             let use_span = top_use.cloned().unwrap_or_else(|| item.span.clone());
@@ -269,8 +290,20 @@ impl Importer<'_> {
             self.diags.extend(diags);
             let mdir = rel.parent().map(Path::to_path_buf).unwrap_or_default();
             self.stack.push(id);
-            let inner = self.expand(prog.items, &mdir, Some(&use_span));
+            let mut inner = self.expand(prog.items, &mdir, Some(&use_span), &inner_ns);
             self.stack.pop();
+            if let Some(a) = alias {
+                namespace::prefix_items(&mut inner, &a.name);
+                // the namespaces inside it are reached through it: `lib.inner.name`
+                for it in &inner {
+                    if let Some(n) = namespace::defined_name(it) {
+                        let parts: Vec<&str> = n.split('.').collect();
+                        for k in 2..parts.len() {
+                            namespaces.insert(parts[..k].join("."));
+                        }
+                    }
+                }
+            }
             for mut it in inner {
                 match &mut it.kind {
                     // a path relative to this file (items of files it imports were rewritten there)
@@ -295,7 +328,31 @@ impl Importer<'_> {
                 out.push(it);
             }
         }
-        out
+        // `lib.name` in this file's own items (imported ones were rewritten in their file)
+        let mut mine: Vec<ast::Item> = Vec::new();
+        let mut rest = Vec::new();
+        for it in out {
+            if it.imported {
+                rest.push((mine.len(), it));
+            }
+            else {
+                mine.push(it);
+            }
+        }
+        namespace::qualify_items(&mut mine, &namespaces);
+        // back in their order: imported items go where their `use` was
+        let mut merged = Vec::with_capacity(mine.len() + rest.len());
+        let mut mine = mine.into_iter();
+        let mut done_mine = 0;
+        for (before, it) in rest {
+            while done_mine < before {
+                merged.push(mine.next().expect("counted"));
+                done_mine += 1;
+            }
+            merged.push(it);
+        }
+        merged.extend(mine);
+        merged
     }
 }
 
@@ -306,7 +363,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
         // the main file itself is on the stack: importing it back is a cycle
         let main_id = Path::new(file_name).file_name().and_then(|n| loader.read_module(&n.to_string_lossy()).ok()).map(|m| m.0);
         let mut imp = Importer { loader, modules: Modules { source: src.to_string(), files: Vec::new() }, done: Default::default(), stack: main_id.into_iter().collect(), diags: Vec::new() };
-        prog.items = imp.expand(std::mem::take(&mut prog.items), Path::new(""), None);
+        prog.items = imp.expand(std::mem::take(&mut prog.items), Path::new(""), None, "");
         diags.extend(imp.diags);
         modules = imp.modules;
     }
@@ -367,6 +424,27 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
     let mut seen = std::collections::HashSet::new();
     diags.retain(|d| seen.insert((d.code_str(), d.message.clone(), d.primary_span().map(|s| (s.start, s.end)))));
 
+    // an exported fn of a file imported as `lib` is exported as `lib_name`, which may be the name
+    // of another exported fn
+    {
+        let mut seen: std::collections::HashMap<(&str, &str), &diag::Span> = std::collections::HashMap::new();
+        for s in &checked.stmts {
+            if let Some(e) = &s.export {
+                match seen.get(&(s.db.as_str(), e.name.as_str())) {
+                    Some(first) => diags.push(
+                        Diagnostic::error("E0205", format!("two exported fns are called `{}`", e.name))
+                            .primary(s.span.clone(), "exported again here")
+                            .secondary((*first).clone(), "first exported here")
+                            .note("a fn of a file imported as `lib` is exported as `lib_name`")
+                            .help("rename one of them"),
+                    ),
+                    None => {
+                        seen.insert((s.db.as_str(), e.name.as_str()), &s.span);
+                    }
+                }
+            }
+        }
+    }
     let mut outputs = Vec::new();
     if diags.iter().any(|d| d.severity == Severity::Error) {
         return Compiled { outputs, statements, lets, diags, modules };
