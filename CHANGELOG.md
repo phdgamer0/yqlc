@@ -5,8 +5,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-26
+
 ### Added
 
+- The book starts from zero: chapter 0 teaches databases, SQL and YQL to readers who know neither, and Appendix F lists every function and method.
 - `use "path" as ns;`: namespaced imports (`ns.name`, `ns.f(x)`, `Query<ns.T>`); exported fns of such a file are exported as `ns_f`. The language server completes and hovers the definitions of imported files.
 
 ### Changed
@@ -75,6 +78,7 @@ The first release. The SQLite dialect is complete; PostgreSQL, MySQL and T-SQL a
 - `yqlc lsp`: diagnostics, quick fixes, completion, hovers with result types, row counts as inlay hints and formatting.
 - A VS Code extension and a Neovim plugin, with highlighting of `yql` code blocks in Markdown.
 
-[Unreleased]: https://github.com/phdgamer0/yqlc/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/phdgamer0/yqlc/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/phdgamer0/yqlc/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/phdgamer0/yqlc/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/phdgamer0/yqlc/releases/tag/v0.1.0
