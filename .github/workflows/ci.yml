@@ -13,6 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   # a snapshot that differs must fail, not be written
   INSTA_UPDATE: "no"
+  # test threads get 2 MB by default; debug builds of deeply nested checks (25 levels of inlined
+  # fns) need more on macOS. The yqlc binary runs the compiler on a 256 MB stack itself.
+  RUST_MIN_STACK: "33554432"
 
 jobs:
   test:
