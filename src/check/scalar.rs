@@ -684,8 +684,11 @@ impl<'p> Checker<'p, '_> {
                 );
             }
             else {
-                let mut d = Diagnostic::error("E0203", format!("cannot find function `{n}`")).primary(name.span.clone(), "unknown function");
-                if let Some(s) = did_you_mean(n, FUNCTIONS.iter().copied()) {
+                let shown = self.written_name(n).unwrap_or(n).to_string();
+                let mut d = Diagnostic::error("E0203", format!("cannot find function `{shown}`")).primary(name.span.clone(), "unknown function");
+                // the file's own fns (in its names), then the built-in functions
+                let own: Vec<&str> = self.fns.keys().filter_map(|f| self.written_name(f)).collect();
+                if let Some(s) = did_you_mean(&shown, own.into_iter().chain(FUNCTIONS.iter().copied())) {
                     d = d.suggest(format!("did you mean `{s}`?"), name.span.clone(), s, Applicability::MaybeIncorrect);
                 }
                 self.emit(d);

@@ -29,7 +29,7 @@ A `.yql` file goes through five stages:
 4. **Optimizer** (`src/optimizer.rs`): rewrites that never change results (SPEC §15).
 5. **Transpiler** (`src/transpiler.rs`): IR to SQLite SQL.
 
-`src/lib.rs` drives the pipeline (`compile()`) and writes the output headers and the JSON manifest. `src/main.rs` is the command-line program.
+`src/lib.rs` drives the pipeline (`compile()`) and writes the output headers and the JSON manifest. It also expands `use` before checking; `src/namespace.rs` renames the definitions of a file imported as `use "x" as ns;` to `ns.name` and turns `ns.name` chains into those names. `src/main.rs` is the command-line program.
 
 ## Source layout
 

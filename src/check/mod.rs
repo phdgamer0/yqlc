@@ -79,6 +79,15 @@ struct DbEntry {
     used: Cell<bool>,
 }
 
+/// A second declaration of a database another name already declares (the same dialect and
+/// connection, e.g. a file imported under a namespace that declares the program's database):
+/// it is that database.
+struct SameDb {
+    db: String,
+    index: usize,
+    span: Span,
+}
+
 struct AliasEntry<'p> {
     value: &'p Expr,
     index: usize,
@@ -321,6 +330,12 @@ pub struct Checker<'p, 'l> {
     src: &'p str,
     loader: &'l dyn SchemaLoader,
     dbs: HashMap<String, DbEntry>,
+    /// Names declared for a database another name already declared.
+    same_dbs: HashMap<String, SameDb>,
+    /// The namespace prefix of the file the current item is written in (`use "x" as lib;`).
+    item_ns: Option<String>,
+    /// The namespace of each item (see `item_ns`).
+    item_nss: Vec<Option<String>>,
     db_order: Vec<String>,
     aliases: HashMap<String, AliasEntry<'p>>,
     fns: HashMap<String, FnEntry<'p>>,
@@ -457,6 +472,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             src,
             loader,
             dbs: HashMap::new(),
+            same_dbs: HashMap::new(),
+            item_ns: None,
+            item_nss: Vec::new(),
             db_order: Vec::new(),
             aliases: HashMap::new(),
             fns: HashMap::new(),
@@ -575,6 +593,7 @@ impl<'p, 'l> Checker<'p, 'l> {
     /// been skipped, so "never used" lints would be unreliable.
     pub fn check_program(mut self, prog: &'p Program, syntax_errors: &[usize]) -> Checked {
         self.syntax_errors = syntax_errors.to_vec();
+        self.item_nss = prog.items.iter().map(|i| i.ns.clone()).collect();
         let syntax_errors = !syntax_errors.is_empty();
         let mut stmts = Vec::new();
         let mut exports: Vec<(usize, &'p FnDef)> = Vec::new();
@@ -598,6 +617,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.expansion_reported = false;
             self.poisoned_use = false;
             self.item_span = item.span.clone();
+            self.item_ns = item.ns.clone();
             let before = self.diags.len();
             let before_size = self.pending_size.len();
             self.lint_attrs(i, &item.attrs);
@@ -715,6 +735,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.expansion_reported = false;
             self.poisoned_use = false;
             self.item_span = item.span.clone();
+            self.item_ns = item.ns.clone();
             let before = self.diags.len();
             let before_size = self.pending_size.len();
             match self.fn_item(i, def, true) {
@@ -840,6 +861,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         self.dbs
             .get(name)
             .map(|d| d.span.clone())
+            .or_else(|| self.same_dbs.get(name).map(|d| d.span.clone()))
             .or_else(|| self.aliases.get(name).map(|a| a.span.clone()))
             .or_else(|| self.fns.get(name).map(|f| f.def.name.span.clone()))
             .or_else(|| self.ctes.get(name).map(|c| c.span.clone()))
@@ -913,8 +935,32 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     /// Warns when a parameter or local hides a top-level name.
+    /// A name as the file of the current item writes it: in a file imported as `lib`, its own
+    /// definitions are `lib.x` inside the compiler, and `x` there. None for a name of another
+    /// namespace, which that file cannot write that way.
+    fn written_name<'n>(&self, n: &'n str) -> Option<&'n str> {
+        match self.current_ns() {
+            Some(p) => n.strip_prefix(p.as_str()).and_then(|r| r.strip_prefix('.')).filter(|r| !r.contains('.')),
+            None => Some(n),
+        }
+    }
+
+    /// The namespace of the file the code being checked is written in: the item of an alias or
+    /// fn being expanded, else the current item.
+    fn current_ns(&self) -> &Option<String> {
+        self.expanding.last().and_then(|e| self.item_nss.get(e.2)).unwrap_or(&self.item_ns)
+    }
+
+    /// A name written in the current item's file, as the compiler knows it.
+    fn full_name(&self, n: &str) -> String {
+        match self.current_ns() {
+            Some(p) => format!("{p}.{n}"),
+            None => n.to_string(),
+        }
+    }
+
     fn check_shadow(&mut self, name: &Ident) {
-        if let Some(prev) = self.global_span(&name.name) {
+        if let Some(prev) = self.global_span(&self.full_name(&name.name)) {
             self.emit(
                 Diagnostic::lint(Lint::ShadowedBinding, format!("`{}` hides the top-level `{}`", name.name, name.name))
                     .primary(name.span.clone(), "this binding")
@@ -926,6 +972,13 @@ impl<'p, 'l> Checker<'p, 'l> {
 
     fn db_item(&mut self, index: usize, name: &Ident, dialect: &Ident, conn: &str, conn_span: &Span) {
         if self.duplicate_name(name) {
+            return;
+        }
+        // the same database under another name: one database (one schema model, one output)
+        let key = |d: &str, c: &str| if d == "sqlite" && c != ":memory:" { crate::normalize(std::path::Path::new(c)).display().to_string() } else { c.to_string() };
+        let same = self.db_order.iter().find(|n| self.dbs.get(*n).is_some_and(|e| e.dialect == dialect.name && key(&e.dialect, &e.conn) == key(&dialect.name, conn))).cloned();
+        if let Some(db) = same {
+            self.same_dbs.insert(name.name.clone(), SameDb { db, index, span: name.span.clone() });
             return;
         }
         let mut tables = None;
@@ -1233,7 +1286,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         let span = def.body.span.clone();
         let ctes = self.take_ctes();
         let result_type = def.ret.as_ref().filter(|r| r.path.len() == 1 && self.types.get(&r.path[0].name).is_some_and(|t| t.members.is_none())).map(|r| r.path[0].name.clone());
-        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.clone(), doc: def.doc.clone(), params: export_params, result_type }), tx: None, one, ctes })
+        Some(Stmt { db, kind, item: index, span, export: Some(Export { name: def.name.name.replace('.', "_"), doc: def.doc.clone(), params: export_params, result_type }), tx: None, one, ctes })
     }
 
     /// `let name = query;` and `let rec name = base.union_all(step);`: a named query (CTE), usable
@@ -2515,6 +2568,17 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.poisoned_use = true;
             return Val::Error;
         }
+        let same = self.same_dbs.get(&id.name).map(|s| (s.db.clone(), s.index, s.span.clone()));
+        if let Some((db, index, span)) = same {
+            if index >= self.visible {
+                self.emit(Diagnostic::error("E0203", format!("`{}` is used before it is declared", id.name)).primary(id.span.clone(), "used here").secondary(span, "declared later here"));
+                return Val::Error;
+            }
+            if let Some(e) = self.dbs.get(&db) {
+                e.used.set(true);
+            }
+            return Val::Db(db);
+        }
         if let Some(db) = self.dbs.get(&id.name) {
             db.used.set(true);
             if db.index >= self.visible {
@@ -2632,12 +2696,16 @@ impl<'p, 'l> Checker<'p, 'l> {
         if self.trigger_row_error(id) {
             return Val::Error;
         }
+        // in the names the file writes (`x`, not `lib.x`, in a file imported as `lib`)
         let candidates: Vec<&str> = self
             .dbs
             .iter()
             .filter(|(_, d)| d.index < self.visible)
             .map(|(n, _)| n.as_str())
+            .chain(self.same_dbs.iter().filter(|(_, d)| d.index < self.visible).map(|(n, _)| n.as_str()))
             .chain(self.aliases.iter().filter(|(_, a)| a.index < self.visible).map(|(n, _)| n.as_str()))
+            .chain(self.ctes.iter().filter(|(n, c)| c.index < self.visible && !n.contains('#')).map(|(n, _)| n.as_str()))
+            .filter_map(|n| self.written_name(n))
             .chain(self.locals.keys().map(|k| k.as_str()))
             .chain(row.into_iter().flat_map(|r| r.lambda.iter().map(|(n, _)| n.as_str())))
             .collect();

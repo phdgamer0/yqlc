@@ -594,8 +594,9 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(Diagnostic::error("E0347", "expected `@ref(Db.Table.Column)`").primary(target.span.clone(), "not a column of a table"));
             return Err(());
         };
-        if d.name != db {
-            let code = if self.dbs.contains_key(&d.name) { "E0204" } else { "E0203" };
+        let d_db = self.same_dbs.get(&d.name).map_or_else(|| d.name.clone(), |s| s.db.clone());
+        if d_db != db {
+            let code = if self.dbs.contains_key(&d_db) { "E0204" } else { "E0203" };
             let msg = if code == "E0204" { format!("a column of `{db}` cannot refer to `{}`", d.name) } else { format!("cannot find database `{}`", d.name) };
             self.emit(Diagnostic::error(code, msg).primary(d.span.clone(), format!("expected `{db}`")));
             return Err(());

@@ -10,6 +10,9 @@ use crate::tokenizer::{Token, TokenType as T, tokenize_str};
 /// fns and lets.
 #[derive(Default)]
 pub struct Ctx {
+    /// Namespaces of `use "x" as ns;` (and the ones inside them, `ns.inner`); the definitions of
+    /// such a file are listed under their full names (`ns.long`, `ns.Music`).
+    pub namespaces: Vec<String>,
     pub dbs: Vec<DbInfo>,
     pub aliases: Vec<(String, String)>,
     /// name, signature text, doc comment
@@ -25,14 +28,61 @@ pub struct DbInfo {
 }
 
 impl Ctx {
-    /// Reads the declarations of `src`; `load` gives the schema of a `(dialect, conn)`.
+    /// Reads the declarations of `src`; `load` gives the schema of a `(dialect, conn)`. Files it
+    /// imports with `use` are not read (see `with_imports`).
     pub fn new(src: &str, load: &mut dyn FnMut(&str, &str) -> Option<Schema>) -> Ctx {
+        let mut ctx = Ctx::default();
+        ctx.read(src, None, std::path::Path::new(""), &mut Vec::new(), load);
+        ctx
+    }
+
+    /// As `new`, and also reads the files `src` imports with `use` (paths relative to `dir`, the
+    /// directory of the file), with their definitions under their namespaces. `conn` paths of
+    /// databases in them are given to `load` relative to `dir`, like the main file's.
+    pub fn with_imports(src: &str, dir: &std::path::Path, load: &mut dyn FnMut(&str, &str) -> Option<Schema>) -> Ctx {
+        let mut ctx = Ctx::default();
+        ctx.read(src, Some(dir), std::path::Path::new(""), &mut Vec::new(), load);
+        ctx
+    }
+
+    /// The declarations of one file. `dir`: where to read its imports from (None: do not);
+    /// `rel`: its directory relative to the main file's, for database paths; `seen`: the files
+    /// on the import path, against cycles.
+    fn read(&mut self, src: &str, dir: Option<&std::path::Path>, rel: &std::path::Path, seen: &mut Vec<std::path::PathBuf>, load: &mut dyn FnMut(&str, &str) -> Option<Schema>) {
         let lexed = tokenize_str(src);
         let (prog, _) = crate::parser::parse(&lexed.tokens, Vec::new(), lexed.docs.clone());
         let text = |s: &Span| src.get(s.clone()).unwrap_or("").to_string();
-        let mut ctx = Ctx::default();
+        let ctx = self;
         for item in &prog.items {
             match &item.kind {
+                ItemKind::Use { path, alias, .. } => {
+                    let Some(dir) = dir else { continue };
+                    let file = crate::normalize(&dir.join(path));
+                    if seen.contains(&file) {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&file) else { continue };
+                    let sub_rel = crate::normalize(&rel.join(path)).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                    let mut inner = Ctx::default();
+                    seen.push(file.clone());
+                    inner.read(&text, file.parent(), &sub_rel, seen, load);
+                    seen.pop();
+                    let p = |n: &str| alias.as_ref().map_or_else(|| n.to_string(), |a| format!("{}.{n}", a.name));
+                    if let Some(a) = alias {
+                        ctx.namespaces.push(a.name.clone());
+                    }
+                    ctx.namespaces.extend(inner.namespaces.iter().map(|n| p(n)));
+                    ctx.dbs.extend(inner.dbs.into_iter().map(|d| DbInfo { name: p(&d.name), ..d }));
+                    ctx.aliases.extend(inner.aliases.into_iter().map(|(n, v)| (p(&n), v)));
+                    ctx.lets.extend(inner.lets.into_iter().map(|(n, v)| (p(&n), v)));
+                    ctx.fns.extend(inner.fns.into_iter().map(|(n, s, d)| (p(&n), s, d)));
+                }
+                ItemKind::Db { name, dialect, conn, .. } if dialect.name == "sqlite" && !std::path::Path::new(conn).is_absolute() && conn != ":memory:" && !rel.as_os_str().is_empty() => {
+                    // relative to the main file, as the compiler reads it
+                    let conn = rel.join(conn).display().to_string();
+                    let schema = load(&dialect.name, &conn);
+                    ctx.dbs.push(DbInfo { name: name.name.clone(), dialect: dialect.name.clone(), conn, schema });
+                }
                 ItemKind::Db { name, dialect, conn, .. } => {
                     let schema = load(&dialect.name, conn);
                     ctx.dbs.push(DbInfo { name: name.name.clone(), dialect: dialect.name.clone(), conn: conn.clone(), schema });
@@ -50,7 +100,35 @@ impl Ctx {
                 _ => {}
             }
         }
-        ctx
+    }
+
+    /// `ns.name` (and `ns.inner.name`, `ns.Db`) as one name token, so the rest of completion and
+    /// hover look names up as the compiler names them. The name touching `keep` (the cursor) is
+    /// left alone: it is being typed.
+    fn merge_namespaces(&self, toks: &mut Vec<Token>, keep: Option<usize>) {
+        if self.namespaces.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i + 2 < toks.len() {
+            let merge = toks[i].token_type == T::Identifier
+                && self.namespaces.contains(&toks[i].value)
+                && toks[i + 1].token_type == T::Dot
+                && toks[i + 2].is_name()
+                && keep.is_none_or(|k| toks[i + 2].span.end != k)
+                && (i == 0 || toks[i - 1].token_type != T::Dot);
+            if merge {
+                let name = toks.remove(i + 2);
+                toks.remove(i + 1);
+                let t = &mut toks[i];
+                t.value = format!("{}.{}", t.value, name.value);
+                t.span = t.span.start..name.span.end;
+                t.token_type = T::Identifier;
+                // a namespace inside it may follow: `ns.inner.name`
+                continue;
+            }
+            i += 1;
+        }
     }
 
     /// Applies a schema change of the file (`create table`, `.add_column(...)`, `.drop()`) to the
@@ -468,7 +546,8 @@ fn column_doc(table: &Table, c: &crate::schema::Column) -> String {
 
 /// Completion items at byte `offset`.
 pub fn complete(src: &str, offset: usize, ctx: &Ctx) -> Vec<Item> {
-    let toks = tokens(src);
+    let mut toks = tokens(src);
+    ctx.merge_namespaces(&mut toks, Some(offset));
     // the tokens before the cursor; a name being typed (touching the cursor) is not context
     let mut i = toks.partition_point(|t| t.span.end <= offset);
     if i > 0 && toks[i - 1].span.end == offset && toks[i - 1].is_name() {
@@ -488,6 +567,17 @@ pub fn complete(src: &str, offset: usize, ctx: &Ctx) -> Vec<Item> {
 
     if prev(1).is_some_and(|t| t.token_type == T::Dot) {
         let before = prev(2);
+        // `ns.` -> what the file imported as `ns` defines
+        if let Some(ns) = before.filter(|b| ctx.namespaces.contains(&b.value)).map(|b| b.value.clone()) {
+            let under = |n: &str| n.strip_prefix(ns.as_str()).and_then(|r| r.strip_prefix('.')).filter(|r| !r.contains('.')).map(str::to_string);
+            let mut v: Vec<Item> = Vec::new();
+            v.extend(ctx.namespaces.iter().filter_map(|n| under(n)).map(|n| item(&n, Kind::Keyword, format!("namespace {ns}.{n}"))));
+            v.extend(ctx.dbs.iter().filter_map(|d| under(&d.name).map(|n| item(&n, Kind::Database, format!("#{} = {}(\"{}\")", d.name, d.dialect, d.conn)))));
+            v.extend(ctx.aliases.iter().filter_map(|(n, val)| under(n).map(|s| item(&s, Kind::Alias, format!("alias {n} = {val}")))));
+            v.extend(ctx.lets.iter().filter_map(|(n, val)| under(n).map(|s| item(&s, Kind::Table, val.clone()))));
+            v.extend(ctx.fns.iter().filter_map(|(n, sig, doc)| under(n).map(|s| Item { label: s.clone(), kind: Kind::Function, detail: sig.clone(), doc: doc.clone(), snippet: Some(format!("{s}(${{1}})")) })));
+            return v;
+        }
         let st = statement(&toks, i.saturating_sub(1));
         let in_stmt = tables_in(ctx, &toks[st]);
         // `Db.` -> tables (and `tx`)
@@ -571,7 +661,8 @@ pub fn complete(src: &str, offset: usize, ctx: &Ctx) -> Vec<Item> {
 
 /// Hover text (markdown) for the name at byte `offset`, and the span it covers.
 pub fn hover(src: &str, offset: usize, ctx: &Ctx) -> Option<(Span, String)> {
-    let toks = tokens(src);
+    let mut toks = tokens(src);
+    ctx.merge_namespaces(&mut toks, None);
     let i = toks.iter().position(|t| t.span.start <= offset && offset <= t.span.end && t.is_name())?;
     let t = &toks[i];
     let prev = |k: usize| if i >= k { toks.get(i - k) } else { None };
@@ -653,6 +744,45 @@ mod tests {
     }
 
     const HEAD: &str = "#Music = sqlite(\"x\");\n";
+
+    #[test]
+    fn follows_imports_and_namespaces() {
+        let dir = std::env::temp_dir().join(format!("yqlc_ide_ns_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("lib/cat.yql"), "#M = sqlite(\"x\");\nuse \"./inner.yql\" as inner;\nalias long = .Milliseconds > 1;\n--- Two tracks.\nfn pick(n: i64) = n;\n").unwrap();
+        std::fs::write(dir.join("lib/inner.yql"), "fn double(x: i64) = x * 2;\n").unwrap();
+        std::fs::write(dir.join("lib/plain.yql"), "fn shared(x: i64) = x;\n").unwrap();
+        let db = concat!(env!("CARGO_MANIFEST_DIR"), "/test_db/Chinook_Sqlite.sqlite");
+        let mut conns = Vec::new();
+        let src_of = |s: &str| format!("use \"./lib/cat.yql\" as cat;\nuse \"./lib/plain.yql\";\n{s}");
+        let run = |s: &str, conns: &mut Vec<String>| {
+            let at = s.find('|').unwrap();
+            let s = s.replacen('|', "", 1);
+            let ctx = Ctx::with_imports(&s, &dir, &mut |_, c| {
+                conns.push(c.to_string());
+                crate::schema::introspect_sqlite(std::path::Path::new(db)).ok()
+            });
+            (complete(&s, at, &ctx).into_iter().map(|i| i.label).collect::<Vec<_>>(), hover(&s, at, &ctx))
+        };
+        let (l, _) = run(&src_of("cat.|"), &mut conns);
+        for want in ["long", "pick", "M", "inner"] {
+            assert!(l.contains(&want.to_string()), "{want}: {l:?}");
+        }
+        // the library's database is read relative to the library
+        assert!(conns.iter().any(|c| c == "lib/x"), "{conns:?}");
+        let (l, _) = run(&src_of("cat.inner.|"), &mut conns);
+        assert!(l.contains(&"double".to_string()), "{l:?}");
+        let (l, _) = run(&src_of("cat.M.|"), &mut conns);
+        assert!(l.contains(&"Track".to_string()), "{l:?}");
+        let (l, _) = run(&src_of("cat.M.Track.where(.Mi|"), &mut conns);
+        assert!(l.contains(&"Milliseconds".to_string()), "{l:?}");
+        // a plain import's names come without a prefix
+        let (l, _) = run(&src_of("sha|"), &mut conns);
+        assert!(l.contains(&"shared".to_string()), "{l:?}");
+        let (_, h) = run(&src_of("cat.pi|ck(1)"), &mut conns);
+        assert!(h.is_some_and(|(_, t)| t.contains("fn pick") && t.contains("Two tracks")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn completes_tables_columns_and_methods() {

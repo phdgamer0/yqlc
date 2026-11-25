@@ -454,6 +454,41 @@ file.
 
 `examples/43_modules.yql` and `examples/lib/catalog.yql` are a complete pair.
 
+**Importing under a name.** `use "path" as lib;` imports the same definitions, but gives each of
+them a name that starts with `lib.`: the library's `long` is `lib.long`, its database `lib.Music`,
+its functions `lib.by_artist(…)`, its types `lib.TrackLine`. Your own file may then use the same
+names for its own things without a clash, and a reader sees where each one comes from:
+
+```text
+-- report.yql
+use "./lib/catalog.yql" as cat;
+
+alias long = .Milliseconds > 600000;   -- this file's own `long`
+
+cat.by_artist(cat.Music.Album, 1).order_by(.Title).select(.Title)!;
+cat.Music.Track.where(cat.long && long).select(.Name)!;
+```
+
+- Inside the imported file nothing changes: it uses its own names without the prefix.
+- A file imported as `lib` that itself imports a file as `inner` makes that file's definitions
+  `lib.inner.name`.
+- Its exported functions are exported as `lib_name` (`cat_album_size` here), since a `.` cannot be
+  part of the name an application calls. Two exported functions that end up with the same name
+  are E0205.
+- The name may not be a name the importing file defines (E0205), and a lambda parameter of the same
+  name hides it.
+- A namespace belongs to the file that writes it. Two files of a program may each import a
+  different library as `lib`; each sees its own. (A plain `use` of a file brings that file's
+  namespaces along, as if its text were written there.)
+- Transactions and triggers work on the namespace's databases too: `cat.Music.tx { … }`,
+  `let trigger t = cat.Music.Track.after_insert()…`.
+- A file may be imported under several names, and with and without one: each import gets its own
+  copy of the definitions.
+- Two declarations of the same database (the same file) are one database, whatever their names:
+  `cat.Music` and your own `Music` may be mixed in one query, and produce one output file.
+- Editors (§1.5) read the imported files too: `cat.` completes what the library defines, and
+  `cat.Music.` its tables.
+
 ---
 
 ## 4. Safety Markers

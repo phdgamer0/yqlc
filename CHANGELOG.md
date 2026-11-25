@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `use "path" as ns;`: namespaced imports (`ns.name`, `ns.f(x)`, `Query<ns.T>`); exported fns of such a file are exported as `ns_f`. The language server completes and hovers the definitions of imported files.
+
+### Changed
+
+- Two declarations of the same database (same dialect and file) are one database under two names: they can be mixed in one query and have one output.
+
 ## [0.1.1] - 2026-11-21
 
 ### Added

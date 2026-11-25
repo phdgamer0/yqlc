@@ -398,7 +398,8 @@ impl Server {
         let text = self.docs.get(uri)?.text.clone();
         let base_dir = uri_to_path(uri).and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
         let schemas = &mut self.schemas;
-        Some(crate::ide::Ctx::new(&text, &mut |dialect, conn| {
+        let dir = base_dir.clone();
+        Some(crate::ide::Ctx::with_imports(&text, &dir, &mut |dialect, conn| {
             if dialect != "sqlite" {
                 return None;
             }

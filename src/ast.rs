@@ -39,6 +39,9 @@ pub struct Item {
     pub span: Span,
     /// Defined in a file imported with `use` (it is not reported as unused).
     pub imported: bool,
+    /// Written in a file imported under a namespace (`use "x" as lib;`): the prefix its file's
+    /// definitions got (`lib`, `lib.inner`), so diagnostics can speak in that file's names.
+    pub ns: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +80,8 @@ pub enum ItemKind {
     /// `let trigger x = Db.T.after_insert().run(new => { … })!;` (the value is a `CreateTrigger`).
     Let { name: Ident, value: Expr, rec: bool, life: LetLife },
     /// `use "./common.yql";`: replaced by the definitions of that file before checking.
-    Use { path: String, path_span: Span },
+    /// `use "./common.yql" as lib;` gives them the names `lib.name`.
+    Use { path: String, path_span: Span, alias: Option<Ident> },
     /// `type Name = { field: T, … };`: a named record type.
     TypeDef { name: Ident, fields: Vec<(Ident, TypeExpr)> },
     /// `type Name = enum("a", "b");`: text that is one of these values.

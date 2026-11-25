@@ -486,7 +486,7 @@ impl<'p> Checker<'p, '_> {
     pub(super) fn trigger_drop(&self, e: &'p Expr) -> Option<&'p Ident> {
         let ExprKind::Method { recv, name, args, .. } = &e.kind else { return None };
         let ExprKind::Name(id) = &recv.kind else { return None };
-        if name.name != "drop" || !args.is_empty() || self.aliases.contains_key(&id.name) || self.ctes.contains_key(&id.name) || self.locals.contains_key(&id.name) || self.dbs.contains_key(&id.name) {
+        if name.name != "drop" || !args.is_empty() || self.aliases.contains_key(&id.name) || self.ctes.contains_key(&id.name) || self.locals.contains_key(&id.name) || self.dbs.contains_key(&id.name) || self.same_dbs.contains_key(&id.name) {
             return None;
         }
         let views = self.db_order.iter().any(|d| self.dbs[d].tables.as_ref().is_some_and(|m| m.get(&id.name).is_some()));
