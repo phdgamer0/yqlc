@@ -355,7 +355,10 @@ f(M.Album.where(.AlbumId == 1), 2).union_all(f(M.Album.where(.AlbumId == 3), 4))
 
 #[test]
 fn subqueries_in_insert_values_stay_on_the_database() {
-    let src = format!("#A = sqlite(\"{CHINOOK}\");\n#B = sqlite(\"{CHINOOK}\");\n#allow(unenforced_types, \"x\");\nA.Genre.insert({{ GenreId: B.Genre.all_rows().select(count() as c) + 1000, Name: \"x\" }})!;\nB.Genre.where(.GenreId == 1).select(.Name)!;");
+    // two database files (two names for one file are one database)
+    let other = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("m7_other_{}.sqlite", std::process::id()));
+    std::fs::copy(CHINOOK, &other).unwrap();
+    let src = format!("#A = sqlite(\"{CHINOOK}\");\n#B = sqlite(\"{}\");\n#allow(unenforced_types, \"x\");\nA.Genre.insert({{ GenreId: B.Genre.all_rows().select(count() as c) + 1000, Name: \"x\" }})!;\nB.Genre.where(.GenreId == 1).select(.Name)!;", other.display());
     let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     assert_eq!(c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>(), ["E0204"]);
 }
@@ -501,4 +504,34 @@ fn namespaces_belong_to_their_file() {
     ok("use \"./lib/db.yql\" as lib;\nlib.M.tx {\n    lib.M.Genre.where(.GenreId == 1).update({ Name: \"x\" })!;\n}\nlet trigger tg = lib.M.Genre.after_insert().run(new => { lib.M.Genre.where(.GenreId == new.GenreId + lib.twice(1)).delete()!; })!;\n");
     // a local alias named like the namespace sees the namespace in its own value
     ok(&format!("use \"./lib/db.yql\" as lib;\n#N = sqlite(\"{CHINOOK}\");\nfn f() -> i64 {{\n    alias lib = lib.twice(2);\n    N.Genre.where(.GenreId == lib).select(count() as n)!\n}}\n"));
+}
+
+#[test]
+fn namespaced_files_keep_their_diagnostics_and_share_databases() {
+    let dir = module_dir(
+        "ns3",
+        &[
+            ("db.yql", &format!("#M = sqlite(\"{CHINOOK}\");\n")),
+            ("lib/l.yql", "use \"../db.yql\";\nalias longish = .Milliseconds > 1;\nfn f(longish: i64) = longish;\n#allow(unenforced_types, \"x\")\nfn g() = M.Track.where(longis).select(.Name);\n#allow(unenforced_types, \"x\")\nfn h() = M.Track.where(.TrackId == 1).select(.Name);\n"),
+        ],
+    );
+    let (c, src) = compile_main(&dir, "use \"./db.yql\";\nuse \"./lib/l.yql\" as lib;\n#allow(unenforced_types, \"x\")\nM.Track.all_rows().join(lib.h(), (t, x) => t.Name == x.Name).select((t, x) => (t.TrackId, x.Name as n))!;\nlib.g()!;\n");
+    let shown = yqlc::render_human(&c, "main.yql", &src, false, false);
+    // a typo in the library: the suggestion is in the library's own names
+    assert!(shown.contains("cannot find `longis`") && shown.contains("did you mean `longish`?"), "{shown}");
+    // a parameter named like the library's alias hides it
+    assert!(c.diags.iter().any(|d| d.code_str() == "shadowed_binding"), "{shown}");
+    // `M` and the library's `lib.M` (the same file) are one database: no cross-database error
+    assert!(c.diags.iter().all(|d| d.code_str() != "E0204"), "{shown}");
+    let (c, src) = compile_main(&dir, "use \"./db.yql\";\nuse \"./lib/l.yql\" as lib2;\n");
+    let _ = src;
+    assert!(c.diags.iter().all(|d| d.severity != yqlc::diag::Severity::Error));
+}
+
+#[test]
+fn two_names_for_one_database_are_one_database() {
+    let dir = module_dir("samedb", &[("README", "")]);
+    let (c, src) = compile_main(&dir, &format!("#A = sqlite(\"{CHINOOK}\");\n#B = sqlite(\"{CHINOOK}\");\n#allow(unenforced_types, \"x\")\nA.Track.where(.TrackId == 1).join(B.Album).select(.Album.Title)!;\n"));
+    assert!(c.diags.iter().all(|d| d.severity != yqlc::diag::Severity::Error), "{}", yqlc::render_human(&c, "main.yql", &src, false, false));
+    assert_eq!(c.outputs.len(), 1);
 }

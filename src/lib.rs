@@ -210,7 +210,7 @@ fn parse_at(text: &str, base: usize) -> (ast::Program, Vec<Diagnostic>) {
 }
 
 /// `a/./b/../c` -> `a/c` (without touching the file system; a leading `..` stays).
-fn normalize(p: &Path) -> PathBuf {
+pub(crate) fn normalize(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut out: Vec<Component> = Vec::new();
     for c in p.components() {

@@ -221,7 +221,7 @@ impl<'a> Parser<'a> {
                     let span = start..self.prev_end();
                     let mut attrs = std::mem::take(&mut pending);
                     attrs.append(&mut self.inner_attrs);
-                    items.push(Item { attrs, kind, span, imported: false });
+                    items.push(Item { attrs, kind, span, imported: false, ns: None });
                     self.last_item_end = self.prev_end();
                 }
                 Ok(None) => {}

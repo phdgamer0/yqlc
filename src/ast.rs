@@ -39,6 +39,9 @@ pub struct Item {
     pub span: Span,
     /// Defined in a file imported with `use` (it is not reported as unused).
     pub imported: bool,
+    /// Written in a file imported under a namespace (`use "x" as lib;`): the prefix its file's
+    /// definitions got (`lib`, `lib.inner`), so diagnostics can speak in that file's names.
+    pub ns: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

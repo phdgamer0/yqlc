@@ -483,8 +483,11 @@ cat.Music.Track.where(cat.long && long).select(.Name)!;
 - Transactions and triggers work on the namespace's databases too: `cat.Music.tx { … }`,
   `let trigger t = cat.Music.Track.after_insert()…`.
 - A file may be imported under several names, and with and without one: each import gets its own
-  copy of the definitions, databases included (`cat.Music` and `Music` are separate database
-  names even for one file, so a query cannot combine their tables; use one of them).
+  copy of the definitions.
+- Two declarations of the same database (the same file) are one database, whatever their names:
+  `cat.Music` and your own `Music` may be mixed in one query, and produce one output file.
+- Editors (§1.5) read the imported files too: `cat.` completes what the library defines, and
+  `cat.Music.` its tables.
 
 ---
 

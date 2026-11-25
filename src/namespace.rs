@@ -26,6 +26,7 @@ pub fn prefix_items(items: &mut [Item], prefix: &str) {
     let defs: HashSet<String> = items.iter().filter_map(defined_name).map(str::to_string).collect();
     let p = |n: &str| format!("{prefix}.{n}");
     for item in items.iter_mut() {
+        item.ns = Some(item.ns.take().map_or_else(|| prefix.to_string(), |inner| format!("{prefix}.{inner}")));
         let mut r = Renamer { defs: &defs, prefix, bound: Vec::new() };
         match &mut item.kind {
             ItemKind::Db { name, .. } => name.name = p(&name.name),

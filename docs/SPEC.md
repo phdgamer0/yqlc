@@ -1551,6 +1551,15 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   is a file that cannot be read. Names are shared: a database or item defined in both the
   importer and the imported file is E0205.
 - Imported definitions are never reported as unused (a library defines more than each user needs).
+- **One database, several names.** A database declared with the dialect and connection of one
+  declared earlier (for `sqlite`, the same path after resolving it relative to the main file and
+  normalizing `.` / `..`) is that database under another name: `M` in the main file and `lib.M` in a
+  file imported as `lib`, or two handles in one file. Its names may be mixed in one query, it has
+  one schema model and one output file (named after the first declaration).
+- Diagnostics in a file imported under a namespace use that file's names (`cannot find longis`,
+  `did you mean longish?`), and `shadowed_binding` compares with its own definitions.
+- The language server reads the files a document imports: their definitions complete and hover,
+  under their namespace (`lib.` lists what `lib` defines; `lib.Db.` its tables).
 - `use "path" as ns;` imports the definitions under the namespace `ns`: each definition of the file
   (and of the files it imports) is named `ns.name` (databases, aliases, `let`s, types, fns), and the
   file's own uses of them are renamed with them; a name bound by a lambda, a fn parameter or a fn's
@@ -1564,7 +1573,7 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
   file as `lib` get separate namespaces (the second one's definitions are named `lib~2.name`
   internally, which diagnostics show). A file is read once per namespace: imported into the same
   namespace again (by any file) it adds nothing; under two names, or with and without one, its
-  definitions exist once under each (its databases are then separate database names). An exported
+  definitions exist once under each. An exported
   fn `ns.f` is exported as `ns_f`; two exports of one database with the same name are E0205.
 - Diagnostics in an imported file point into it (`--> lib/x.yql:4:25`). In the language server
   and `yqlc fix`, which work on one file, they are moved to the `use` line of the main file, and
