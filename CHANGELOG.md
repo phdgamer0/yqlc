@@ -9,6 +9,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 - The book is published as a website with mdBook (`book/`): `docs/BOOK.md` stays the only source and is split into chapters at build time.
 
+### Fixed
+
+- A join whose condition is inferred from a foreign key, after a left join, failed at run time for rows without a match (the type check of the key refused NULL).
+- A CHECK constraint whose text only looked like a type check (part of it inside a quoted identifier) made a column trusted, so its values were not checked at run time.
+- A `.where` that integer ranges prove always true (`.id >= -9223372036854775808`, `s.len() >= 0`) no longer replaces `.all_rows()` (E0321).
+- The language server no longer crashes on a huge `Content-Length`.
+- `yqlc fmt` no longer refuses `- -x`, and refuses SQL nested deeper than 256 parentheses instead of using gigabytes of memory.
+- Decimal constant folding can read back the lowest 128-bit value.
+- A bare `null` as an output column explains that an insert leaves the column out instead.
+
 ## [0.1.2] - 2026-11-26
 
 ### Added

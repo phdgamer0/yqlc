@@ -942,7 +942,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - **Statements without `!`** are errors (E0105) with a fix that adds the `!`.
 - **Row-independent filters and keys**: `.where(...)` and `.order_by(...)` arguments must reference a
   column (E0320); in SQL, `ORDER BY 1` would mean "the first column". A `.where` that is provably always
-  true (`true`, `x == x`, `.ends_with("")`, `a || !a`, …) is an error (E0321), because it would bypass
+  true (`true`, `x == x`, `.ends_with("")`, `a || !a`, an integer comparison that the operands' ranges
+  decide, e.g. `.id >= -9223372036854775808` or `s.len() >= 0`, …) is an error (E0321), because it would bypass
   `.all_rows()`. A provably never-true condition raises the `contradiction` lint.
 - **Limits**: expressions may be at most 256 levels deep (nesting plus operator/method chain
   length), and aliases may nest 32 deep.
@@ -1101,7 +1102,7 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - `INTEGER PRIMARY KEY DESC` (column-constraint form) is not a rowid alias in SQLite; it is introspected
   as an ordinary (nullable unless NOT NULL) column. `NOT NULL DEFAULT NULL` counts as no default.
 - Known limitation: the always-true detection behind E0321 recognizes simple tautologies (`x == x`,
-  `a || !a`, constants, empty `.contains("")`), not arithmetic identities such as `.id + 0 == .id`.
+  `a || !a`, constants, empty `.contains("")`, integer comparisons decided by the operands' ranges), not arithmetic identities such as `.id + 0 == .id`.
 
 **Exports**
 - Exported writes are `:exec` (insert) / `:execrows` (update, delete), or `:one` / `:many` with
