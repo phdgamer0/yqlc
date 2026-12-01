@@ -68,6 +68,10 @@ The formatters work from tokens and keep every comment. A result must have the s
 
 The language server counts each statement's rows when a file is opened or saved, and shows the counts as inlay hints. Hovering the `!` of a statement shows its result type.
 
+## The book site
+
+`book/` builds `docs/BOOK.md` into a website with mdBook: `split.py` writes one chapter per `##` heading into the ignored `book/src/`, `yql-highlight.js` teaches highlight.js the YQL syntax, and `.github/workflows/book.yml` deploys it to GitHub Pages.
+
 ## Tests
 
 | Test | What it covers |

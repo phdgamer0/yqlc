@@ -5,6 +5,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The book is published as a website with mdBook (`book/`): `docs/BOOK.md` stays the only source and is split into chapters at build time.
+
 ## [0.1.2] - 2026-11-26
 
 ### Added

@@ -1,0 +1,17 @@
+[book]
+title = "The YQL Book"
+authors = ["Yazdan Samari"]
+description = "A guide to writing safe, typed queries that compile to SQL."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "out"
+
+[output.html]
+git-repository-url = "https://github.com/phdgamer0/yqlc"
+edit-url-template = "https://github.com/phdgamer0/yqlc/edit/main/docs/BOOK.md"
+additional-js = ["yql-highlight.js"]
+
+[output.html.search]
+enable = true
