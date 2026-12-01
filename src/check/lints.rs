@@ -370,7 +370,7 @@ impl<'p> Checker<'p, '_> {
                 Diagnostic::lint(Lint::UnusedJoin, format!("nothing reads `{name}`"))
                     .primary(span.clone(), "joined here, but no column of it is used")
                     .note(what)
-                    .suggest("remove the join", span.clone(), "", Applicability::MaybeIncorrect)
+                    .suggest("remove the join (and its parameter in the lambdas after it)", span.clone(), "", Applicability::MaybeIncorrect)
                     .help("to keep only the rows that have a match, use `.where(x => T.where(...).exists())`"),
             );
         }

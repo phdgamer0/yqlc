@@ -352,6 +352,37 @@ impl<'p> Checker<'p, '_> {
         Some((r.0.max(ty.0), r.1.min(ty.1)))
     }
 
+    /// Whether the integer ranges of a condition's operands make it true for every row:
+    /// `id >= -9223372036854775808`, `s.len() >= 0`, `qty > 0` under `CHECK (qty >= 1)`. A
+    /// `.where` with such a condition filters nothing, so it must not replace `.all_rows()`.
+    pub(super) fn always_by_range(&self, e: &TExpr, row: Option<&Row>) -> bool {
+        if e.always() == Some(true) {
+            return true;
+        }
+        let range = |x: &TExpr| if x.ty.nullable { None } else { self.int_range(x, row) };
+        match &e.kind {
+            TKind::Binary { op: BinOp::And, lhs, rhs } => self.always_by_range(lhs, row) && self.always_by_range(rhs, row),
+            TKind::Binary { op: BinOp::Or, lhs, rhs } => self.always_by_range(lhs, row) || self.always_by_range(rhs, row),
+            TKind::Binary { op, lhs, rhs } => {
+                let (Some(a), Some(b)) = (range(lhs), range(rhs)) else { return false };
+                match op {
+                    BinOp::Lt => a.1 < b.0,
+                    BinOp::Lte => a.1 <= b.0,
+                    BinOp::Gt => a.0 > b.1,
+                    BinOp::Gte => a.0 >= b.1,
+                    BinOp::Neq => a.1 < b.0 || a.0 > b.1,
+                    BinOp::Eq => a.0 == a.1 && b.0 == b.1 && a.0 == b.0,
+                    _ => false,
+                }
+            }
+            TKind::Between { expr, lo, hi } => match (range(expr), range(lo), range(hi)) {
+                (Some(x), Some(l), Some(h)) => x.0 >= l.1 && x.1 <= h.0,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether `e` is never zero: an integer whose range excludes 0 (a CHECK such as `price > 0`,
     /// `count()` of a group), or a conversion of one to another number type.
     pub(super) fn nonzero(&self, e: &TExpr, row: Option<&Row>) -> bool {

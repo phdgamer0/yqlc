@@ -269,6 +269,10 @@ impl Fmt {
     fn space(&self, a: usize, b: usize) -> bool {
         let (ta, tb) = (&self.toks[a], &self.toks[b]);
         let (ra, rb) = (self.roles[a], self.roles[b]);
+        // `-` `-` would read as a `--` comment, `/` `*` as `/*`
+        if glues_comment(&ta.text, &tb.text) {
+            return true;
+        }
         if matches!(tb.tt, T::Comma | T::Semicolon | T::Rpar | T::RBracket | T::Colon | T::Question) || rb.fire || rb.member || rb.call || rb.angle {
             return false;
         }
@@ -659,4 +663,11 @@ mod tests {
         assert_eq!(out, "--- doc\nfn f() = M.T.all_rows().all_cols()!; -- trailing\n\n/* block */\nalias a = .x > 1; -- after\nM.create table T {\n    a: i64, -- the a\n    b: i64, -- the b\n}!;\n-- end\n");
         assert!(same_tokens(src, &out));
     }
+}
+
+/// Whether `a` followed directly by `b` would start a comment (`--`, `/*`) or end one (`*/`).
+pub(super) fn glues_comment(a: &str, b: &str) -> bool {
+    a.ends_with('-') && b.starts_with('-')
+        || a.ends_with('/') && b.starts_with('*')
+        || a.ends_with('*') && b.starts_with('/')
 }

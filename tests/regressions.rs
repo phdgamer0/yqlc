@@ -488,3 +488,58 @@ fn text_too_large_for_a_double_is_not_a_number() {
     assert_eq!(codes("M.Track.where(.TrackId == 1).select(f64(\"1e400\") as a)!;"), ["E0313"]);
     assert_eq!(codes(&format!("M.Track.where(.TrackId == 1).select(f64(\"1{}\") as a)!;", "0".repeat(400))), ["E0313"]);
 }
+
+#[test]
+fn an_inferred_join_after_an_outer_join_guards_null_keys() {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reg_lj_{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    let conn = Connection::open(&p).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE g (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         CREATE TABLE m (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, g_id INTEGER NOT NULL REFERENCES g (id), m_id INTEGER NOT NULL REFERENCES m (id));
+         INSERT INTO g VALUES (1, 'with'), (2, 'without'); INSERT INTO m VALUES (1, 'mp3'); INSERT INTO t VALUES (1, 1, 1);",
+    )
+    .unwrap();
+    // no #allow(unenforced_types): `t.m_id` is read through a type guard, which NULL must pass
+    let src = format!("#Db = sqlite(\"{}\");\nDb.g.all_rows().left_join(Db.t).left_join(Db.m).order_by((g, t, m) => g.id).select((g, t, m) => (g.name, m.name as media))!;\n", p.display());
+    let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+    let q = stmts_of(&c).pop().unwrap();
+    let mut st = conn.prepare(&q).unwrap();
+    let got: Vec<(String, Option<String>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(got, [("with".to_string(), Some("mp3".to_string())), ("without".to_string(), None)]);
+    let _ = std::fs::remove_file(p);
+}
+
+#[test]
+fn a_type_check_spelled_with_a_quoted_identifier_is_not_trusted() {
+    let check = |schema: &str| {
+        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reg_tc_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        Connection::open(&p).unwrap().execute_batch(schema).unwrap();
+        let src = format!("#Db = sqlite(\"{}\");\nfn a() = Db.t.all_rows().select(.n)!;\n", p.display());
+        let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+        let _ = std::fs::remove_file(p);
+        stmts_of(&c).pop().unwrap().contains("typeof")
+    };
+    // the rest of `'null'))` comes from inside the identifier, so text passes the CHECK
+    assert!(check("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (typeof(n) IN ('integer', \"'null'))\")), \"'null'))\" TEXT);"));
+    // the real spellings, with or without quotes around the column, are trusted
+    assert!(!check("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (typeof(n) IN ('integer')));"));
+    assert!(!check("CREATE TABLE t (id INTEGER PRIMARY KEY, \"n\" INTEGER NOT NULL CHECK (typeof(\"n\") = 'integer'));"));
+}
+
+#[test]
+fn a_condition_true_by_its_ranges_does_not_replace_all_rows() {
+    assert_eq!(codes("M.Playlist.where(.PlaylistId >= -9223372036854775808).delete()!;"), ["E0321"]);
+    assert_eq!(codes("M.Genre.where(.GenreId.between(-9223372036854775808, 9223372036854775807)).delete()!;"), ["E0321"]);
+    assert_eq!(codes("M.MediaType.where((.Name ?? \"\").len() >= 0).delete()!;"), ["E0321"]);
+    assert!(codes("M.Track.where(.TrackId >= 1).select(.Name)!;").is_empty());
+}
+
+#[test]
+fn a_bare_null_output_column_says_to_leave_the_column_out() {
+    let (c, _) = comp("M.Customer.insert(M.Employee.where(.EmployeeId == 1).select(.FirstName as FirstName, .LastName as LastName, .Email ?? \"\" as Email, null as Company))!;");
+    let d = c.diags.iter().find(|d| d.code_str() == "E0302").expect("E0302");
+    assert!(d.helps.iter().any(|h| h.msg.contains("leave the column out")));
+}

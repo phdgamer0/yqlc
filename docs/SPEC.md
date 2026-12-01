@@ -644,7 +644,7 @@ fn search(q: String<50>) = Music.Track.where(.Name.contains(q)).select(.Name)!;
 **Correctness traps**
 | Lint | Default | Fires on |
 |---|---|---|
-| `float_equality` | warn | `==` / `!=` on `f64` |
+| `float_equality` | warn | `==` / `!=`, `.in([...])` with a list, or `match` on `f64` (`.in(query)` compares stored values and is not linted) |
 | `float_money` | warn | an `f64` column defined (`create table`, `.add_column`), an `f64(...)` of a column, or an `f64(...)` output named like `price`, `amount`, `total`, `cost`, `balance`; suggests `Decimal` |
 | `distinct_after_join` | warn | `.distinct()` on a joined query, which often hides a wrong join |
 | `order_by_in_subquery` | warn | `order_by` without `limit` / `.first()` in a `let`, a query used as a value, an `.in(...)` or `.exists()` subquery, or a query that is joined, where the ordering is not kept |
