@@ -28,6 +28,12 @@ pub enum Func {
     Lower,
     Upper,
     Trim,
+    /// `s.replace(from, to)`
+    Replace,
+    /// `s.find(sub)`: the position of the first match counting from 0, NULL without one
+    Find,
+    /// `d.format("%Y-%m")`: the second argument is the checked format literal
+    Format,
     Length,
     Abs,
     /// `now()`, `today()`
@@ -268,6 +274,9 @@ pub struct Window {
     pub args: Vec<TExpr>,
     pub partition: Vec<TExpr>,
     pub order: Vec<OrderKey>,
+    /// `preceding:` / `following:`: rows before and after the current one (`None`: all of them).
+    /// Without a frame SQL's default applies.
+    pub frame: Option<(Option<u64>, Option<u64>)>,
 }
 
 impl Window {
@@ -960,6 +969,7 @@ impl TExpr {
             (TKind::Guard { how: a, .. }, TKind::Guard { how: b, .. }) => a.check == b.check,
             (TKind::Window(a), TKind::Window(b)) => {
                 a.func == b.func
+                    && a.frame == b.frame
                     && a.args.len() == b.args.len()
                     && a.partition.len() == b.partition.len()
                     && a.order.len() == b.order.len()

@@ -8,6 +8,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - The book is published as a website with mdBook (`book/`): `docs/BOOK.md` stays the only source and is split into chapters at build time.
+- `s.replace(from, to)` and `s.find(t)` (`i64?`, counting from 0) on strings.
+- `d.format("%Y-%m")` (a checked format literal) and `d.weekday()` on dates.
+- Window frames: `sum(x).over(order_by: k, preceding: 2)`, `following: n`, `unbounded`.
 
 ### Fixed
 
@@ -17,6 +20,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - The language server no longer crashes on a huge `Content-Length`.
 - `yqlc fmt` no longer refuses `- -x`, and refuses SQL nested deeper than 256 parentheses instead of using gigabytes of memory.
 - Decimal constant folding can read back the lowest 128-bit value.
+- A date-format CHECK written with other letter case (`%M` for `%m`) no longer makes a column trusted.
 - A bare `null` as an output column explains that an insert leaves the column out instead.
 
 ## [0.1.2] - 2026-11-26

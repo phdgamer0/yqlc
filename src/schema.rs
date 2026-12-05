@@ -574,8 +574,8 @@ fn mark_format_checks(columns: &mut [Column], flat: &str, kind: &[u32]) {
         let at_code = |pat: &str| code_match(flat, kind, pat, &c.name.to_ascii_lowercase());
         let (f, ours) = match c.ty.base {
             Base::Date => ("date", None),
-            Base::DateTime => ("datetime", Some("%y-%m-%d %h:%m:%f")),
-            Base::Time => ("time", Some("%h:%m:%f")),
+            Base::DateTime => ("datetime", Some("%Y-%m-%d %H:%M:%f")),
+            Base::Time => ("time", Some("%H:%M:%f")),
             _ => continue,
         };
         let n = c.name.to_ascii_lowercase();
@@ -741,7 +741,8 @@ fn flatten_sql(sql: &str) -> (String, Vec<u32>) {
     let mut ident = STRING;
     // SQLite folds only ASCII letters in names
     let push = |out: &mut String, in_str: &mut Vec<u32>, c: char, s: u32| {
-        let l = c.to_ascii_lowercase();
+        // a string literal keeps its case: `'%M'` (minutes) is not `'%m'` (month)
+        let l = if s == STRING { c } else { c.to_ascii_lowercase() };
         out.push(l);
         in_str.extend(std::iter::repeat_n(s, l.len_utf8()));
     };

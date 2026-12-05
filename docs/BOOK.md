@@ -2219,6 +2219,8 @@ Music.Track.where(.TrackId == 1).select(.Name ++ "!" as loud)!;
 | `.truncate(n)` | `String<n>` | `substr(x, 1, n)` | the first `n` characters |
 | `.substr(start, len)` | `String<len>` | `substr(x, start + 1, len)` | `len` characters from position `start`, **counting from 0** |
 | `.repeat(k)` | `String<N*k>` | `replace(hex(zeroblob(k)), '00', x)` | the text `k` times |
+| `.replace(from, to)` | `String` | `replace(x, from, to)` | every `from` becomes `to`; an empty `from` changes nothing |
+| `.find(s)` | `i64?` | `NULLIF(instr(x, s), 0) - 1` | the position of the first `s`, **counting from 0**; NULL when it is not there |
 
 The receiver and every argument must be non-null. `.truncate(n)` takes a non-negative integer
 literal, because the result type needs `n` at compile time. `.substr` and `.repeat` also take
@@ -2226,7 +2228,16 @@ computed `i64` values: the result is then as long as the text (`.substr`) or an 
 (`.repeat`), and a negative computed start, length or count counts as 0. A negative literal is
 E0313.
 
-String matching is **case-sensitive** on every database. `.contains`, `.starts_with` and
+`.replace` returns an unbounded `String`, because the text may grow; it keeps the `String<N>` of
+its receiver only when both arguments are literals and the replacement is no longer than what it
+replaces. `.find` is nullable instead of returning a magic `-1`, so "not found" must be handled:
+
+```yql
+Music.Customer.where(.CustomerId <= 3).select(.Email.replace("@", " at ") as spelled, .Email.substr(0, .Email.find("@") ?? 0) as user)!;
+```
+
+String matching is **case-sensitive** on every database. For a match that ignores case, lower both
+sides: `.Name.lower().like("%rock%")` (on SQLite `.lower()` changes ASCII letters only, §18.2). `.contains`, `.starts_with` and
 `.ends_with` treat their argument as literal text, so user input can never act as a wildcard. They
 work with parameters and columns too:
 
@@ -2486,6 +2497,17 @@ Music.Invoice.where(.InvoiceId == 1).select(today().diff_days(.InvoiceDate.date(
 
 `a.diff_seconds(b)` does the same for two `DateTime`s or two `Time`s in whole seconds. Hours or
 fractional days follow from it: `f64(a.diff_seconds(b)) / 3600.0`.
+
+**Formatting.** `d.weekday()` is the day of the week as a number, 0 for Sunday to 6 for Saturday.
+`d.format("…")` turns a date or time into text. The format is a string literal in which `%Y` is
+the year, `%m` the month, `%d` the day, `%H` `%M` `%S` the time, `%f` seconds with milliseconds,
+`%j` the day of the year, `%w` the weekday, `%W` the week of the year and `%%` a percent sign (a
+`Time` takes only `%H %M %S %f %%`). Any other specifier is E0313: SQLite returns NULL for one it does not know, and these are the
+ones every supported version formats.
+
+```yql
+Music.Invoice.where(.InvoiceId <= 3).select(.InvoiceDate.format("%Y-%m") as month, .InvoiceDate.weekday() as weekday)!;
+```
 
 ```sql
 SELECT ((CAST(strftime('%s', date('now')) AS INTEGER) - CAST(strftime('%s', date("Invoice"."InvoiceDate")) AS INTEGER)) / 86400) AS "age_days"
@@ -3260,6 +3282,26 @@ SELECT "Track"."Name", "Track"."Milliseconds", SUM("Track"."Milliseconds") OVER 
 
 If the order key has ties, tied rows are added together and share one running value; add a unique
 key to the list (`order_by: [.Milliseconds, .TrackId]`) to step through them one by one.
+
+`preceding:` and `following:` limit an aggregate (or `first_value`) to the rows around the current
+one: a number of rows, or `unbounded` for all of them. A side that is not given is the current row.
+A moving sum of this track and the two before it, and a running total counted row by row:
+
+```yql
+Music.Track.where((.AlbumId ?? 0) == 1).order_by(.TrackId).select(
+    .Name,
+    sum(.Milliseconds).over(order_by: .TrackId, preceding: 2) as last_three,
+    sum(.Milliseconds).over(order_by: .TrackId, preceding: unbounded) as running,
+)!;
+```
+
+```sql
+SUM("Track"."Milliseconds") OVER (ORDER BY "Track"."TrackId" ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+```
+
+They need `order_by:`, and the ranking functions, `lag` and `lead` do not take them (E0353). A
+frame counts rows one by one, so order by a unique key: among tied rows, which ones fall inside the
+frame is arbitrary.
 
 `lag` and `lead` read the neighbouring rows. Here the previous track's name, and the length of the
 next track with 0 after the last one:
@@ -6426,6 +6468,8 @@ All of these need a text that is not NULL. Matching is case-sensitive.
 | `s.truncate(n)` | `String<n>` | Cuts the text to at most `n` characters. `n` is a literal. | §8.5, §6.5 |
 | `s.substr(start, len)` | `String` | `len` characters from position `start`, counting from 0. | §8.5 |
 | `s.repeat(k)` | `String` | The text `k` times. | §8.5 |
+| `s.replace(from, to)` | `String` | Every `from` in the text becomes `to`. | §8.5 |
+| `s.find(t)` | `i64?` | The position of the first `t`, counting from 0; NULL when it is not there. | §8.5 |
 
 ```yql
 #allow(ascii_case_mapping, "the track names are mostly ASCII")
@@ -6474,6 +6518,8 @@ Dates are text in SQLite; YQL checks their format (§8.10, §18.4).
 | `today()` | `Date` | The current date in UTC. | §8.10 |
 | `d.year()`, `d.month()`, `d.day()` | `i32` | A part of a `Date` or `DateTime`. The month is 1 to 12. | §8.10 |
 | `t.hour()`, `t.minute()`, `t.second()` | `i32` | A part of a `Time` or `DateTime`. | §8.10 |
+| `d.weekday()` | `i32` | The day of the week of a `Date` or `DateTime`: 0 is Sunday, 6 Saturday. | §8.10 |
+| `d.format("%Y-%m")` | `String` | The date or time as text; the format is a checked literal. | §8.10 |
 | `dt.date()` | `Date` | The date part of a `DateTime`. | §8.10 |
 | `a.diff_days(b)` | `i64` | Whole days from `b` to `a`, rounded toward zero. | §8.10 |
 | `a.diff_seconds(b)` | `i64` | Whole seconds from `b` to `a`, for `DateTime` or `Time`. | §8.10 |
@@ -6551,7 +6597,8 @@ nullable: write `(sum(.x) ?? 0)`.
 
 A window function computes a value from related rows but keeps every row (§11.4). It is
 written as a call followed by `.over(partition_by: keys, order_by: keys)`; both arguments are optional
-and take one expression or a list. Window functions can only appear in `.select(…)` and `.order_by(…)`.
+and take one expression or a list. `preceding: n` / `following: n` (or `unbounded`) limit an aggregate
+or `first_value` to rows around the current one. Window functions can only appear in `.select(…)` and `.order_by(…)`.
 Every one except the aggregates needs `order_by:`.
 
 | Signature | Result | The value for each row |

@@ -59,7 +59,7 @@ pub(crate) const QUERY_METHODS: &[&str] = &[
 ];
 pub(crate) const SCALAR_METHODS: &[&str] = &[
     "is_null", "is_some", "len", "lower", "upper", "trim", "contains", "starts_with", "ends_with", "like", "truncate", "in", "between", "year", "month", "day", "hour", "minute",
-    "second", "date", "diff_days", "diff_seconds", "substr", "repeat", "is", "is_not", "map",
+    "second", "date", "diff_days", "diff_seconds", "substr", "repeat", "is", "is_not", "map", "replace", "find", "format", "weekday",
 ];
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "count_distinct", "sum_distinct", "avg_distinct"];
 pub(crate) const FUNCTIONS: &[&str] = &[

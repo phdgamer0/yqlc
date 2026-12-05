@@ -404,7 +404,7 @@
         },
         {
           "comment": "Scalar methods.",
-          "match": "(\\.)\\s*(contains|starts_with|ends_with|like|lower|upper|len|trim|substr|repeat|in|between|is_null|is_some|asc|desc|year|month|day|hour|minute|second|date|diff_days)\\s*(?=\\()",
+          "match": "(\\.)\\s*(contains|starts_with|ends_with|like|lower|upper|len|trim|substr|repeat|in|between|is_null|is_some|asc|desc|year|month|day|hour|minute|second|date|diff_days|diff_seconds|weekday|format|replace|find)\\s*(?=\\()",
           "captures": {
             "1": { "name": "punctuation.accessor.yql" },
             "2": { "name": "support.function.method.yql" }

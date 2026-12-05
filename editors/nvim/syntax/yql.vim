@@ -88,7 +88,7 @@ syn match yqlDot '\.\ze\s*\h' nextgroup=yqlMarker,yqlQueryMethod,yqlMethod,yqlMe
 syn match yqlMember      '\h\w*' contained
 syn match yqlMethodCall  '\h\w*\ze\s*(' contained
 syn match yqlDotKeyword  '\<\(tx\|create\)\>\(\s*(\)\@!' contained
-syn match yqlMethod      '\<\(contains\|starts_with\|ends_with\|like\|lower\|upper\|len\|trim\|substr\|repeat\|in\|between\|is_null\|is_some\|asc\|desc\|year\|month\|day\|hour\|minute\|second\|date\|diff_days\)\ze\s*(' contained
+syn match yqlMethod      '\<\(contains\|starts_with\|ends_with\|like\|lower\|upper\|len\|trim\|substr\|repeat\|in\|between\|is_null\|is_some\|asc\|desc\|year\|month\|day\|hour\|minute\|second\|date\|diff_days\|diff_seconds\|weekday\|format\|replace\|find\)\ze\s*(' contained
 syn match yqlQueryMethod '\<\(where\|select\|join\|left_join\|right_join\|full_join\|cross_join\|group_by\|order_by\|limit\|offset\|distinct\|first\|union_all\|union\|intersect\|except\|insert\|update\|delete\|returning\|on_conflict\|ignore\|truncate\|drop\|add_column\|rename_column\|drop_column\|add_index\|exists\|over\)\ze\s*(' contained
 syn match yqlMarker      '\<all_\(rows\|cols\)\ze\s*(' contained
 

@@ -320,7 +320,10 @@ Music.Track.where((.Composer ?? "") == "AC/DC").select(.Name)!;
 ### Built-in methods
 - Strings: `.contains(s)`, `.starts_with(s)`, `.ends_with(s)`, `.like(pattern)`, `.lower()`,
   `.upper()`, `.len()` (→ `i64`), `.trim()`, `.substr(start, len)`, `.truncate(n)`, `.repeat(k)`
-  (see §7 for the resulting `String<N>` lengths).
+  (see §7 for the resulting `String<N>` lengths), `.replace(from, to)` (every `from` becomes `to`;
+  an empty `from` changes nothing; the result keeps the `String<N>` bound only when both are
+  literals and `to` is no longer than `from`, otherwise it is `String`), `.find(s)` (→ `i64?`: the
+  position of the first `s` counting from 0, NULL when there is none).
 - Membership and ranges: `.in([1, 2, 3])`, `.in(subquery)`, `.between(a, b)`.
 - Nulls: `.is_null()`, `.is_some()`.
 - Ordering: `.asc()`, `.desc()` (only inside `order_by`).
@@ -1283,6 +1286,11 @@ These rules were not spelled out above and were fixed while implementing the SQL
   `CHECK (c IS date(c))` (or `=`, and `datetime` / `time`), and `create table` writes it for every
   date column (§20). Only a constraint that is exactly that comparison counts (one that adds `OR …`
   does not enforce the format); comments, string literals and quoted names are ignored.
+- `d.weekday()` (`Date` / `DateTime`) is the day of the week as `i32`: 0 is Sunday, 6 Saturday.
+  `d.format("…")` gives the value as `String` (`strftime`). The format is a string literal (E0313
+  otherwise) whose specifiers are checked: SQLite returns NULL for an unknown one, and these are the ones every
+  supported SQLite version formats:
+  `%Y %m %d %H %M %S %f %j %w %W %%` for `Date` and `DateTime`, `%H %M %S %f %%` for `Time`.
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
   truncated toward zero, as `i64` (computed on Unix seconds, or milliseconds for `DateTime`, so it is exact).
   `a.diff_seconds(b)` needs two `DateTime`s or two `Time`s and returns the whole seconds from `b`
@@ -1314,6 +1322,10 @@ These rules were not spelled out above and were fixed while implementing the SQL
 - Every function except the aggregates needs `order_by` (E0353): without an order their result is arbitrary.
   With `order_by`, an aggregate is a running value (SQL's default frame: the partition up to the current
   row and its peers).
+- `preceding: n` and `following: n` (a non-negative integer literal, or `unbounded`) give an aggregate
+  or `first_value` a frame of rows: `ROWS BETWEEN n PRECEDING AND m FOLLOWING`, where a side that is
+  not given is the current row. The frame always contains the current row, so nullability does not
+  change. They need `order_by:`, and other window functions do not take them (E0353).
 - Window functions are allowed only in `.select(...)` and `.order_by(...)` (E0351). They cannot nest,
   appear inside an aggregate, or appear in the step of a `let rec` (E0342), and they contain aggregates
   only in a query with `.group_by(...)` (`sum(count()).over(order_by: .CustomerId)`). To filter on one, select it and name the query
