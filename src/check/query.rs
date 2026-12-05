@@ -352,7 +352,7 @@ impl<'p> Checker<'p, '_> {
         for w in &q.wheres {
             nonnull_facts(w, true, &mut nonnull);
         }
-        Row { sources: q.sources.clone(), sqlite: self.is_sqlite(&q.db), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone(), where_facts: nonnull.len(), nonnull }
+        Row { sources: q.sources.clone(), dialect: self.dialect(&q.db).unwrap_or(Dialect::Sqlite), lambda: Vec::new(), on_cond: false, agg, no_window: Some("window functions are only allowed in `.select(...)` and `.order_by(...)`"), outputs: Vec::new(), selected: Vec::new(), selected_only: Vec::new(), db: q.db.clone(), where_facts: nonnull.len(), nonnull }
     }
 
     /// Unwraps a lambda argument, binding its parameters to the query's tables in order.

@@ -18,7 +18,7 @@ use crate::decimal::Dec;
 use crate::diag::{Applicability, Diagnostic, Lint, Span, did_you_mean};
 use crate::ir::*;
 use crate::schema::{Schema, Table};
-use crate::types::{Base, Ty};
+use crate::types::{Base, Dialect, Ty};
 use query::QState;
 use scalar::is_atomic_syntax;
 pub use lints::{LARGE_TABLE, SizeLint};
@@ -72,6 +72,7 @@ const SCALAR_TYPES: &[&str] = &["i32", "i64", "f64", "Decimal", "bool", "String"
 
 struct DbEntry {
     dialect: String,
+    kind: Option<Dialect>,
     conn: String,
     tables: Option<HashMap<String, Rc<Table>>>,
     index: usize,
@@ -181,8 +182,8 @@ enum AggCtx {
 #[derive(Clone)]
 struct Row {
     sources: Vec<Source>,
-    /// The query's database is SQLite (no exact decimals, ASCII-only case mapping).
-    sqlite: bool,
+    /// The query's dialect (SQLite has no exact decimals and ASCII-only case mapping).
+    dialect: Dialect,
     /// Lambda parameter name -> index into `sources`.
     lambda: Vec<(String, usize)>,
     /// Checking a join condition: `T? == T` between bare columns is allowed.
@@ -585,8 +586,8 @@ impl<'p, 'l> Checker<'p, 'l> {
         self.any_expansion_cut = true;
     }
 
-    fn is_sqlite(&self, db: &str) -> bool {
-        self.dbs.get(db).is_some_and(|d| d.dialect == "sqlite")
+    fn dialect(&self, db: &str) -> Option<Dialect> {
+        self.dbs.get(db).and_then(|d| d.kind)
     }
 
     /// `syntax_errors`: offsets of lexer and parser errors. With any of them, statements may have
@@ -982,7 +983,8 @@ impl<'p, 'l> Checker<'p, 'l> {
             return;
         }
         let mut tables = None;
-        if dialect.name == "sqlite" {
+        let kind = Dialect::parse(&dialect.name);
+        if kind == Some(Dialect::Sqlite) {
             match self.loader.load(&dialect.name, conn) {
                 Ok(schema) => tables = Some(schema.tables.into_iter().map(|t| (t.name.clone(), Rc::new(t))).collect()),
                 Err(e) => self.emit(
@@ -1010,7 +1012,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             self.emit(d);
         }
         self.db_order.push(name.name.clone());
-        self.dbs.insert(name.name.clone(), DbEntry { dialect: dialect.name.clone(), conn: conn.to_string(), tables, index, span: name.span.clone(), used: Cell::new(false) });
+        self.dbs.insert(name.name.clone(), DbEntry { dialect: dialect.name.clone(), kind, conn: conn.to_string(), tables, index, span: name.span.clone(), used: Cell::new(false) });
     }
 
     fn alias_item(&mut self, index: usize, name: &Ident, value: &'p Expr) {
@@ -2423,7 +2425,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         self.emit(Diagnostic::error("E0206", format!("a row has no method `{}`", name.name)).primary(name.span.clone(), "unknown method").help("pick a column first, e.g. `t.Name`"));
                         Val::Error
                     }
-                    Val::Db(db) if name.name == "table_info" && self.is_sqlite(&db) => match self.table_info(db, args, call_span.clone(), row) {
+                    Val::Db(db) if name.name == "table_info" && self.dialect(&db) == Some(Dialect::Sqlite) => match self.table_info(db, args, call_span.clone(), row) {
                         Some(v) => v,
                         None => Val::Error,
                     },
@@ -2968,7 +2970,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                         Val::Error
                     }
                     Some(t) => Val::Table { db, table: t.clone(), span: e.span.clone() },
-                    None if matches!(name.name.as_str(), "sqlite_schema" | "sqlite_temp_schema") && self.is_sqlite(&db) => {
+                    None if matches!(name.name.as_str(), "sqlite_schema" | "sqlite_temp_schema") && self.dialect(&db) == Some(Dialect::Sqlite) => {
                         // SQLite's catalog: read-only, one row per table, index, view and trigger
                         let col = |n: &str, base: Base, nullable: bool| crate::schema::Column { name: n.to_string(), ty: Ty { base, nullable }, collation: "BINARY".to_string(), format_checked: true, length_checked: true, type_checked: true, ..Default::default() };
                         let table = Table {
