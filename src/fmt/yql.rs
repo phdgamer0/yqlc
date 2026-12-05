@@ -625,6 +625,13 @@ pub fn same_tokens(a: &str, b: &str) -> bool {
     key(a).is_some() && key(a) == key(b) && comments(a) == comments(b)
 }
 
+/// Whether `a` followed directly by `b` would start a comment (`--`, `/*`) or end one (`*/`).
+pub(super) fn glues_comment(a: &str, b: &str) -> bool {
+    a.ends_with('-') && b.starts_with('-')
+        || a.ends_with('/') && b.starts_with('*')
+        || a.ends_with('*') && b.starts_with('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,11 +670,4 @@ mod tests {
         assert_eq!(out, "--- doc\nfn f() = M.T.all_rows().all_cols()!; -- trailing\n\n/* block */\nalias a = .x > 1; -- after\nM.create table T {\n    a: i64, -- the a\n    b: i64, -- the b\n}!;\n-- end\n");
         assert!(same_tokens(src, &out));
     }
-}
-
-/// Whether `a` followed directly by `b` would start a comment (`--`, `/*`) or end one (`*/`).
-pub(super) fn glues_comment(a: &str, b: &str) -> bool {
-    a.ends_with('-') && b.starts_with('-')
-        || a.ends_with('/') && b.starts_with('*')
-        || a.ends_with('*') && b.starts_with('/')
 }
