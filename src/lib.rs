@@ -334,7 +334,7 @@ impl Importer<'_> {
                 match &mut it.kind {
                     // a path relative to this file (items of files it imports were rewritten there)
                     ast::ItemKind::Db { conn, dialect, .. } => {
-                        if !it.imported && dialect.name == "sqlite" && conn != ":memory:" && !Path::new(conn.as_str()).is_absolute() {
+                        if !it.imported && types::Dialect::parse(&dialect.name) == Some(types::Dialect::Sqlite) && conn != ":memory:" && !Path::new(conn.as_str()).is_absolute() {
                             *conn = mdir.join(&*conn).display().to_string();
                         }
                     }
@@ -511,7 +511,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             let mut n = 0;
             let mine: Vec<&ir::Stmt> = stmts.iter().filter(|s| &s.db == name).collect();
             for (k, s) in mine.iter().enumerate() {
-                let text = transpiler::statement(s);
+                let text = transpiler::Gen { d: types::Dialect::Sqlite }.statement(s);
                 let starts_tx = s.tx.is_some() && (k == 0 || mine[k - 1].tx != s.tx);
                 let ends_tx = s.tx.is_some() && mine.get(k + 1).is_none_or(|next| next.tx != s.tx);
                 if starts_tx {
@@ -813,7 +813,7 @@ pub fn check_output_targets(targets: &[PathBuf], input: &Path, base_dir: &Path, 
         protected.push((c, "the input file".to_string()));
     }
     for o in outputs {
-        if o.dialect == "sqlite"
+        if types::Dialect::parse(&o.dialect) == Some(types::Dialect::Sqlite)
             && let Some(c) = canon(&base_dir.join(&o.conn)) {
                 protected.push((c, format!("the database file of `{}`", o.name)));
             }
@@ -841,7 +841,7 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
         if ddl.is_empty() {
             continue;
         }
-        let sql: Vec<String> = ddl.iter().map(|s| transpiler::stmt(&s.kind)).collect();
+        let sql: Vec<String> = ddl.iter().map(|s| transpiler::Gen { d: types::Dialect::Sqlite }.stmt(&s.kind)).collect();
         match loader.validate_ddl(dialect, conn, &sql) {
             Ok(results) => {
                 for (s, r) in ddl.iter().zip(results) {
@@ -869,7 +869,7 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
 fn repeated_statements(stmts: &[ir::Stmt]) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let script: Vec<&ir::Stmt> = stmts.iter().filter(|s| s.export.is_none()).collect();
-    let texts: Vec<String> = script.iter().map(|s| transpiler::statement(s)).collect();
+    let texts: Vec<String> = script.iter().map(|s| transpiler::Gen { d: types::Dialect::Sqlite }.statement(s)).collect();
     let repeatable = |s: &ir::Stmt, text: &str| {
         // the clock and raw SQL may give another result each time
         !text.contains("'now'")
@@ -965,7 +965,7 @@ fn size_lints(pending: Vec<check::SizeLint>, checked: &check::Checked, explicit:
             continue;
         }
         let Some((dialect, conn)) = checked.dbs.iter().find(|(n, _, _)| *n == l.db).map(|(_, d, c)| (d.as_str(), c.as_str())) else { continue };
-        if !explicit.unwrap_or(dialect == "sqlite") {
+        if !explicit.unwrap_or(types::Dialect::parse(dialect) == Some(types::Dialect::Sqlite)) {
             continue;
         }
         let rows = *sizes.entry((l.db.clone(), l.table.clone())).or_insert_with(|| loader.count(dialect, conn, &format!("SELECT count(*) FROM {}", transpiler::quote_ident(&l.table))).ok());
@@ -1017,7 +1017,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
         }
         let Some((dialect, conn)) = dbs.iter().find(|(n, _, _)| *n == s.db).map(|(_, d, c)| (d.as_str(), c.as_str())) else { continue };
         // on by default for local SQLite files; servers are only queried when asked to
-        let enabled = explicit.unwrap_or(dialect == "sqlite");
+        let enabled = explicit.unwrap_or(types::Dialect::parse(dialect) == Some(types::Dialect::Sqlite));
         if !enabled {
             continue;
         }
@@ -1026,7 +1026,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             if kind.exprs_mut().into_iter().any(|e| e.has_param()) {
                 continue;
             }
-            let sql = transpiler::statement(s);
+            let sql = transpiler::Gen { d: types::Dialect::Sqlite }.statement(s);
             let count = format!("SELECT COUNT(*) FROM ({})", sql.trim_end().trim_end_matches(';'));
             if let Ok(n) = loader.count(dialect, conn, &count) {
                 let mut d = Diagnostic::named(Severity::Info, "rows", format!("this query returns {n} row{}", if n == 1 { "" } else { "s" })).primary(s.span.clone(), format!("returns {n} row{}", if n == 1 { "" } else { "s" }));
@@ -1035,7 +1035,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             }
             continue;
         }
-        let Some((count_sql, total_sql)) = transpiler::impact_count(s) else { continue };
+        let Some((count_sql, total_sql)) = transpiler::Gen { d: types::Dialect::Sqlite }.impact_count(s) else { continue };
         let mut kind = s.kind.clone();
         if kind.exprs_mut().into_iter().any(|e| e.has_param()) {
             // depends on run-time parameters, so there is nothing to count at compile time

@@ -235,6 +235,30 @@ pub fn strict_needs_type_comment(base: &Base) -> bool {
     matches!(base, Base::Decimal | Base::Bool | Base::Str(Some(_)) | Base::Date | Base::Time | Base::DateTime | Base::Uuid | Base::Json)
 }
 
+/// The SQL dialect of a `#Db = dialect("...")` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    Sqlite,
+    Postgres,
+}
+
+impl Dialect {
+    pub fn parse(s: &str) -> Option<Dialect> {
+        match s {
+            "sqlite" => Some(Dialect::Sqlite),
+            "postgres" => Some(Dialect::Postgres),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dialect::Sqlite => "sqlite",
+            Dialect::Postgres => "postgres",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

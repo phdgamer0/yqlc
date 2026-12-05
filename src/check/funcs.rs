@@ -297,7 +297,7 @@ impl<'p> Checker<'p, '_> {
                 if !self.not_null(&t, &format!("in `{n}`")) {
                     return None;
                 }
-                if n == "round" && t.ty.base == Base::Decimal && row.is_none_or(|r| r.sqlite) {
+                if n == "round" && t.ty.base == Base::Decimal && row.is_none_or(|r| r.dialect == Dialect::Sqlite) {
                     self.emit(
                         Diagnostic::lint(Lint::InexactDecimal, "`round` of a `Decimal` is not exact on SQLite")
                             .primary(sp.clone(), "the result might not be the one you are expecting")
