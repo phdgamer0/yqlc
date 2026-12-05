@@ -1,0 +1,832 @@
+{
+  "yqlc_schema": 1,
+  "dialect": "postgres",
+  "server_version": 160016,
+  "tables": [
+    {
+      "name": "Odd Name",
+      "kind": "r",
+      "has_children": false,
+      "reads": [],
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "other_author",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "unchecked",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "label",
+          "type": "text",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": "ci"
+        },
+        {
+          "name": "code",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "feeling",
+          "type": "other.mood",
+          "typtype": "e",
+          "enum": "other.mood",
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        }
+      ]
+    },
+    {
+      "name": "author",
+      "kind": "r",
+      "has_children": false,
+      "reads": [],
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "d",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "serial_no",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "a",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "name",
+          "type": "character varying(80)",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "email",
+          "type": "text",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "born",
+          "type": "date",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "mood",
+          "type": "mood",
+          "typtype": "e",
+          "enum": "public.mood",
+          "not_null": true,
+          "default": "'ok'::mood",
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "rating",
+          "type": "numeric(4,2)",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "active",
+          "type": "boolean",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": "true",
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "token",
+          "type": "uuid",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "extra",
+          "type": "jsonb",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "photo",
+          "type": "bytea",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "seen_at",
+          "type": "timestamp without time zone",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "seen_tz",
+          "type": "timestamp with time zone",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "wakes",
+          "type": "time without time zone",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "score",
+          "type": "double precision",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "initials",
+          "type": "character(3)",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "tags",
+          "type": "text[]",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "name_len",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": "length((name)::text)",
+          "identity": "",
+          "generated": "s",
+          "collation": null
+        }
+      ]
+    },
+    {
+      "name": "author_books",
+      "kind": "v",
+      "has_children": false,
+      "reads": [
+        "author",
+        "book"
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "name",
+          "type": "character varying(80)",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "books",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        }
+      ]
+    },
+    {
+      "name": "book",
+      "kind": "r",
+      "has_children": false,
+      "reads": [],
+      "columns": [
+        {
+          "name": "author_id",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "no",
+          "type": "smallint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "title",
+          "type": "character varying(200)",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "editor_id",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        }
+      ]
+    },
+    {
+      "name": "child",
+      "kind": "r",
+      "has_children": false,
+      "reads": [],
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "author_id",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "extra",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        }
+      ]
+    },
+    {
+      "name": "odd_view",
+      "kind": "v",
+      "has_children": false,
+      "reads": [
+        "Odd Name"
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        }
+      ]
+    },
+    {
+      "name": "parent",
+      "kind": "r",
+      "has_children": true,
+      "reads": [],
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "author_id",
+          "type": "bigint",
+          "typtype": "b",
+          "enum": null,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        }
+      ]
+    }
+  ],
+  "constraints": [
+    {
+      "table": "Odd Name",
+      "name": "Odd Name_code_key",
+      "kind": "u",
+      "cols": [
+        "code"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": true,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "UNIQUE (code) DEFERRABLE INITIALLY DEFERRED"
+    },
+    {
+      "table": "Odd Name",
+      "name": "Odd Name_other_author_fkey",
+      "kind": "f",
+      "cols": [
+        "other_author"
+      ],
+      "ref_table": "author",
+      "ref_same_schema": false,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "a",
+      "def": "FOREIGN KEY (other_author) REFERENCES other.author(id)"
+    },
+    {
+      "table": "Odd Name",
+      "name": "Odd Name_pkey",
+      "kind": "p",
+      "cols": [
+        "id"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "Odd Name",
+      "name": "odd_unchecked",
+      "kind": "f",
+      "cols": [
+        "unchecked"
+      ],
+      "ref_table": "author",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": false,
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "a",
+      "def": "FOREIGN KEY (unchecked) REFERENCES author(id) NOT VALID"
+    },
+    {
+      "table": "author",
+      "name": "author_email_key",
+      "kind": "u",
+      "cols": [
+        "email"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "UNIQUE (email)"
+    },
+    {
+      "table": "author",
+      "name": "author_pkey",
+      "kind": "p",
+      "cols": [
+        "id"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "author",
+      "name": "author_rating_check",
+      "kind": "c",
+      "cols": [
+        "rating"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "CHECK ((rating >= (0)::numeric))"
+    },
+    {
+      "table": "book",
+      "name": "book_author_id_fkey",
+      "kind": "f",
+      "cols": [
+        "author_id"
+      ],
+      "ref_table": "author",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "c",
+      "def": "FOREIGN KEY (author_id) REFERENCES author(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "book",
+      "name": "book_editor_id_fkey",
+      "kind": "f",
+      "cols": [
+        "editor_id"
+      ],
+      "ref_table": "author",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "a",
+      "def": "FOREIGN KEY (editor_id) REFERENCES author(id)"
+    },
+    {
+      "table": "book",
+      "name": "book_pkey",
+      "kind": "p",
+      "cols": [
+        "author_id",
+        "no"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (author_id, no)"
+    },
+    {
+      "table": "parent",
+      "name": "parent_author_id_fkey",
+      "kind": "f",
+      "cols": [
+        "author_id"
+      ],
+      "ref_table": "author",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "a",
+      "def": "FOREIGN KEY (author_id) REFERENCES author(id)"
+    },
+    {
+      "table": "parent",
+      "name": "parent_pkey",
+      "kind": "p",
+      "cols": [
+        "id"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (id)"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "Odd Name",
+      "name": "Odd Name_code_key",
+      "unique": true,
+      "partial": false,
+      "immediate": false,
+      "column_collations": true,
+      "cols": [
+        "code"
+      ]
+    },
+    {
+      "table": "Odd Name",
+      "name": "Odd Name_pkey",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "id"
+      ]
+    },
+    {
+      "table": "Odd Name",
+      "name": "odd_label_c",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": false,
+      "cols": [
+        "label"
+      ]
+    },
+    {
+      "table": "author",
+      "name": "author_email_key",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "email"
+      ]
+    },
+    {
+      "table": "author",
+      "name": "author_name_born",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "name",
+        "born"
+      ]
+    },
+    {
+      "table": "author",
+      "name": "author_pkey",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "id"
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_editor_once",
+      "unique": true,
+      "partial": true,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "editor_id"
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_lower_title",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        null
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_pkey",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "author_id",
+        "no"
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_title",
+      "unique": false,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "title"
+      ]
+    },
+    {
+      "table": "parent",
+      "name": "parent_pkey",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "id"
+      ]
+    }
+  ],
+  "triggers": [
+    {
+      "table": "author",
+      "name": "author_gone",
+      "type": 9,
+      "cols": []
+    },
+    {
+      "table": "author_books",
+      "name": "view_write",
+      "type": 69,
+      "cols": []
+    },
+    {
+      "table": "book",
+      "name": "book_touch",
+      "type": 23,
+      "cols": [
+        "title",
+        "no"
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "name": "other.mood",
+      "labels": [
+        "calm"
+      ]
+    },
+    {
+      "name": "public.mood",
+      "labels": [
+        "sad",
+        "ok",
+        "happy"
+      ]
+    }
+  ]
+}
