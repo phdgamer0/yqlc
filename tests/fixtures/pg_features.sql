@@ -64,9 +64,13 @@ CREATE VIEW odd_view AS SELECT id FROM "Odd Name";
 CREATE TABLE parent (id integer PRIMARY KEY, author_id bigint REFERENCES author (id));
 CREATE TABLE child (extra integer) INHERITS (parent);
 
+-- text under a collation that ignores case
+CREATE TABLE tag (id integer PRIMARY KEY, label text COLLATE ci NOT NULL);
+
 -- rows for the query tests (they do not change the schema)
 INSERT INTO author (id, name, email, born, mood, rating, active, token, extra, photo, seen_at, seen_tz, wakes, score, initials, tags) VALUES
     (1, 'Ann', 'ann@x.org', '1980-02-29', 'happy', 9.50, true, '0f8fad5b-d9cb-469f-a165-70867728950e', '{"a": 1}', '\x00ff', '2024-01-31 10:00:00', '2024-01-31 10:00:00+02', '07:30', 1.5, 'AB', '{x,y}'),
     (2, 'Bob', 'bob@x.org', NULL, 'sad', NULL, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
     (3, 'Cy', 'cy@x.org', '1999-12-31', 'ok', 0, true, NULL, '[1, 2]', '\x', '2023-06-01 00:00:00', '2023-06-01 00:00:00+00', '23:59:59', -0.5, NULL, NULL);
 INSERT INTO book (author_id, no, title, editor_id) VALUES (1, 1, 'Alpha', 2), (1, 2, 'Beta', NULL), (3, 1, 'Gamma', NULL);
+INSERT INTO tag (id, label) VALUES (1, 'Abc');

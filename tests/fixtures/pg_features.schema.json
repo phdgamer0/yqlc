@@ -470,6 +470,36 @@
           "collation": null
         }
       ]
+    },
+    {
+      "name": "tag",
+      "kind": "r",
+      "has_children": false,
+      "reads": [],
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": null
+        },
+        {
+          "name": "label",
+          "type": "text",
+          "typtype": "b",
+          "enum": null,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": "",
+          "collation": "ci"
+        }
+      ]
     }
   ],
   "constraints": [
@@ -663,6 +693,21 @@
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "tag",
+      "name": "tag_pkey",
+      "kind": "p",
+      "cols": [
+        "id"
+      ],
+      "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (id)"
     }
   ],
   "indexes": [
@@ -781,6 +826,17 @@
     {
       "table": "parent",
       "name": "parent_pkey",
+      "unique": true,
+      "partial": false,
+      "immediate": true,
+      "column_collations": true,
+      "cols": [
+        "id"
+      ]
+    },
+    {
+      "table": "tag",
+      "name": "tag_pkey",
       "unique": true,
       "partial": false,
       "immediate": true,

@@ -126,7 +126,7 @@ impl<'p> Checker<'p, '_> {
             self.emit(Diagnostic::error("E0320", "the check does not depend on the row").primary(t.span.clone(), "the same for every row").help("refer to a column, e.g. `.Col`"));
             return None;
         }
-        if (crate::transpiler::Gen { d: crate::types::Dialect::Sqlite }).expr(&t).contains("(SELECT ") {
+        if (crate::transpiler::Gen::new(crate::types::Dialect::Sqlite)).expr(&t).contains("(SELECT ") {
             self.emit(
                 Diagnostic::error("E0347", "this check needs a subquery in SQL, which a CHECK constraint cannot have")
                     .primary(t.span.clone(), "too complex for a check")

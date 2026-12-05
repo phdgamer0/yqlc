@@ -11,9 +11,21 @@ pub use pg::{pg_str, pg_type};
 #[derive(Debug, Clone, Copy)]
 pub struct Gen {
     pub d: Dialect,
+    /// Inside a grouped select, where PostgreSQL does not see a group key through a subquery:
+    /// values are repeated there instead of bound once.
+    grouped: bool,
 }
 
 impl Gen {
+    pub fn new(d: Dialect) -> Gen {
+        Gen { d, grouped: false }
+    }
+
+    /// The generator for the select `s` inside this one.
+    fn within(&self, s: &Select) -> Gen {
+        Gen { grouped: self.grouped || !s.group_by.is_empty(), ..*self }
+    }
+
     /// What comes before a parameter's number: `?1` on SQLite, `$1` on PostgreSQL.
     pub fn mark(&self) -> char {
         if self.d == Dialect::Postgres { '$' } else { '?' }
@@ -1269,16 +1281,16 @@ impl Gen {
     /// `cols_override` replaces the output columns (e.g. `1` inside EXISTS).
     fn select_body_with(&self, s: &Select, force_where: bool, cols_override: Option<&str>) -> String {
         let last = s.compound.is_empty();
-        let mut out = self.select_core(s, force_where && last, cols_override);
+        let mut out = self.within(s).select_core(s, force_where && last, cols_override);
         let n = s.compound.len();
         for (i, (op, part)) in s.compound.iter().enumerate() {
             // PostgreSQL applies INTERSECT before UNION and EXCEPT; YQL applies them in order
             if self.d == Dialect::Postgres && i > 0 {
                 out = format!("({out})");
             }
-            let _ = write!(out, " {} {}", op.sql(), self.select_core(part, force_where && i + 1 == n, cols_override));
+            let _ = write!(out, " {} {}", op.sql(), self.within(part).select_core(part, force_where && i + 1 == n, cols_override));
         }
-        self.select_tail(s, &mut out);
+        self.within(s).select_tail(s, &mut out);
         out
     }
 

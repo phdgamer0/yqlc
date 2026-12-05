@@ -842,7 +842,7 @@ pub fn manifest_path(sql_path: &Path) -> PathBuf {
 /// The SQL generator of the database `db` (a name of `dbs`: name, dialect, connection).
 fn generator(dbs: &[(String, String, String)], db: &str) -> transpiler::Gen {
     let d = dbs.iter().find(|(n, _, _)| n == db).and_then(|(_, d, _)| types::Dialect::parse(d)).unwrap_or(types::Dialect::Sqlite);
-    transpiler::Gen { d }
+    transpiler::Gen::new(d)
 }
 
 /// Runs each database's schema changes on an empty copy of its schema (docs/SPEC.md §10), and
@@ -854,7 +854,7 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
         if ddl.is_empty() || types::Dialect::parse(dialect) != Some(types::Dialect::Sqlite) {
             continue;
         }
-        let sql: Vec<String> = ddl.iter().map(|s| transpiler::Gen { d: types::Dialect::Sqlite }.stmt(&s.kind)).collect();
+        let sql: Vec<String> = ddl.iter().map(|s| transpiler::Gen::new(types::Dialect::Sqlite).stmt(&s.kind)).collect();
         match loader.validate_ddl(dialect, conn, &sql) {
             Ok(results) => {
                 for (s, r) in ddl.iter().zip(results) {

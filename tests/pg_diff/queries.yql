@@ -252,3 +252,10 @@ M.Invoice
     .order_by(.total.desc(), .BillingCountry)
     .limit(6)
     .offset(1)!;
+
+-- grouped by an expression that the select uses again in a formula
+M.Genre
+    .all_rows()
+    .group_by(.GenreId - 5)
+    .select((.GenreId - 5) // 2 as half, (.GenreId - 5) % 3 as third, count() as n)
+    .order_by(.GenreId - 5)!;

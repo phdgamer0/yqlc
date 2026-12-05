@@ -2045,13 +2045,19 @@ is checked as on SQLite (§22), and fails the statement with a message that cont
 - a `String<N>` parameter that is longer than N, an enum parameter that is not one of the values;
 - a like pattern from a parameter with a `\` that escapes nothing;
 - a date shifted outside the years 0001-9999.
-PostgreSQL has no expression that raises an error, so the failing value is
-`(SELECT CASE WHEN CAST('yqlc: …' || left(timeofday(), 0) AS boolean) THEN CAST(NULL AS t) END)`:
-the text is not a boolean. The planner never computes it ahead of time (`timeofday()` is volatile),
-and inside its own subquery it does not stop the filter around it from searching an index: under a
-custom plan the check folds away, under a generic plan the filter compares with
-`COALESCE($1, <the subquery's result>)`. An installed function that raises (`yqlc_raise`) is
-planned as an option.
+PostgreSQL has no expression that raises an error, so a check is
+`CASE WHEN <valid> THEN v WHEN CAST('yqlc: …' || left(timeofday(), 0) AS boolean) THEN v END`:
+the text is not a boolean. The planner never computes it ahead of time (`timeofday()` is volatile).
+- A value that reads no row (a parameter) is checked in a subquery of its own,
+  `(SELECT CASE … END FROM (SELECT CAST($1 AS bigint) AS v) AS q)`, so the filter around it
+  compares with one computed value and can search an index, under a generic plan too. PostgreSQL
+  may run such a subquery before it is needed (it always does under a parallel plan). The whole
+  check is inside it, so early or late it fails for an invalid value only; an invalid parameter may
+  therefore fail a statement that would not have read it.
+- A value of the current row (a shifted date column) is checked in place.
+- Inside a grouped query nothing is bound in a subquery (PostgreSQL would not see the group key
+  through it): a formula that needs its operand several times repeats it.
+An installed function that raises (`yqlc_raise`) is planned as an option.
 Integer overflow, a cast that does not fit and a too-large interval are errors of PostgreSQL itself
 (`bigint out of range`), with its message.
 
@@ -2066,7 +2072,10 @@ Integer overflow, a cast that does not fit and a too-large interval are errors o
   month's last day.
 - `now()` and `today()` are UTC, `now()` to the second.
 - `.trim()` removes ASCII white space; `.substr` and `.repeat` take a negative count as 0;
-  `.find` counts from 0; `.like` and the three substring tests are case-sensitive.
+  `.find` counts from 0; `.like`, `.find` and the three substring tests compare bytes
+  (`COLLATE "C"`), also on a column whose collation ignores case.
+- `String(x)` of a `Date`, `Time` or `DateTime` is the ISO text whatever `DateStyle` is, and of a
+  `DateTimeTz` its UTC time followed by `+00`.
 - `i64(text)`, `f64(text)`, `Decimal(text)` accept JSON number syntax only, `Uuid(text)` the
   hyphenated form only, as on SQLite; PostgreSQL's own input functions accept more.
 - Set operations apply in the order written (PostgreSQL alone would apply `INTERSECT` first).
@@ -2086,8 +2095,14 @@ Integer overflow, a cast that does not fit and a too-large interval are errors o
 - **`Decimal`** is exact: `round(2.675d, 2)` is `2.68` (SQLite computes in floating point, lint
   `inexact_decimal`), a division keeps as many digits as PostgreSQL chooses, and `String(d)` keeps
   the scale (`2.50`).
-- **`f64`**: `String(1.0)` is `1`, not `1.0`. NaN and infinity are values (SQLite turns NaN into
-  NULL, which YQL reports as an error there).
+- **`f64`**: `String(1.0)` is `1`, not `1.0`, and has as many digits as the session's
+  `extra_float_digits` gives (all of them by default). NaN and infinity are values (SQLite turns
+  NaN into NULL, which YQL reports as an error there). `f64("1e-400")` is NULL (SQLite: `0.0`), and
+  `Decimal("1e400")` is that number (SQLite: NULL).
+- **Fractions of a second** stay in a shifted `DateTime` (`t + days(1)`); SQLite drops them.
+  `Time("23:59:60")` is the next second (SQLite: NULL).
+- **A collation that ignores case** (a nondeterministic one) decides `==`, ordering and grouping
+  on its column, as `NOCASE` does on SQLite. `.replace` on such a column is refused by PostgreSQL.
 - **Dates** range over PostgreSQL's years; there is no year 0000, and `date"0000-01-01"` fails when
   the statement runs.
 - **`Json`** is `jsonb`: a document is stored parsed (key order and white space are not kept).

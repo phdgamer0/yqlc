@@ -41,7 +41,7 @@ fn parameters_are_cast_and_checked() {
     // the cast fixes the type to bind; what is left to check is NULL and the length
     assert_eq!(
         sql("fn f(id: i64, name: String<5>, at: Date?) = Db.author.where(.id == id && .name == name && (.born ?? date\"2000-01-01\") > (at ?? date\"1900-01-01\")).select(.id)!;").last().unwrap(),
-        "SELECT \"author\".\"id\" FROM \"author\" WHERE ((\"author\".\"id\" = COALESCE(CAST($1 AS bigint), (SELECT CASE WHEN CAST('yqlc: parameter id is not a valid i64' || left(timeofday(), 0) AS boolean) THEN CAST(NULL AS bigint) END))) AND (\"author\".\"name\" = CASE WHEN char_length(CAST($2 AS text)) <= 5 THEN CAST($2 AS text) ELSE (SELECT CASE WHEN CAST('yqlc: parameter name is not a valid String<5>' || left(timeofday(), 0) AS boolean) THEN CAST(NULL AS text) END) END)) AND (COALESCE(\"author\".\"born\", DATE '2000-01-01') > COALESCE(CAST($3 AS date), DATE '1900-01-01'));"
+        "SELECT \"author\".\"id\" FROM \"author\" WHERE ((\"author\".\"id\" = (SELECT CASE WHEN v IS NOT NULL THEN v WHEN CAST('yqlc: parameter id is not a valid i64' || left(timeofday(), 0) AS boolean) THEN v END FROM (SELECT CAST($1 AS bigint) AS v) AS q)) AND (\"author\".\"name\" = (SELECT CASE WHEN char_length(v) <= 5 THEN v WHEN CAST('yqlc: parameter name is not a valid String<5>' || left(timeofday(), 0) AS boolean) THEN v END FROM (SELECT CAST($2 AS text) AS v) AS q))) AND (COALESCE(\"author\".\"born\", DATE '2000-01-01') > COALESCE(CAST($3 AS date), DATE '1900-01-01'));"
     );
     let c = compiled("fn f(id: i64) = Db.author.where(.id == id).select(.id)!;");
     assert!(c.outputs[0].sql.contains("-- params: $1 id i64"), "{}", c.outputs[0].sql);
@@ -52,6 +52,15 @@ fn parameters_are_cast_and_checked() {
 fn strings_are_escaped_whatever_the_server_setting() {
     // with `standard_conforming_strings` off, `\'` in a plain string would end it early
     assert_eq!(sql("Db.author.where(.name == \"a\\\\' OR 1=1 --\").select(.id)!;"), ["SELECT \"author\".\"id\" FROM \"author\" WHERE \"author\".\"name\" = E'a\\\\'' OR 1=1 --'::text;"]);
+}
+
+#[test]
+fn a_group_key_is_never_hidden_in_a_subquery() {
+    // PostgreSQL does not see `.no - 5i32` as the group key through `(SELECT … FROM (SELECT … AS x))`
+    let s = sql("Db.book.all_rows().group_by(.no - 5i32).select((.no - 5i32) // 2i32 as k, count() as n)!;").pop().unwrap();
+    assert!(!s.contains("(SELECT"), "{s}");
+    let s = sql("Db.book.all_rows().select((.no - 5i32) // 2i32 as k)!;").pop().unwrap();
+    assert!(s.contains("(SELECT"), "{s}");
 }
 
 #[test]
@@ -71,6 +80,10 @@ fn a_moment_in_time_needs_postgres() {
     let loader = FsLoader { base_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures") };
     let c = compile(lite, "test.yql", &loader, &Options::default());
     assert!(c.diags.iter().any(|d| d.code_str() == "E0603"), "{:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+    for src in ["fn unused(t: DateTimeTz) = M.Genre.where(.GenreId == 1).select(.GenreId)!;", "M.create table Z { id: i64 @pk, t: DateTimeTz? }!;"] {
+        let c = compile(&format!("#M = sqlite(\"../../test_db/Chinook_Sqlite.sqlite\");\n{src}"), "test.yql", &loader, &Options::default());
+        assert!(c.diags.iter().any(|d| d.code_str() == "E0603"), "{src}: {:?}", c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>());
+    }
     assert_eq!(codes("Db.author.where(.id == 1).select(DateTimeTz(.born ?? date\"2000-01-01\") as t)!;"), ["E0316"]);
     assert_eq!(codes("Db.author.where(.id == 1).select(DateTimeTz(.seen_tz) as t)!;"), ["E0319"]);
 }
@@ -204,6 +217,65 @@ mod live {
         assert_eq!(live!(rows(math, &["7", "0"])), ["(14,,,)"]);
         assert_eq!(live!(rows(math, &["-7", "2"])), ["(-14,-3,-1,-4)"]);
         assert_eq!(live!(run(math, &["9223372036854775807", "1"])), Err("bigint out of range".to_string()));
+    }
+
+    #[test]
+    fn checks_fail_only_for_invalid_values_under_a_parallel_plan() {
+        // under a parallel plan PostgreSQL runs every uncorrelated subquery first, needed or not
+        let f = "fn f(id: i64, name: String<3>, p: String) = Db.author.where((.id == id || .name == name) && !.name.like(p)).select(.id, (.born ?? date\"2000-01-01\") + years(id) as d).order_by(.id)!;";
+        let shift = "Db.author.where((.born ?? date\"2000-01-01\") + months(1) > date\"1990-01-01\").select(.id)!;";
+        for plan in ["force_generic_plan", "force_custom_plan"] {
+            live!(db()).batch_execute(&format!("set plan_cache_mode = {plan}; set debug_parallel_query = on")).unwrap();
+            let got = (rows(f, &["1", "'Bob'", "'x%'"]), rows(shift, &[]), run(f, &["NULL", "'Bob'", "'x%'"]), run(f, &["1", "'Bob'", "'x\\y'"]));
+            live!(db()).batch_execute("reset plan_cache_mode; reset debug_parallel_query").unwrap();
+            assert_eq!(live!(got.0), ["(1,1981-03-01)", "(2,2001-01-01)"], "{plan}");
+            assert_eq!(live!(got.1), ["(2)", "(3)"], "{plan}");
+            assert!(live!(got.2).unwrap_err().contains("yqlc: parameter id"), "{plan}");
+            assert!(live!(got.3).unwrap_err().contains("yqlc: invalid like pattern"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn text_tests_compare_bytes_under_any_collation() {
+        // `label` has a collation that ignores case, and PostgreSQL refuses LIKE under it
+        let r = live!(rows(
+            "Db.tag.where(.id == 1i32).select(.label.like(\"a%\") as a, .label.like(\"A%\") as b, .label.starts_with(\"ab\") as c, .label.ends_with(\"BC\") as d, .label.ends_with(\"bc\") as e, .label.contains(\"B\") as f, .label.find(\"b\") as g, .label == \"ABC\" as h)!;",
+            &[]
+        ));
+        assert_eq!(r, ["(f,t,f,f,t,f,1,t)"]);
+        let p = "fn p(s: String) = Db.tag.where(.id == 1i32).select(.label.like(s) as a, .label.starts_with(s) as b, .label.ends_with(s) as c, .label.contains(s) as d)!;";
+        assert_eq!(live!(rows(p, &["'abc'"])), ["(f,f,f,f)"]);
+        assert_eq!(live!(rows(p, &["'Abc'"])), ["(t,t,t,t)"]);
+    }
+
+    #[test]
+    fn results_do_not_depend_on_session_settings() {
+        let q = "Db.author.where(.id == 1).select(String(.born ?? date\"2000-01-01\") as d, String(.seen_at ?? datetime\"2000-01-01 00:00:00\") as t, String(.wakes ?? time\"00:00:00\") as w, String(.seen_tz ?? DateTimeTz(datetime\"2000-01-01 00:00:00\")) as z, String(datetime\"2024-01-01 00:00:00.250\") as f)!;";
+        live!(db()).batch_execute("set datestyle = 'German, DMY'").unwrap();
+        let got = rows(q, &[]);
+        live!(db()).batch_execute("reset datestyle").unwrap();
+        assert_eq!(live!(got), ["(1980-02-29,\"2024-01-31 10:00:00\",07:30:00,\"2024-01-31 08:00:00+00\",\"2024-01-01 00:00:00.25\")"]);
+    }
+
+    #[test]
+    fn corners_the_review_found() {
+        // `ntile` is `integer` in PostgreSQL and `i64` in YQL
+        let t = live!(rows("Db.author.all_rows().select(.id, ntile(2).over(order_by: .id) as t).order_by(.id)!;", &[]));
+        assert_eq!(t, ["(1,1)", "(2,1)", "(3,2)"]);
+        let ty = sql("Db.author.all_rows().select(ntile(2).over(order_by: .id) as t)!;").pop().unwrap();
+        assert!(ty.contains("CAST(ntile(2) OVER (ORDER BY \"author\".\"id\") AS bigint)"), "{ty}");
+        // JSON that `jsonb` cannot hold is NULL, not a failed statement
+        let j = "fn j(s: String) = Db.author.where(.id == 1).select(Json(s).is_null() as bad)!;";
+        assert_eq!(live!(rows(j, &["E'[\"\\\\u0000\"]'"])), ["(t)"]);
+        assert_eq!(live!(rows(j, &["'[1]'"])), ["(f)"]);
+        // rounding keeps every digit of a large number
+        let r = "fn r(x: f64) = Db.author.where(.id == 1).select(round(x) as a, round(x, 2) as b)!;";
+        assert_eq!(live!(rows(r, &["9007199254740992"])), ["(9.007199254740992e+15,9.007199254740992e+15)"]);
+        assert_eq!(live!(rows(r, &["2.675"])), ["(3,2.68)"]);
+        assert_eq!(live!(rows(r, &["-2.5"])), ["(-3,-2.5)"]);
+        // grouped by an expression that the select uses again
+        let g = live!(rows("Db.book.all_rows().group_by(.no - 5i32).select((.no - 5i32) // 2i32 as k, count() as n).order_by(.no - 5i32)!;", &[]));
+        assert_eq!(g, ["(-2,2)", "(-2,1)"]);
     }
 
     #[test]

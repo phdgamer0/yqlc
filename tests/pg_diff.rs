@@ -276,7 +276,8 @@ fn same_value(a: &Value, b: &Option<String>) -> bool {
     match (a, b) {
         (Value::Null, None) => true,
         (_, None) | (Value::Null, _) => false,
-        (Value::Integer(i), Some(s)) => *s == i.to_string() || (*i == 1 && s == "t") || (*i == 0 && s == "f") || s.parse::<f64>().is_ok_and(|f| close(f, *i as f64)),
+        // an integer exactly; a whole `Decimal` is an integer in SQLite and `2.00` in PostgreSQL
+        (Value::Integer(i), Some(s)) => *s == i.to_string() || (*i == 1 && s == "t") || (*i == 0 && s == "f") || (s.contains('.') && s.parse::<f64>().is_ok_and(|f| f == *i as f64)),
         (Value::Real(r), Some(s)) => s.parse::<f64>().is_ok_and(|f| close(f, *r)),
         (Value::Text(t), Some(s)) => t == s || time_text(t) == time_text(s),
         (Value::Blob(x), Some(s)) => *s == format!("\\x{}", x.iter().map(|b| format!("{b:02x}")).collect::<String>()),
@@ -384,7 +385,16 @@ impl Run {
             assert_eq!(sa.len(), sb.len(), "{label}: the two outputs have different statements");
             for (n, (x, y)) in sa.iter().zip(&sb).enumerate() {
                 let what = format!("{label} #{}", n + 1);
-                match (run_sqlite(&conn, x), run_pg(&mut client, y)) {
+                // a parallel plan runs uncorrelated subqueries first, needed or not: same rows
+                client.batch_execute("set debug_parallel_query = on").unwrap();
+                let parallel = run_pg(&mut client, y);
+                client.batch_execute("reset debug_parallel_query").unwrap();
+                let plain = run_pg(&mut client, y);
+                if parallel != plain {
+                    self.report.differ.push(format!("{what}: a parallel plan gives another result\n  plain: {plain:?}\n  parallel: {parallel:?}\n  postgres: {}", y.sql));
+                    continue;
+                }
+                match (run_sqlite(&conn, x), plain) {
                     (Ok(ra), Ok(rb)) => match compare(&ra, &rb) {
                         Same::Yes => self.report.same += 1,
                         Same::Reordered if !strict || !y.sql.contains("ORDER BY") => self.report.same += 1,
@@ -396,7 +406,9 @@ impl Run {
                             self.report.differ.push(format!("{what}: {} rows on SQLite, {} on PostgreSQL; first difference: {first:?}\n  sqlite: {}\n  postgres: {}", ra.len(), rb.len(), x.sql, y.sql));
                         }
                     },
-                    (Err(_), Err(_)) => self.report.both_fail += 1,
+                    // (a check of YQL's own on both; anything else is a difference)
+                    (Err(a), Err(b)) if a.contains("yqlc:") && b.contains("yqlc:") => self.report.both_fail += 1,
+                    (Err(a), Err(b)) => self.report.differ.push(format!("{what}: SQLite fails ({a}), PostgreSQL fails ({b})\n  sqlite: {}\n  postgres: {}", x.sql, y.sql)),
                     (Ok(r), Err(e)) => self.report.differ.push(format!("{what}: {} rows on SQLite, PostgreSQL fails: {e}\n  sqlite: {}\n  postgres: {}", r.len(), x.sql, y.sql)),
                     (Err(e), Ok(r)) => self.report.differ.push(format!("{what}: SQLite fails ({e}), {} rows on PostgreSQL\n  sqlite: {}\n  postgres: {}", r.len(), x.sql, y.sql)),
                 }

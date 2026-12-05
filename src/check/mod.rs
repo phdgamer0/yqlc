@@ -2794,7 +2794,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 Dialect::Postgres if any(&|e| matches!(e.kind, TKind::Raw { .. })) => {
                     Diagnostic::error("E0110", "`raw<T>(...)` is not supported on `postgres` yet").primary(s.span.clone(), "this statement uses raw SQL")
                 }
-                Dialect::Sqlite if any(&|e| e.ty.base == Base::DateTimeTz) => Diagnostic::error("E0603", "`DateTimeTz` needs PostgreSQL")
+                Dialect::Sqlite if any(&|e| e.ty.base == Base::DateTimeTz) || s.export.as_ref().is_some_and(|e| e.params.iter().any(|p| p.ty.base == Base::DateTimeTz)) => Diagnostic::error("E0603", "`DateTimeTz` needs PostgreSQL")
                     .primary(s.span.clone(), "this statement runs on SQLite")
                     .note("SQLite has no type for a moment in time; a `DateTime` there is a date and a time without a zone"),
                 _ => continue,

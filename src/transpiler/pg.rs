@@ -30,17 +30,19 @@ pub fn pg_str(s: &str) -> String {
     if s.contains('\\') { format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''")) } else { quote_str(s) }
 }
 
-/// A value of type `ty` that fails the statement with `yqlc: <msg>` when it is evaluated: the text
-/// is not a boolean. PostgreSQL has no function that raises an error in plain SQL.
+/// A condition that fails the statement with `yqlc: <msg>` when it is evaluated: the text is not
+/// a boolean. PostgreSQL has no function that raises an error in plain SQL.
 ///
 /// The planner computes constant expressions ahead of time, in branches that are never taken too,
 /// and stable functions when it estimates a filter; `timeofday()` is volatile, which it never
-/// computes. The subquery keeps the volatile function out of the filter itself (a filter with one
-/// cannot search an index); it runs when a CASE or COALESCE reaches it, and only then.
-fn raise(msg: &str, ty: Option<&str>) -> String {
-    let null = ty.map(|t| format!("CAST(NULL AS {t})")).unwrap_or_else(|| "NULL".to_string());
-    format!("(SELECT CASE WHEN CAST({} || left(timeofday(), 0) AS boolean) THEN {null} END)", pg_str(&format!("yqlc: {msg}")))
+/// computes. A CASE reaches the condition only when no earlier branch was taken.
+fn raise(msg: &str) -> String {
+    format!("CAST({} || left(timeofday(), 0) AS boolean)", pg_str(&format!("yqlc: {msg}")))
 }
+
+/// The collation of the substring tests: bytes, on every column (a column with a nondeterministic
+/// collation would compare ignoring case, or refuse the test).
+const BYTES: &str = "COLLATE \"C\"";
 
 /// ASCII white space, as an escape string.
 const WHITE: &str = "E' \\t\\n\\x0B\\f\\r'";
@@ -52,6 +54,8 @@ const DATETIME_RE: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}(:[0
 const TIME_RE: &str = "^[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?$";
 const UUID_RE: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 /// A like pattern whose every `\` is followed by `%`, `_` or `\`.
+/// `\u0000` after an even number of backslashes.
+const NUL_ESCAPE_RE: &str = "(^|[^\\\\])(\\\\\\\\)*\\\\u0000";
 const LIKE_RE: &str = "^([^\\\\]|\\\\[%_\\\\])*$";
 
 fn is_enum_column(e: &TExpr) -> bool {
@@ -132,7 +136,7 @@ impl Gen {
             TKind::Unary { op: UnOp::Not, expr: x } => format!("NOT {}", self.operand(x)),
             TKind::Binary { op, lhs, rhs } => self.pg_binary(*op, lhs, rhs),
             TKind::StrMatch { kind, expr: x, pat } => self.pg_str_match(*kind, x, pat),
-            TKind::Like { expr: x, pattern } => format!("{} LIKE {}", self.operand(x), pg_str(pattern)),
+            TKind::Like { expr: x, pattern } => format!("{} LIKE {} {BYTES}", self.operand(x), pg_str(pattern)),
             TKind::Func { func, args } => self.pg_func(e, *func, args),
             TKind::Cast { expr: x, to } => self.pg_cast(x, to),
             // equality with the labels themselves keeps an index on the column usable
@@ -152,7 +156,8 @@ impl Gen {
             }
             TKind::Window(w) => {
                 let s = self.window(w);
-                if matches!(w.func, WinFunc::Agg(f) if matches!(f.plain(), AggFunc::Sum | AggFunc::Avg)) { self.pg_cast_to(&s, &e.ty.base) } else { s }
+                // (`ntile` is `integer`)
+                if matches!(w.func, WinFunc::Ntile(_)) || matches!(w.func, WinFunc::Agg(f) if matches!(f.plain(), AggFunc::Sum | AggFunc::Avg)) { self.pg_cast_to(&s, &e.ty.base) } else { s }
             }
             TKind::Guard { expr: x, how } => self.pg_guard(x, how),
             _ => return None,
@@ -183,7 +188,7 @@ impl Gen {
                     BinOp::Div => format!("{a} / {d}"),
                     BinOp::Mod => format!("{a} % {d}"),
                     // the formula mentions each operand several times: complex ones are bound once
-                    _ if !(is_atom(l) && is_atom(r)) && !(l.has_agg() || r.has_agg() || l.has_window() || r.has_window()) => {
+                    _ if !self.grouped && !(is_atom(l) && is_atom(r)) && !(l.has_agg() || r.has_agg() || l.has_window() || r.has_window()) => {
                         format!("(SELECT {} FROM (SELECT {} AS x, {d} AS d) AS q)", floor("x", "d"), self.expr(l))
                     }
                     _ => floor(&a, &d),
@@ -214,7 +219,7 @@ impl Gen {
         if is_atom(x) {
             body(sql)
         }
-        else if x.has_agg() || x.has_window() || (sql.len() <= 60 && !sql.contains("SELECT")) {
+        else if self.grouped || x.has_agg() || x.has_window() || (sql.len() <= 60 && !sql.contains("SELECT")) {
             body(&format!("({sql})"))
         }
         else {
@@ -226,9 +231,8 @@ impl Gen {
         let xs = self.expr(x);
         if kind == StrMatch::Like {
             // a `\` that escapes nothing fails the statement; PostgreSQL alone would ignore it
-            let err = raise("invalid like pattern: `\\` must be followed by `%`, `_` or `\\`", Some("text"));
-            let checked = self.pg_bind(pat, |p| format!("CASE WHEN ({p} ~ {}) IS NOT FALSE THEN {p} ELSE {err} END", pg_str(LIKE_RE)));
-            return format!("{} LIKE {checked}", self.operand(x));
+            let checked = self.pg_checked(pat, &self.expr(pat), |p| format!("({p} ~ {}) IS NOT FALSE", pg_str(LIKE_RE)), "invalid like pattern: `\\` must be followed by `%`, `_` or `\\`");
+            return format!("{} LIKE ({checked}) {BYTES}", self.operand(x));
         }
         if let TKind::Str(p) = &pat.kind {
             let n = p.chars().count();
@@ -236,18 +240,18 @@ impl Gen {
                 return "TRUE".to_string();
             }
             return match kind {
-                StrMatch::Contains => format!("strpos({xs}, {}) > 0", pg_str(p)),
+                StrMatch::Contains => format!("strpos({} {BYTES}, {}) > 0", self.operand(x), pg_str(p)),
                 // LIKE with a constant prefix can search an index on the column
-                StrMatch::StartsWith => format!("{} LIKE {}", self.operand(x), pg_str(&format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")))),
-                StrMatch::EndsWith | StrMatch::Like => format!("right({xs}, {n}) = {}", pg_str(p)),
+                StrMatch::StartsWith => format!("{} LIKE {} {BYTES}", self.operand(x), pg_str(&format!("{}%", p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")))),
+                StrMatch::EndsWith | StrMatch::Like => format!("right({xs}, {n}) = {} {BYTES}", pg_str(p)),
             };
         }
         let ps = self.expr(pat);
         match kind {
-            StrMatch::Contains => format!("strpos({xs}, {ps}) > 0"),
-            StrMatch::StartsWith => format!("starts_with({xs}, {ps})"),
+            StrMatch::Contains => format!("strpos({} {BYTES}, {ps}) > 0", self.operand(x)),
+            StrMatch::StartsWith => format!("starts_with({} {BYTES}, {ps})", self.operand(x)),
             // each text is mentioned once
-            StrMatch::EndsWith | StrMatch::Like => format!("strpos(reverse({xs}), reverse({ps})) = 1"),
+            StrMatch::EndsWith | StrMatch::Like => format!("strpos(reverse({xs}) {BYTES}, reverse({ps})) = 1"),
         }
     }
 
@@ -312,7 +316,7 @@ impl Gen {
             Func::Upper => format!("upper({})", list()),
             Func::Trim => format!("btrim({}, {WHITE})", list()),
             Func::Replace => format!("replace({})", list()),
-            Func::Find => format!("CAST(NULLIF(strpos({}), 0) - 1 AS bigint)", list()),
+            Func::Find => format!("CAST(NULLIF(strpos({} {BYTES}, {}), 0) - 1 AS bigint)", self.operand(&args[0]), self.expr(&args[1])),
             Func::Format => match &args[1].kind {
                 TKind::Str(f) => self.pg_format(&args[0], f),
                 _ => unreachable!("the format is a literal"),
@@ -380,7 +384,8 @@ impl Gen {
             Func::Floor => format!("floor({})", list()),
             // `round(double precision)` rounds halves to even and takes no digits; `numeric` rounds
             // them away from zero, as SQLite does
-            Func::Round(n) if e.ty.base == Base::F64 => format!("CAST(round(CAST({} AS numeric), {n}) AS double precision)", self.expr(&args[0])),
+            // (through its text: the cast to `numeric` itself keeps 15 digits only)
+            Func::Round(n) if e.ty.base == Base::F64 => format!("CAST(round(CAST(CAST({} AS text) AS numeric), {n}) AS double precision)", self.expr(&args[0])),
             Func::Round(n) => format!("round({}, {n})", self.expr(&args[0])),
             Func::Greatest => format!("GREATEST({})", list()),
             Func::Least => format!("LEAST({})", list()),
@@ -400,7 +405,8 @@ impl Gen {
                     format!("CASE WHEN {v} ~ {} AND {} THEN CAST({trimmed} AS {t}) END", pg_str(re), valid(&trimmed, t))
                 })
             }
-            Func::ParseJson => self.pg_bind(&args[0], |v| format!("CASE WHEN {} THEN CAST({v} AS jsonb) END", valid(v, "jsonb"))),
+            // (`\u0000` is JSON that `jsonb` cannot hold, and the validity test itself fails on it)
+            Func::ParseJson => self.pg_bind(&args[0], |v| format!("CASE WHEN {v} ~ {} THEN NULL WHEN {} THEN CAST({v} AS jsonb) END", pg_str(NUL_ESCAPE_RE), valid(v, "jsonb"))),
         }
     }
 
@@ -415,6 +421,11 @@ impl Gen {
             // a moment and its date and time in UTC (a cast would use the session's time zone)
             Base::DateTime if *from == Base::DateTimeTz => format!("({} AT TIME ZONE 'UTC')", self.operand(x)),
             Base::DateTimeTz if *from == Base::DateTime => format!("({} AT TIME ZONE 'UTC')", self.operand(x)),
+            // the text SQLite holds, whatever `DateStyle` and the session's time zone are
+            Base::Str(_) if *from == Base::Date => format!("to_char({}, 'YYYY-MM-DD')", self.expr(x)),
+            Base::Str(_) if *from == Base::DateTime => format!("rtrim(rtrim(to_char({}, 'YYYY-MM-DD HH24:MI:SS.US'), '0'), '.')", self.expr(x)),
+            Base::Str(_) if *from == Base::Time => format!("rtrim(rtrim(to_char({}, 'HH24:MI:SS.US'), '0'), '.')", self.expr(x)),
+            Base::Str(_) if *from == Base::DateTimeTz => format!("rtrim(rtrim(to_char({} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '0'), '.') || '+00'", self.operand(x)),
             // the text as bytes; a cast would read `\` escapes in it
             Base::Bytes if from.is_str() => format!("convert_to({}, 'UTF8')", self.expr(x)),
             _ => self.pg_cast_to(&self.expr(x), to),
@@ -442,17 +453,21 @@ impl Gen {
         if extra("v").is_none() {
             return value;
         }
-        let err = raise(&how.msg, pg_type(&x.ty.base));
-        // only NULL is invalid: the value is needed once
-        if !x.ty.nullable && extra("v").as_deref() == Some("v IS NOT NULL") {
-            return format!("COALESCE({value}, {err})");
-        }
-        let case = |v: &str| {
-            let cond = extra(v).unwrap_or_default();
-            let cond = if x.ty.nullable { format!("{v} IS NULL OR ({cond})") } else { cond };
-            format!("CASE WHEN {cond} THEN {v} ELSE {err} END")
-        };
-        self.pg_bind_sql(x, &value, case)
+        let nullable = x.ty.nullable;
+        self.pg_checked(x, &value, |v| if nullable { format!("{v} IS NULL OR ({})", extra(v).unwrap_or_default()) } else { extra(v).unwrap_or_default() }, &how.msg)
+    }
+
+    /// `value` (the SQL of `x`) where `cond` holds for it, and a failed statement where not.
+    ///
+    /// A value that reads no row (a parameter) is checked in a subquery of its own: the filter
+    /// around it then compares with one computed value and can search an index, under a generic
+    /// plan too. PostgreSQL may run such a subquery before it is needed (always, under a parallel
+    /// plan), which is why the whole check is inside: early or late, it fails for an invalid
+    /// value only. A value of the current row is checked in place.
+    fn pg_checked(&self, x: &TExpr, value: &str, cond: impl Fn(&str) -> String, msg: &str) -> String {
+        let err = raise(msg);
+        let case = |v: &str| format!("CASE WHEN {} THEN {v} WHEN {err} THEN {v} END", cond(v));
+        if x.has_column() || x.has_agg() || x.has_window() { self.pg_bind_sql(x, value, case) } else { format!("(SELECT {} FROM (SELECT {value} AS v) AS q)", case("v")) }
     }
 }
 
