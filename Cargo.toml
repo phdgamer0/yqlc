@@ -12,6 +12,15 @@ readme = "README.md"
 rusqlite = { version = "0.41", features = ["bundled", "hooks", "column_metadata"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-width = "0.2"
+# reading the schema of a PostgreSQL server (docs/SPEC.md §32)
+postgres = { version = "0.19", optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = { version = "1", optional = true }
+
+[features]
+default = ["postgres"]
+postgres = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
 insta = "1"

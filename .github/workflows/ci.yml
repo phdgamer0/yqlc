@@ -32,6 +32,28 @@ jobs:
       # SQLite is bundled (rusqlite), so the tests need nothing installed
       - run: cargo test --locked --no-fail-fast
 
+  postgres:
+    name: postgres schema reader
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: yqlc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      YQLC_PG_URL: postgres://postgres:yqlc@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --test pg
+      # the compiler must still build without the server client
+      - run: cargo check --locked --no-default-features
+
   clippy:
     runs-on: ubuntu-latest
     steps:

@@ -11,6 +11,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - `s.replace(from, to)` and `s.find(t)` (`i64?`, counting from 0) on strings.
 - `d.format("%Y-%m")` (a checked format literal) and `d.weekday()` on dates.
 - Window frames: `sum(x).over(order_by: k, preceding: 2)`, `following: n`, `unbounded`.
+- PostgreSQL, first step: `yqlc schema pull URL -o FILE.json` writes a server's schema as a snapshot, and the compiler builds its schema model from it (PostgreSQL 16 or newer). Compiling for PostgreSQL is not there yet.
 
 ### Fixed
 
