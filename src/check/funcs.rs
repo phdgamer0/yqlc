@@ -8,7 +8,7 @@ pub(super) const MILESTONE6_FUNCTIONS: &[&str] = &[
     "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil", "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank",
     "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
 ];
-const OVER_ARGS: &[&str] = &["partition_by", "order_by"];
+const OVER_ARGS: &[&str] = &["partition_by", "order_by", "preceding", "following"];
 const NESTED: &str = "window functions cannot be nested";
 
 fn unit_of(n: &str) -> Unit {
@@ -387,7 +387,8 @@ impl<'p> Checker<'p, '_> {
         let m = name.name.as_str();
         let call = name.span.start..sp.end;
         let want: &[Base] = match m {
-            "year" | "month" | "day" => &[Base::Date, Base::DateTime],
+            "year" | "month" | "day" | "weekday" => &[Base::Date, Base::DateTime],
+            "format" => &[Base::Date, Base::DateTime, Base::Time],
             "hour" | "minute" | "second" | "diff_seconds" => &[Base::Time, Base::DateTime],
             _ => &[Base::Date, Base::DateTime],
         };
@@ -431,6 +432,37 @@ impl<'p> Checker<'p, '_> {
             let func = if m == "diff_days" { Func::DiffDays } else { Func::DiffSeconds };
             return Some(texpr(TKind::Func { func, args: vec![t, o] }, Ty::new(Base::I64), sp));
         }
+        if m == "format" {
+            if !self.arg_count(name, args, 1, &call) {
+                return None;
+            }
+            let f = self.scalar(&args[0].expr, row)?;
+            // a literal, so every specifier is known to be one SQLite formats (it gives NULL otherwise)
+            let allowed = if t.ty.base == Base::Time { "HMSf%" } else { "YmdHMSfjwW%" };
+            let bad = match &f.kind {
+                TKind::Str(s) => {
+                    let mut cs = s.chars();
+                    let mut bad = None;
+                    while let Some(c) = cs.next() {
+                        if c == '%' {
+                            match cs.next() {
+                                Some(x) if allowed.contains(x) => {}
+                                Some(x) => bad = bad.or(Some(format!("`%{x}` is not a specifier for `{}`", t.ty.base))),
+                                None => bad = bad.or(Some("`%` at the end; write `%%` for a percent sign".to_string())),
+                            }
+                        }
+                    }
+                    bad
+                }
+                _ => Some("the format must be a string literal".to_string()),
+            };
+            if let Some(bad) = bad {
+                let list = allowed.chars().map(|c| format!("`%{c}`")).collect::<Vec<_>>().join(" ");
+                self.emit(Diagnostic::error("E0313", "invalid date format").primary(f.span.clone(), bad).note(format!("specifiers for `{}`: {list}", t.ty.base)));
+                return None;
+            }
+            return Some(texpr(TKind::Func { func: Func::Format, args: vec![t, f] }, Ty::new(Base::Str(None)), sp));
+        }
         if !self.arg_count(name, args, 0, &call) {
             return None;
         }
@@ -441,6 +473,7 @@ impl<'p> Checker<'p, '_> {
             "year" => 'Y',
             "month" => 'm',
             "day" => 'd',
+            "weekday" => 'w',
             "hour" => 'H',
             "minute" => 'M',
             _ => 'S',
@@ -488,6 +521,8 @@ impl<'p> Checker<'p, '_> {
         // the window specification
         let mut partition = Vec::new();
         let mut order = Vec::new();
+        // rows before / after the current one; a side that is not given is the current row
+        let mut frame: Option<(Option<u64>, Option<u64>)> = None;
         let mut seen: Vec<&str> = Vec::new();
         let mut ok = true;
         for a in args {
@@ -518,6 +553,25 @@ impl<'p> Checker<'p, '_> {
             if let Some(al) = &a.alias {
                 self.emit(Diagnostic::error("E0106", "`as` can only name columns in `.select(...)`").primary(al.span.clone(), "unexpected `as`"));
                 ok = false;
+                continue;
+            }
+            if matches!(an.name.as_str(), "preceding" | "following") {
+                let n = match &a.expr.kind {
+                    ExprKind::Name(id) if id.name == "unbounded" => Some(None),
+                    ExprKind::Number(s) => s.parse::<u64>().ok().map(Some),
+                    _ => None,
+                };
+                let Some(n) = n else {
+                    self.emit(
+                        Diagnostic::error("E0353", format!("`{}:` takes a row count or `unbounded`", an.name))
+                            .primary(a.expr.span.clone(), "expected a non-negative integer literal or `unbounded`")
+                            .help("e.g. `sum(.Total).over(order_by: .InvoiceDate, preceding: 2)`: this row and the two before it"),
+                    );
+                    ok = false;
+                    continue;
+                };
+                let f = frame.get_or_insert((Some(0), Some(0)));
+                if an.name == "preceding" { f.0 = n } else { f.1 = n }
                 continue;
             }
             let items: Vec<&'p Expr> = match &a.expr.kind {
@@ -582,7 +636,12 @@ impl<'p> Checker<'p, '_> {
             self.emit(d);
             return None;
         }
-        Some(texpr(TKind::Window(Box::new(Window { func, args: fargs, partition, order })), ty, sp))
+        if frame.is_some() && (order.is_empty() || !matches!(func, WinFunc::Agg(_) | WinFunc::FirstValue)) {
+            let why = if order.is_empty() { "rows before and after need an order: add `order_by:`" } else { "only aggregates and `first_value` read a frame of rows" };
+            self.emit(Diagnostic::error("E0353", format!("`preceding:` / `following:` cannot be used with this `{fname_s}(...)`")).primary(sp, "frame not allowed").note(why));
+            return None;
+        }
+        Some(texpr(TKind::Window(Box::new(Window { func, args: fargs, partition, order, frame })), ty, sp))
     }
 
     fn window_func(&mut self, name: &Ident, args: &'p [Arg], sp: Span, row: &Row) -> Option<(WinFunc, Vec<TExpr>, Ty)> {

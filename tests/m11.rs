@@ -308,3 +308,43 @@ fn table_info_stays_out_of_views_and_triggers() {
     assert_eq!(codes("M.table_info(\"Genre\").all_rows().drop()!;"), vec!["E0336"]);
     assert_eq!(codes("M.sqlite_schema.all_rows().drop()!;"), vec!["E0336"]);
 }
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+
+#[test]
+fn replace_and_find() {
+    assert_eq!(
+        rows("M.Customer.where(.CustomerId == 1).select(.Email.replace(\"@\", \" at \") as a, .Email.find(\"@\") as at, .Email.find(\"zzz\") as none, .Email.replace(\"\", \"x\") as same)!;"),
+        vec![vec![text("luisg at embraer.com.br"), int(5), Value::Null, text("luisg@embraer.com.br")]]
+    );
+    // the text may grow, so the bound is gone unless the literals prove otherwise
+    assert_eq!(codes("M.Genre.where(.GenreId == 1).update(g => { Name: (g.Name ?? \"\").replace(\"a\", \"bb\") })!;"), ["E0303"]);
+    assert!(codes("M.Genre.where(.GenreId == 1).update(g => { Name: (g.Name ?? \"\").replace(\"oc\", \"a\") })!;").is_empty());
+    assert_eq!(codes("M.Customer.where(.CustomerId == 1).select(.Email.find(\"@\") + 1 as a)!;"), ["E0302"]);
+    assert_eq!(codes("M.Customer.where(.CustomerId == 1).select(.CustomerId.replace(\"a\", \"b\") as a)!;"), ["E0316"]);
+}
+
+#[test]
+fn date_formats() {
+    assert_eq!(
+        rows("M.Invoice.where(.InvoiceId == 3).select(.InvoiceDate.format(\"%Y/%m 100%% %j\") as f, .InvoiceDate.weekday() as wd, .InvoiceDate.date().format(\"%d\") as d)!;"),
+        vec![vec![text("2021/01 100% 003"), int(0), text("03")]]
+    );
+    assert_eq!(codes("M.Invoice.where(.InvoiceId == 3).select(.InvoiceDate.format(\"%Q\") as f)!;"), ["E0313"]);
+    assert_eq!(codes("M.Invoice.where(.InvoiceId == 3).select(.InvoiceDate.format(\"50%\") as f)!;"), ["E0313"]);
+    assert_eq!(codes("M.Invoice.where(.InvoiceId == 3).select(.InvoiceDate.format(.BillingCity ?? \"\") as f)!;"), ["E0313"]);
+}
+
+#[test]
+fn window_frames() {
+    let q = "M.Invoice.where(.CustomerId == 1).order_by(.InvoiceId).select(.InvoiceId, count().over(order_by: .InvoiceId, preceding: 1) as two, count().over(order_by: .InvoiceId, preceding: unbounded) as run, count().over(order_by: .InvoiceId, preceding: 1, following: unbounded) as rest)!;";
+    let got = rows(q);
+    assert_eq!(got.len(), 7);
+    assert_eq!(got[0][1..], [int(1), int(1), int(7)]);
+    assert_eq!(got[6][1..], [int(2), int(7), int(2)]);
+    assert_eq!(codes("M.Invoice.where(.CustomerId == 1).select(row_number().over(order_by: .InvoiceId, preceding: 1) as a)!;"), ["E0353"]);
+    assert_eq!(codes("M.Invoice.where(.CustomerId == 1).select(count().over(preceding: 1) as a)!;"), ["E0353"]);
+    assert_eq!(codes("M.Invoice.where(.CustomerId == 1).select(count().over(order_by: .InvoiceId, preceding: -1) as a)!;"), ["E0353"]);
+}

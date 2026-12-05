@@ -1289,7 +1289,7 @@ impl<'p> Checker<'p, '_> {
             }
         };
         match m {
-            "year" | "month" | "day" | "hour" | "minute" | "second" | "date" | "diff_days" | "diff_seconds" => self.date_method(t, name, args, sp, row),
+            "year" | "month" | "day" | "weekday" | "hour" | "minute" | "second" | "date" | "diff_days" | "diff_seconds" | "format" => self.date_method(t, name, args, sp, row),
             "map" => {
                 // `x.map(v => f(v))`: NULL when `x` is, else `f(x)`: `CASE WHEN x IS NOT NULL THEN f(x) END`
                 if !self.arg_count(name, args, 1, &call) || !self.no_as(name, args) {
@@ -1406,6 +1406,31 @@ impl<'p> Checker<'p, '_> {
                     _ => (Func::Trim, text),
                 };
                 Some(texpr(TKind::Func { func, args: vec![t] }, ty, sp))
+            }
+            "replace" | "find" => {
+                let n = if m == "replace" { 2 } else { 1 };
+                if !self.arg_count(name, args, n, &call) || !want_str(self, &t) || !self.not_null(&t, &format!("with `.{m}()`")) {
+                    return None;
+                }
+                let mut all = vec![t];
+                for a in args {
+                    let p = self.scalar(&a.expr, row)?;
+                    if p.ty.is_error() || !want_str(self, &p) || !self.not_null(&p, &format!("as an argument of `.{m}()`")) {
+                        return None;
+                    }
+                    all.push(p);
+                }
+                if m == "find" {
+                    return Some(texpr(TKind::Func { func: Func::Find, args: all }, Ty::new(Base::I64).with_nullable(true), sp));
+                }
+                // the text cannot grow when the replacement is no longer than what it replaces
+                let len = |e: &TExpr| match &e.kind {
+                    TKind::Str(s) => Some(s.chars().count()),
+                    _ => None,
+                };
+                let keeps = matches!((len(&all[1]), len(&all[2])), (Some(a), Some(b)) if b <= a);
+                let base = if keeps { all[0].ty.base.as_str() } else { Base::Str(None) };
+                Some(texpr(TKind::Func { func: Func::Replace, args: all }, Ty::new(base), sp))
             }
             "contains" | "starts_with" | "ends_with" => {
                 if !self.arg_count(name, args, 1, &call) || !want_str(self, &t) || !self.not_null(&t, &format!("with `.{m}()`")) {

@@ -224,7 +224,7 @@ pub fn expr(e: &TExpr) -> String {
         TKind::Param { index, .. } => format!("?{}", index + 1),
         TKind::Guard { expr: x, how } => guard(x, &how.check, &how.msg),
         TKind::Window(w) => {
-            let Window { func, args, partition, order } = &**w;
+            let Window { func, args, partition, order, frame } = &**w;
             let list = |xs: &[TExpr]| xs.iter().map(expr).collect::<Vec<_>>().join(", ");
             let call = match func {
                 WinFunc::RowNumber => "row_number()".to_string(),
@@ -250,6 +250,14 @@ pub fn expr(e: &TExpr) -> String {
             }
             if !order.is_empty() {
                 spec.push(format!("ORDER BY {}", order.iter().map(order_key).collect::<Vec<_>>().join(", ")));
+            }
+            if let Some((before, after)) = frame {
+                let bound = |n: &Option<u64>, side: &str| match n {
+                    None => format!("UNBOUNDED {side}"),
+                    Some(0) => "CURRENT ROW".to_string(),
+                    Some(n) => format!("{n} {side}"),
+                };
+                spec.push(format!("ROWS BETWEEN {} AND {}", bound(before, "PRECEDING"), bound(after, "FOLLOWING")));
             }
             format!("{call} OVER ({})", spec.join(" "))
         }
@@ -423,6 +431,9 @@ fn func_call(func: Func, args: &[TExpr]) -> String {
         Func::Lower => format!("lower({})", list()),
         Func::Upper => format!("upper({})", list()),
         Func::Trim => format!("trim({})", list()),
+        Func::Replace => format!("replace({})", list()),
+        Func::Find => format!("(NULLIF(instr({}), 0) - 1)", list()),
+        Func::Format => format!("strftime({}, {})", expr(&args[1]), expr(&args[0])),
         Func::Length => format!("length({})", list()),
         Func::Abs => format!("abs({})", list()),
         Func::Now => "datetime('now')".to_string(),

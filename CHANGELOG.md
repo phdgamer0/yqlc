@@ -8,6 +8,9 @@ and versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - The book is published as a website with mdBook (`book/`): `docs/BOOK.md` stays the only source and is split into chapters at build time.
+- `s.replace(from, to)` and `s.find(t)` (`i64?`, counting from 0) on strings.
+- `d.format("%Y-%m")` (a checked format literal) and `d.weekday()` on dates.
+- Window frames: `sum(x).over(order_by: k, preceding: 2)`, `following: n`, `unbounded`.
 
 ### Fixed
 
