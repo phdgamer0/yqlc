@@ -42,3 +42,24 @@ CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW;
 CREATE TRIGGER book_touch BEFORE INSERT OR UPDATE OF title, no ON book FOR EACH ROW EXECUTE FUNCTION touch();
 CREATE TRIGGER author_gone AFTER DELETE ON author FOR EACH ROW EXECUTE FUNCTION touch();
 CREATE TRIGGER view_write INSTEAD OF INSERT ON author_books FOR EACH ROW EXECUTE FUNCTION touch();
+
+-- Things that look like keys or references but must not be trusted.
+CREATE SCHEMA other;
+CREATE TABLE other.author (id bigint PRIMARY KEY);
+CREATE TYPE other.mood AS ENUM ('calm');
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+
+CREATE TABLE "Odd Name" (
+    id integer PRIMARY KEY,
+    other_author bigint REFERENCES other.author (id),
+    unchecked bigint,
+    label text COLLATE ci NOT NULL,
+    code integer NOT NULL UNIQUE DEFERRABLE INITIALLY DEFERRED,
+    feeling other.mood
+);
+CREATE UNIQUE INDEX odd_label_c ON "Odd Name" (label COLLATE "C");
+ALTER TABLE "Odd Name" ADD CONSTRAINT odd_unchecked FOREIGN KEY (unchecked) REFERENCES author (id) NOT VALID;
+CREATE VIEW odd_view AS SELECT id FROM "Odd Name";
+
+CREATE TABLE parent (id integer PRIMARY KEY, author_id bigint REFERENCES author (id));
+CREATE TABLE child (extra integer) INHERITS (parent);

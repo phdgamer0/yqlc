@@ -6,717 +6,792 @@
     {
       "name": "album",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "album_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "title",
           "type": "character varying(160)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "artist_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "artist",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "artist_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "name",
           "type": "character varying(120)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "customer",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "customer_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "first_name",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "last_name",
           "type": "character varying(20)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "company",
           "type": "character varying(80)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "address",
           "type": "character varying(70)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "city",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "state",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "country",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "postal_code",
           "type": "character varying(10)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "phone",
           "type": "character varying(24)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "fax",
           "type": "character varying(24)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "email",
           "type": "character varying(60)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "support_rep_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "employee",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "employee_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "last_name",
           "type": "character varying(20)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "first_name",
           "type": "character varying(20)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "title",
           "type": "character varying(30)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "reports_to",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "birth_date",
           "type": "timestamp without time zone",
           "typtype": "b",
-          "typid": 1114,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "hire_date",
           "type": "timestamp without time zone",
           "typtype": "b",
-          "typid": 1114,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "address",
           "type": "character varying(70)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "city",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "state",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "country",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "postal_code",
           "type": "character varying(10)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "phone",
           "type": "character varying(24)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "fax",
           "type": "character varying(24)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "email",
           "type": "character varying(60)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "genre",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "genre_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "name",
           "type": "character varying(120)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "invoice",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "invoice_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "customer_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "invoice_date",
           "type": "timestamp without time zone",
           "typtype": "b",
-          "typid": 1114,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "billing_address",
           "type": "character varying(70)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "billing_city",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "billing_state",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "billing_country",
           "type": "character varying(40)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "billing_postal_code",
           "type": "character varying(10)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "total",
           "type": "numeric(10,2)",
           "typtype": "b",
-          "typid": 1700,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "invoice_line",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "invoice_line_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "invoice_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "track_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "unit_price",
           "type": "numeric(10,2)",
           "typtype": "b",
-          "typid": 1700,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "quantity",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "media_type",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "media_type_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "name",
           "type": "character varying(120)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "playlist",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "playlist_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "name",
           "type": "character varying(120)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "playlist_track",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "playlist_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "track_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     },
     {
       "name": "track",
       "kind": "r",
-      "view_def": null,
+      "has_children": false,
+      "reads": [],
       "columns": [
         {
           "name": "track_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "name",
           "type": "character varying(200)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "album_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "media_type_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "genre_id",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "composer",
           "type": "character varying(220)",
           "typtype": "b",
-          "typid": 1043,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "milliseconds",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "bytes",
           "type": "integer",
           "typtype": "b",
-          "typid": 23,
+          "enum": null,
           "not_null": false,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         },
         {
           "name": "unit_price",
           "type": "numeric(10,2)",
           "typtype": "b",
-          "typid": 1700,
+          "enum": null,
           "not_null": true,
           "default": null,
           "identity": "",
-          "generated": ""
+          "generated": "",
+          "collation": null
         }
       ]
     }
@@ -730,6 +805,9 @@
         "artist_id"
       ],
       "ref_table": "artist",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "artist_id"
       ],
@@ -744,6 +822,9 @@
         "album_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (album_id)"
@@ -756,6 +837,9 @@
         "artist_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (artist_id)"
@@ -768,6 +852,9 @@
         "customer_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (customer_id)"
@@ -780,6 +867,9 @@
         "support_rep_id"
       ],
       "ref_table": "employee",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "employee_id"
       ],
@@ -794,6 +884,9 @@
         "employee_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (employee_id)"
@@ -806,6 +899,9 @@
         "reports_to"
       ],
       "ref_table": "employee",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "employee_id"
       ],
@@ -820,6 +916,9 @@
         "genre_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (genre_id)"
@@ -832,6 +931,9 @@
         "customer_id"
       ],
       "ref_table": "customer",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "customer_id"
       ],
@@ -846,6 +948,9 @@
         "invoice_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (invoice_id)"
@@ -858,6 +963,9 @@
         "invoice_id"
       ],
       "ref_table": "invoice",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "invoice_id"
       ],
@@ -872,6 +980,9 @@
         "invoice_line_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (invoice_line_id)"
@@ -884,6 +995,9 @@
         "track_id"
       ],
       "ref_table": "track",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "track_id"
       ],
@@ -898,6 +1012,9 @@
         "media_type_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (media_type_id)"
@@ -910,6 +1027,9 @@
         "playlist_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (playlist_id)"
@@ -923,6 +1043,9 @@
         "track_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (playlist_id, track_id)"
@@ -935,6 +1058,9 @@
         "playlist_id"
       ],
       "ref_table": "playlist",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "playlist_id"
       ],
@@ -949,6 +1075,9 @@
         "track_id"
       ],
       "ref_table": "track",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "track_id"
       ],
@@ -963,6 +1092,9 @@
         "album_id"
       ],
       "ref_table": "album",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "album_id"
       ],
@@ -977,6 +1109,9 @@
         "genre_id"
       ],
       "ref_table": "genre",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "genre_id"
       ],
@@ -991,6 +1126,9 @@
         "media_type_id"
       ],
       "ref_table": "media_type",
+      "ref_same_schema": true,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [
         "media_type_id"
       ],
@@ -1005,6 +1143,9 @@
         "track_id"
       ],
       "ref_table": null,
+      "ref_same_schema": null,
+      "deferrable": false,
+      "validated": true,
       "ref_cols": [],
       "on_delete": " ",
       "def": "PRIMARY KEY (track_id)"
@@ -1016,6 +1157,8 @@
       "name": "album_artist_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "artist_id"
       ]
@@ -1025,6 +1168,8 @@
       "name": "album_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "album_id"
       ]
@@ -1034,6 +1179,8 @@
       "name": "artist_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "artist_id"
       ]
@@ -1043,6 +1190,8 @@
       "name": "customer_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "customer_id"
       ]
@@ -1052,6 +1201,8 @@
       "name": "customer_support_rep_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "support_rep_id"
       ]
@@ -1061,6 +1212,8 @@
       "name": "employee_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "employee_id"
       ]
@@ -1070,6 +1223,8 @@
       "name": "employee_reports_to_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "reports_to"
       ]
@@ -1079,6 +1234,8 @@
       "name": "genre_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "genre_id"
       ]
@@ -1088,6 +1245,8 @@
       "name": "invoice_customer_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "customer_id"
       ]
@@ -1097,6 +1256,8 @@
       "name": "invoice_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "invoice_id"
       ]
@@ -1106,6 +1267,8 @@
       "name": "invoice_line_invoice_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "invoice_id"
       ]
@@ -1115,6 +1278,8 @@
       "name": "invoice_line_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "invoice_line_id"
       ]
@@ -1124,6 +1289,8 @@
       "name": "invoice_line_track_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "track_id"
       ]
@@ -1133,6 +1300,8 @@
       "name": "media_type_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "media_type_id"
       ]
@@ -1142,6 +1311,8 @@
       "name": "playlist_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "playlist_id"
       ]
@@ -1151,6 +1322,8 @@
       "name": "playlist_track_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "playlist_id",
         "track_id"
@@ -1161,6 +1334,8 @@
       "name": "playlist_track_playlist_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "playlist_id"
       ]
@@ -1170,6 +1345,8 @@
       "name": "playlist_track_track_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "track_id"
       ]
@@ -1179,6 +1356,8 @@
       "name": "track_album_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "album_id"
       ]
@@ -1188,6 +1367,8 @@
       "name": "track_genre_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "genre_id"
       ]
@@ -1197,6 +1378,8 @@
       "name": "track_media_type_id_idx",
       "unique": false,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "media_type_id"
       ]
@@ -1206,6 +1389,8 @@
       "name": "track_pkey",
       "unique": true,
       "partial": false,
+      "immediate": true,
+      "column_collations": true,
       "cols": [
         "track_id"
       ]

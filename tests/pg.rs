@@ -61,6 +61,17 @@ fn features_model() {
     assert_eq!(trig, [("book_touch", TriggerTiming::Before, TriggerEvent::Insert, 0), ("book_touch", TriggerTiming::Before, TriggerEvent::Update, 2)]);
     assert_eq!(a.triggers.iter().map(|t| (t.timing, t.event)).collect::<Vec<_>>(), [(TriggerTiming::After, TriggerEvent::Delete)]);
 
+    // what looks like a key or a reference, but is not one for the rows a query reads
+    let odd = s.table("Odd Name").unwrap();
+    assert_eq!(odd.unique_keys, [vec!["id".to_string()]], "a deferrable key and an index under another collation are not keys");
+    assert!(odd.fks.is_empty(), "a table of another schema, and a NOT VALID foreign key");
+    assert_eq!(odd.column("label").unwrap().collation, "PG:ci");
+    assert_eq!(odd.column("feeling").unwrap().ty.base, Base::Enum(vec!["calm".into()]));
+    assert_eq!(s.table("odd_view").unwrap().view_reads, ["Odd Name"]);
+    let parent = s.table("parent").unwrap();
+    assert!(parent.unique_keys.is_empty() && parent.fks.is_empty() && !parent.column("id").unwrap().pk, "its rows include the children's");
+    assert!(s.table("other.author").is_none() && s.tables.iter().filter(|t| t.name == "author").count() == 1);
+
     let v = s.table("author_books").unwrap();
     assert!(v.is_view && v.view_reads == ["author", "book"]);
     assert_eq!(v.triggers.iter().map(|t| (t.timing, t.event)).collect::<Vec<_>>(), [(TriggerTiming::InsteadOf, TriggerEvent::Insert)]);
@@ -69,7 +80,7 @@ fn features_model() {
 
 /// Loads a SQL file into a fresh database of the test server, and reads its schema.
 #[cfg(feature = "postgres")]
-fn live(db: &str, sql_file: &str) -> Option<Schema> {
+fn live(db: &str, sql_file: &str, snap_file: &str) -> Option<Schema> {
     let url = std::env::var("YQLC_PG_URL").ok()?;
     let sql = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(sql_file)).unwrap();
     // the Chinook script creates and connects to its own database; here the test chooses it
@@ -80,14 +91,21 @@ fn live(db: &str, sql_file: &str) -> Option<Schema> {
     admin.batch_execute(&format!("create database {db}")).unwrap();
     let db_url = format!("{}/{db}", url.rsplit_once('/').unwrap().0);
     postgres::Client::connect(&db_url, postgres::NoTls).unwrap().batch_execute(&sql).unwrap();
-    Some(pg::schema_from_snapshot(&pg::pull(&db_url).unwrap()).unwrap())
+    let mut snap = pg::pull(&db_url).unwrap();
+    // the same schema gives the same file on every server, but for the server's version
+    snap["server_version"] = 0.into();
+    let mut want: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(snap_file)).unwrap()).unwrap();
+    want["server_version"] = 0.into();
+    assert_eq!(snap, want, "{db}: the snapshot differs from the committed one");
+    snap["server_version"] = pg::MIN_VERSION.into();
+    Some(pg::schema_from_snapshot(&snap).unwrap())
 }
 
 #[cfg(feature = "postgres")]
 #[test]
 fn live_server_gives_the_committed_snapshots() {
     for (db, sql, snap) in [("yqlc_chinook", "test_db/Chinook_PostgreSql.sql", "chinook_pg.schema.json"), ("yqlc_features", "tests/fixtures/pg_features.sql", "pg_features.schema.json")] {
-        match live(db, sql) {
+        match live(db, sql, snap) {
             Some(s) => assert_eq!(s, fixture(snap), "{db}"),
             None => eprintln!("skipped: YQLC_PG_URL is not set"),
         }
