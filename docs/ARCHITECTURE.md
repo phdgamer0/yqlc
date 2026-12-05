@@ -27,7 +27,7 @@ A `.yql` file goes through five stages:
 2. **Parser** (`src/parser.rs`): tokens to the syntax tree defined in `src/ast.rs`.
 3. **Checker** (`src/check/`): names, types and safety rules. It produces the typed IR defined in `src/ir.rs`.
 4. **Optimizer** (`src/optimizer.rs`): rewrites that never change results (SPEC §15).
-5. **Transpiler** (`src/transpiler.rs`): IR to SQLite SQL.
+5. **Transpiler** (`src/transpiler.rs`): IR to SQLite SQL. The generator is `transpiler::Gen`, which holds a `Dialect` (`types::Dialect`); only SQLite text is generated so far.
 
 `src/lib.rs` drives the pipeline (`compile()`) and writes the output headers and the JSON manifest. It also expands `use` before checking; `src/namespace.rs` renames the definitions of a file imported as `use "x" as ns;` to `ns.name` and turns `ns.name` chains into those names. `src/main.rs` is the command-line program.
 
@@ -79,7 +79,7 @@ The language server counts each statement's rows when a file is opened or saved,
 | `tests/book.rs` | compiles every `yql` block in `docs/BOOK.md`; `error=CODE` or `error=lint_name` marks a block that must fail with that diagnostic |
 | `tests/examples.rs` | compiles and runs every program in `examples/` (`examples/lib/` holds a file they import) |
 | `tests/exec.rs`, `tests/m2.rs` to `tests/m5.rs` | run generated SQL on real databases, with bound parameters, and check the results; writes run on fresh copies of Chinook; `m5.rs` also checks that the schema model after DDL equals what SQLite built |
-| `tests/m8.rs` | the lints of `check/lints.rs`, and the index prefilters of filters (`transpiler::cond`) |
+| `tests/m8.rs` | the lints of `check/lints.rs`, and the index prefilters of filters (`Gen::cond`) |
 | `tests/m9.rs` | local `let rec`, named arguments, value methods on queries, ordering by output columns |
 | `tests/m10.rs` | CHECK constraints, enums and proven arithmetic; the schema model after DDL must equal what introspection reads back |
 | `tests/m11.rs` | what the SQL drills showed missing: NULL narrowing, `.is` / `.is_not`, nonzero divisors, `count_distinct`, grouping by a key, text to number, updates that read their row, `Db.values`, `.where` before a join, lint attributes in bodies |

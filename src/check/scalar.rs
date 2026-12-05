@@ -375,7 +375,7 @@ impl<'p> Checker<'p, '_> {
             if let Some(v) = exact {
                 return texpr(TKind::Decimal(v.to_text()), e.ty.clone(), e.span.clone());
             }
-            if *op == BinOp::Div && row.is_some_and(|r| r.sqlite) {
+            if *op == BinOp::Div && row.is_some_and(|r| r.dialect == Dialect::Sqlite) {
                 self.emit(
                     Diagnostic::lint(Lint::InexactDecimal, "this `Decimal` division has no exact result")
                         .primary(e.span.clone(), "the quotient does not end, e.g. 1 / 3 = 0.333…")
@@ -386,7 +386,7 @@ impl<'p> Checker<'p, '_> {
             }
         }
         let inner_warned = |x: &TExpr| matches!(&x.kind, TKind::Binary { op, .. } if x.ty.base == Base::Decimal && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div));
-        if row.is_some_and(|r| r.sqlite) && !inner_warned(lhs) && !inner_warned(rhs) {
+        if row.is_some_and(|r| r.dialect == Dialect::Sqlite) && !inner_warned(lhs) && !inner_warned(rhs) {
             self.emit(
                 Diagnostic::lint(Lint::InexactDecimal, "this `Decimal` arithmetic is not exact on SQLite")
                     .primary(e.span.clone(), "the result might not be the one you are expecting")
@@ -1213,7 +1213,7 @@ impl<'p> Checker<'p, '_> {
                     self.emit(Diagnostic::error("E0316", format!("`{n}` needs numbers, found `{}`", a.ty)).primary(a.span.clone(), "not a number"));
                     return None;
                 }
-                if a.ty.base == Base::Decimal && row.sqlite {
+                if a.ty.base == Base::Decimal && row.dialect == Dialect::Sqlite {
                     self.emit(
                         Diagnostic::lint(Lint::InexactDecimal, format!("`{n}` of `Decimal` values is not exact on SQLite"))
                             .primary(sp.clone(), "the result might not be the one you are expecting")
@@ -1389,7 +1389,7 @@ impl<'p> Checker<'p, '_> {
                     return None;
                 }
                 let ascii_literal = matches!(&t.kind, TKind::Str(v) if v.is_ascii());
-                if matches!(m, "lower" | "upper") && row.is_some_and(|r| r.sqlite) && !ascii_literal {
+                if matches!(m, "lower" | "upper") && row.is_some_and(|r| r.dialect == Dialect::Sqlite) && !ascii_literal {
                     self.emit(
                         Diagnostic::lint(Lint::AsciiCaseMapping, format!("`.{m}()` only changes ASCII letters on SQLite"))
                             .primary(name.span.clone(), "non-ASCII letters are left unchanged")

@@ -376,7 +376,7 @@ impl<'p, 'l> Checker<'p, 'l> {
             }
             None => return None,
         };
-        if self.is_sqlite(db) && ty.base == Base::I32 {
+        if self.dialect(db) == Some(Dialect::Sqlite) && ty.base == Base::I32 {
             let at = def.ty.path[0].span.clone();
             self.emit(
                 Diagnostic::error("E0347", "SQLite has no 32-bit integer columns")
@@ -735,10 +735,10 @@ impl<'p, 'l> Checker<'p, 'l> {
         let single = pk_cols_len(cols, pk) == 1;
         let mut rules = Vec::new();
         for c in cols {
-            rules.extend(crate::facts::parse_checks(&crate::transpiler::column_sql(c, false, c.pk && single), &columns));
+            rules.extend(crate::facts::parse_checks(&crate::transpiler::Gen { d: crate::types::Dialect::Sqlite }.column_sql(c, false, c.pk && single), &columns));
         }
         for k in checks {
-            rules.extend(crate::facts::parse_checks(&crate::transpiler::table_check_sql(k), &columns));
+            rules.extend(crate::facts::parse_checks(&crate::transpiler::Gen { d: crate::types::Dialect::Sqlite }.table_check_sql(k), &columns));
         }
         crate::facts::apply(&mut columns, &rules);
         Table { name: name.to_string(), columns, fks, indexes: idx, unique_keys, index_names, checks: rules, ..Default::default() }
@@ -796,7 +796,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 if let Some(r) = &col.refs {
                     t.fks.push(foreign_key(&col.name)(r));
                 }
-                let rules = crate::facts::parse_checks(&crate::transpiler::column_sql(col, false, false), &t.columns);
+                let rules = crate::facts::parse_checks(&crate::transpiler::Gen { d: crate::types::Dialect::Sqlite }.column_sql(col, false, false), &t.columns);
                 t.checks.extend(rules);
                 let checks = t.checks.clone();
                 crate::facts::apply(&mut t.columns, &checks);
@@ -951,7 +951,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         // the existing rows get the default: it must pass the column's checks
         let mut cols = table.columns.clone();
         cols.push(Column { name: spec.name.clone(), ty: spec.ty.clone(), collation: "BINARY".into(), ..Default::default() });
-        let model = Table { checks: crate::facts::parse_checks(&crate::transpiler::column_sql(&spec, false, false), &cols), columns: cols, ..Default::default() };
+        let model = Table { checks: crate::facts::parse_checks(&crate::transpiler::Gen { d: crate::types::Dialect::Sqlite }.column_sql(&spec, false, false), &cols), columns: cols, ..Default::default() };
         if !self.default_passes(&model, &spec, col) {
             return false;
         }
