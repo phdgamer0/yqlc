@@ -494,16 +494,16 @@ pub fn introspect_conn(conn: &Connection) -> Result<Schema, String> {
                     strict_types(&mut columns, &sql);
                 }
                 // flattened once: every check below looks for patterns in it
-                let (flat, in_str) = flatten_sql(&sql);
-                mark_format_checks(&mut columns, &flat, &in_str);
-                mark_type_checks(&mut columns, &flat, &in_str, strict);
+                let (flat, kind) = flatten_sql(&sql);
+                mark_format_checks(&mut columns, &flat, &kind);
+                mark_type_checks(&mut columns, &flat, &kind, strict);
                 for c in columns.iter_mut() {
                     if let Ok((_, Some(coll), ..)) = conn.column_metadata(None::<&str>, name.as_str(), c.name.as_str()) {
                         c.collation = coll.to_string_lossy().to_ascii_uppercase();
                     }
                 }
-                has_collate = flat.match_indices("collate").any(|(i, _)| !in_str[i]);
-                conflict_clause = flat.match_indices("onconflict").any(|(i, _)| !in_str[i]);
+                has_collate = flat.match_indices("collate").any(|(i, _)| kind[i] == CODE);
+                conflict_clause = flat.match_indices("onconflict").any(|(i, _)| kind[i] == CODE);
                 checks = crate::facts::parse_checks(&sql, &columns);
                 crate::facts::apply(&mut columns, &checks);
             }
@@ -569,9 +569,9 @@ fn columns_of(conn: &Connection, name: &str) -> Result<(Vec<Column>, usize), Str
 /// Marks the date columns whose format a CHECK constraint enforces. The whole constraint must be
 /// `c IS date(c)` (or `=`; `datetime` / `time` for the other types), or exactly what
 /// `create table` writes; a check that adds `OR …` does not enforce the format.
-fn mark_format_checks(columns: &mut [Column], flat: &str, in_str: &[bool]) {
-    let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
+fn mark_format_checks(columns: &mut [Column], flat: &str, kind: &[u32]) {
     for c in columns.iter_mut() {
+        let at_code = |pat: &str| code_match(flat, kind, pat, &c.name.to_ascii_lowercase());
         let (f, ours) = match c.ty.base {
             Base::Date => ("date", None),
             Base::DateTime => ("datetime", Some("%y-%m-%d %h:%m:%f")),
@@ -595,10 +595,11 @@ fn mark_format_checks(columns: &mut [Column], flat: &str, in_str: &[bool]) {
         let length = flat.match_indices(&pat).any(|(i, _)| {
             let rest = &flat[i + pat.len()..];
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            !in_str[i] && rest[digits.len()..].starts_with(')') && digits.parse::<u64>().is_ok_and(|k| k <= n)
+            let end = i + pat.len() + digits.len() + 1;
+            rest[digits.len()..].starts_with(')') && code_match_at(flat, kind, &flat[i..end], i, &name) && digits.parse::<u64>().is_ok_and(|k| k <= n)
         });
         // length() stops at a NUL character, so the length is only bounded when NUL is refused
-        let no_nul = flat.match_indices(&format!("check(instr(cast({name}asblob),x'00')=0)")).any(|(i, _)| !in_str[i]);
+        let no_nul = code_match(flat, kind, &format!("check(instr(cast({name}asblob),x'00')=0)"), &name);
         c.length_checked = length && no_nul;
     }
 }
@@ -660,10 +661,10 @@ fn quoted_name_before(s: &str) -> Option<String> {
 /// Marks the columns whose values a STRICT table or CHECK constraints make exactly what their
 /// YQL type says. The checks are the ones `create table` writes, e.g.
 /// `CHECK (typeof(c) IN ('integer', 'null'))`.
-fn mark_type_checks(columns: &mut [Column], flat: &str, in_str: &[bool], strict: bool) {
-    let at_code = |pat: &str| flat.match_indices(pat).any(|(i, _)| !in_str[i]);
+fn mark_type_checks(columns: &mut [Column], flat: &str, kind: &[u32], strict: bool) {
     for c in columns.iter_mut() {
         let n = c.name.to_ascii_lowercase();
+        let at_code = |pat: &str| code_match(flat, kind, pat, &n);
         let typeof_is = |kinds: &[&str]| {
             let list = kinds.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",");
             let mut pats = vec![format!("check(typeof({n})in({list},'null'))"), format!("check(typeof({n})in({list}))")];
@@ -692,13 +693,54 @@ fn mark_type_checks(columns: &mut [Column], flat: &str, in_str: &[bool], strict:
     }
 }
 
+const CODE: u32 = 0;
+const STRING: u32 = 1;
+
+/// Whether `pat` occurs in the flattened SQL as code: its string literals are string literals
+/// there, the rest is code, and a quoted identifier is allowed only where it is all of `name`.
+/// (Matching only the first byte would let a quoted identifier or a string supply the rest.)
+fn code_match(flat: &str, kind: &[u32], pat: &str, name: &str) -> bool {
+    flat.match_indices(pat).any(|(i, _)| code_match_at(flat, kind, pat, i, name))
+}
+
+fn code_match_at(flat: &str, kind: &[u32], pat: &str, at: usize, name: &str) -> bool {
+    let (pb, end) = (pat.as_bytes(), at + pat.len());
+    let (mut j, mut in_lit) = (0, false);
+    while j < pb.len() {
+        let k = kind[at + j];
+        let lit = in_lit || pb[j] == b'\'';
+        if pb[j] == b'\'' {
+            in_lit = !in_lit;
+        }
+        if lit || k != CODE {
+            if lit != (k == STRING) {
+                return false;
+            }
+            if !lit {
+                // a quoted identifier: wholly inside the match, and the column's name
+                let s = (0..at + j).rev().take_while(|&x| kind[x] == k).last().unwrap_or(at + j);
+                let e = (at + j..kind.len()).take_while(|&x| kind[x] == k).last().map_or(at + j, |x| x + 1);
+                if s < at || e > end || &flat[s..e] != name {
+                    return false;
+                }
+                j = e - at;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    true
+}
+
 /// Lowercased SQL without comments, identifier quotes and whitespace outside string literals,
-/// and for each byte whether it is inside a string literal.
-fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
+/// and for each byte its kind: `CODE`, `STRING` (a string literal, quotes included), or a number
+/// of its own for each quoted identifier.
+fn flatten_sql(sql: &str) -> (String, Vec<u32>) {
     let mut out = String::new();
-    let mut in_str = Vec::new();
+    let mut in_str: Vec<u32> = Vec::new();
+    let mut ident = STRING;
     // SQLite folds only ASCII letters in names
-    let push = |out: &mut String, in_str: &mut Vec<bool>, c: char, s: bool| {
+    let push = |out: &mut String, in_str: &mut Vec<u32>, c: char, s: u32| {
         let l = c.to_ascii_lowercase();
         out.push(l);
         in_str.extend(std::iter::repeat_n(s, l.len_utf8()));
@@ -720,14 +762,14 @@ fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
             i += 2;
         }
         else if c == '\'' {
-            push(&mut out, &mut in_str, c, true);
+            push(&mut out, &mut in_str, c, STRING);
             i += 1;
             while i < cs.len() {
-                push(&mut out, &mut in_str, cs[i], true);
+                push(&mut out, &mut in_str, cs[i], STRING);
                 if cs[i] == '\'' {
                     if cs.get(i + 1) == Some(&'\'') {
                         i += 1;
-                        push(&mut out, &mut in_str, '\'', true);
+                        push(&mut out, &mut in_str, '\'', STRING);
                     }
                     else {
                         break;
@@ -741,16 +783,17 @@ fn flatten_sql(sql: &str) -> (String, Vec<bool>) {
         // text without the quotes, but is not code: no constraint starts inside it
         else if matches!(c, '"' | '`' | '[') {
             let close = if c == '[' { ']' } else { c };
+            ident += 1;
             i += 1;
             while i < cs.len() && cs[i] != close {
-                push(&mut out, &mut in_str, cs[i], true);
+                push(&mut out, &mut in_str, cs[i], ident);
                 i += 1;
             }
             i += 1;
         }
         else {
             if !c.is_whitespace() {
-                push(&mut out, &mut in_str, c, false);
+                push(&mut out, &mut in_str, c, CODE);
             }
             i += 1;
         }

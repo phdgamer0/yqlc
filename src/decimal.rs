@@ -22,8 +22,9 @@ impl Dec {
             return None;
         }
         let scale = u32::try_from(frac.len()).ok().filter(|s| *s <= MAX_SCALE)?;
-        let m: i128 = format!("{int}{frac}").parse().ok()?;
-        Some(Dec { mantissa: if neg { -m } else { m }, scale })
+        // parsed with its sign: `i128::MIN` has no positive counterpart to negate
+        let m: i128 = format!("{}{int}{frac}", if neg { "-" } else { "" }).parse().ok()?;
+        Some(Dec { mantissa: m, scale })
     }
 
     fn rescale(self, scale: u32) -> Option<i128> {
@@ -105,6 +106,13 @@ mod tests {
         assert_eq!(d("7.5").checked_div(d("-2")).unwrap().to_text(), "-3.75");
         assert!(d("1").checked_div(d("3")).is_none());
         assert!(d("1").checked_div(d("0")).is_none());
+    }
+
+    #[test]
+    fn i128_min_round_trips() {
+        let m = d("-85070591730234615865843651857942052864").checked_mul(d("2")).unwrap();
+        assert_eq!(m.mantissa, i128::MIN);
+        assert_eq!(Dec::parse(&m.to_text()), Some(m));
     }
 
     #[test]

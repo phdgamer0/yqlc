@@ -734,7 +734,8 @@ impl<'p> Checker<'p, '_> {
         let mut folded = p.clone();
         crate::optimizer::expr(&mut folded);
         let never = folded.never_by_range();
-        match folded.always().or(never.then_some(false)) {
+        let always = self.always_by_range(&folded, Some(&row));
+        match folded.always().or(always.then_some(true)).or(never.then_some(false)) {
             Some(true) => {
                 self.emit(
                     Diagnostic::error("E0321", "this condition is always true, so the query reads every row")
@@ -845,6 +846,15 @@ impl<'p> Checker<'p, '_> {
         let mut cols: Vec<OutCol> = Vec::new();
         let mut ok = true;
         for (e, alias, r) in elems {
+            if matches!(e.kind, ExprKind::Null) {
+                self.emit(
+                    Diagnostic::error("E0302", "`null` has no type as an output column")
+                        .primary(e.span.clone(), "the type of this column is unknown")
+                        .help("to insert NULL into a nullable column, leave the column out: `.insert(...)` gives every column it does not name its default (NULL when there is none)"),
+                );
+                ok = false;
+                continue;
+            }
             let Some(t) = self.scalar(e, Some(&r)) else {
                 ok = false;
                 continue;
@@ -1874,8 +1884,9 @@ impl<'p> Checker<'p, '_> {
             };
             // read like any other column: checked when the database does not enforce its type
             let (src, new, ca, cb) = (src.clone(), new.clone(), ca.clone(), cb.clone());
-            let l = self.column_value(&src, &ca, ca.ty.clone(), tspan.clone());
-            let r = self.column_value(&new, &cb, cb.ty.clone(), tspan.clone());
+            // a table on the optional side of an earlier outer join may be all NULL
+            let l = self.column_value(&src, &ca, ca.ty.with_nullable(ca.ty.nullable || src.nullable), tspan.clone());
+            let r = self.column_value(&new, &cb, cb.ty.with_nullable(cb.ty.nullable || new.nullable), tspan.clone());
             let eq = texpr(TKind::Binary { op: BinOp::Eq, lhs: Box::new(l), rhs: Box::new(r) }, Ty::bool(), tspan.clone());
             cond = Some(match cond {
                 None => eq,

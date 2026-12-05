@@ -2310,7 +2310,7 @@ SELECT "Track"."Name" FROM "Track" WHERE ("Track"."TrackId" IN (1, 2, 3)) OR ("T
 - `.in([a, b, …])` takes a list literal. Its elements may be any expressions of the receiver's
   type, columns included, but none may be nullable, and `null` is not allowed in the list. An empty
   list is E0318, because it would always be false. `.in(...)` also takes a subquery (§9.7).
-  `.in` on `f64` raises `float_equality`.
+  `.in([...])` with a list on `f64` raises `float_equality` (`.in(query)` compares stored values and does not).
 - `.between(lo, hi)` is inclusive on both ends and needs an orderable type. The receiver and both
   bounds must be non-null.
 
@@ -6101,7 +6101,7 @@ Every lint can be set with `#allow(lint, "reason")`, `#warn(lint)` and
 
 | Lint | Default | Fires on | Example |
 |---|---|---|---|
-| `float_equality` | warn | `==`, `!=` or `.in` on `f64` | `f64(.Milliseconds) == 1.5` |
+| `float_equality` | warn | `==`, `!=` or `.in([...])` on `f64` | `f64(.Milliseconds) == 1.5` |
 | `useless_default` | warn | `x ?? d` where `x` is never NULL | `.Name ?? ""` |
 | `self_assignment` | warn | an update that sets a column to itself | `.update({ Name: .Name })` |
 | `redundant_query` | warn | a condition already in the filter, or a statement repeated with nothing written in between | `.where(.a > 1 && .a > 1)` |

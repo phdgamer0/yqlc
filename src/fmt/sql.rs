@@ -214,6 +214,10 @@ fn tree(toks: &[Tk], range: std::ops::Range<usize>) -> Result<Vec<Node>, String>
     for i in range {
         let t = &toks[i];
         if t.k == K::Open || word(t, "case") {
+            // layout cost grows with the square of the depth
+            if stack.len() > 256 {
+                return Err("parentheses are nested too deeply to format (more than 256 levels)".into());
+            }
             stack.push((i, Vec::new()));
         }
         else if t.k == K::Close || (word(t, "end") && stack.last().is_some_and(|(o, _)| *o != usize::MAX && word(&toks[*o], "case"))) {
@@ -368,6 +372,9 @@ impl Fmt<'_> {
 
     fn space(&self, a: usize, b: usize) -> bool {
         let (ta, tb) = (&self.toks[a], &self.toks[b]);
+        if super::yql::glues_comment(&ta.text, &tb.text) {
+            return true;
+        }
         if matches!(tb.k, K::Comma | K::Semi | K::Close | K::Dot) || matches!(ta.k, K::Open | K::Dot) {
             return false;
         }

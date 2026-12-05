@@ -566,6 +566,11 @@ fn read_message(r: &mut impl BufRead) -> Option<Result<Value, String>> {
         }
     }
     let Some(len) = len else { return Some(Err("a message without Content-Length".into())) };
+    // an absurd length would abort on allocation: end the session like a broken stream
+    if len > 64 << 20 {
+        eprintln!("yqlc lsp: message of {len} bytes is too large");
+        return None;
+    }
     let mut body = vec![0; len];
     r.read_exact(&mut body).ok()?;
     Some(serde_json::from_slice(&body).map_err(|e| e.to_string()))

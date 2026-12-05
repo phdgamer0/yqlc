@@ -190,3 +190,13 @@ fn hovers_show_what_queries_return() {
     c.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
     child.wait().unwrap();
 }
+
+#[test]
+fn huge_content_length_ends_the_server_cleanly() {
+    for len in ["18446744073709551615", "9000000000000000000"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_yqlc")).args(["lsp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(format!("Content-Length: {len}\r\n\r\n{{}}").as_bytes()).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.code().is_some(), "killed by a signal: {status}");
+    }
+}

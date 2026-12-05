@@ -181,3 +181,19 @@ fn the_repository_is_formatted() {
         assert_eq!(format(&src, Lang::Yql, &cfg).unwrap(), src, "{} is not formatted: run `cargo run -- fmt {}`", p.display(), p.display());
     }
 }
+
+#[test]
+fn minus_minus_and_slash_star_are_not_glued_into_comments() {
+    let cfg = Config::default();
+    assert!(format("alias a = - -5;\n", Lang::Yql, &cfg).is_ok());
+    assert!(format("SELECT - -1;\n", Lang::Sql, &cfg).is_ok());
+    assert!(format("SELECT 4 / (*);\n", Lang::Sql, &cfg).is_ok());
+}
+
+#[test]
+fn deeply_nested_sql_is_refused_quickly() {
+    let src = format!("SELECT {}1{};\n", "(".repeat(8000), ")".repeat(8000));
+    let t = std::time::Instant::now();
+    assert!(format(&src, Lang::Sql, &Config::default()).is_err());
+    assert!(t.elapsed().as_secs() < 5);
+}
