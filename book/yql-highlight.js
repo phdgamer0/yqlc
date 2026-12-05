@@ -12,7 +12,7 @@
         literal: 'true false null _',
         built_in: 'sqlite postgres mysql tsql count sum avg min max abs ceil floor round greatest least ' +
           'now today days hours minutes seconds months years row_number raw fail skip',
-        type: 'i32 i64 f64 bool String Decimal Date Time DateTime Bytes Uuid Json Query'
+        type: 'i32 i64 f64 bool String Decimal Date Time DateTime DateTimeTz Bytes Uuid Json Query'
       },
       contains: [
         { className: 'doctag', begin: /---(?!-)/, end: /$/, relevance: 0,

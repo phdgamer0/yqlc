@@ -41,10 +41,10 @@ fn features_model() {
     assert!(col("name_len").generated);
     assert_eq!(col("mood").ty.base, Base::Enum(vec!["happy".into(), "ok".into(), "sad".into()]));
     assert!(col("mood").has_default && !col("name").has_default);
-    for (name, base) in [("rating", Base::Decimal), ("active", Base::Bool), ("token", Base::Uuid), ("extra", Base::Json), ("photo", Base::Bytes), ("seen_at", Base::DateTime), ("wakes", Base::Time), ("score", Base::F64), ("born", Base::Date)] {
+    for (name, base) in [("rating", Base::Decimal), ("active", Base::Bool), ("token", Base::Uuid), ("extra", Base::Json), ("photo", Base::Bytes), ("seen_at", Base::DateTime), ("wakes", Base::Time), ("score", Base::F64), ("born", Base::Date), ("seen_tz", Base::DateTimeTz)] {
         assert_eq!(col(name).ty.base, base, "{name}");
     }
-    for name in ["seen_tz", "initials", "tags"] {
+    for name in ["initials", "tags"] {
         assert!(matches!(col(name).ty.base, Base::Unmappable(_)), "{name}");
     }
     assert!(a.unique_keys.contains(&vec!["email".to_string()]) && a.unique_keys.contains(&vec!["name".to_string(), "born".to_string()]));

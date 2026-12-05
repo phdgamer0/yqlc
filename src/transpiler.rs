@@ -1,13 +1,23 @@
-//! Typed IR -> SQLite SQL.
+//! Typed IR -> SQL. The forms here are SQLite's; `pg` has the ones PostgreSQL needs instead.
 use crate::ast::{BinOp, UnOp};
 use crate::ir::*;
 use crate::types::{Base, Dialect};
 use std::fmt::Write as _;
 
+mod pg;
+pub use pg::{pg_str, pg_type};
+
 /// The SQL generator of one database dialect.
 #[derive(Debug, Clone, Copy)]
 pub struct Gen {
     pub d: Dialect,
+}
+
+impl Gen {
+    /// What comes before a parameter's number: `?1` on SQLite, `$1` on PostgreSQL.
+    pub fn mark(&self) -> char {
+        if self.d == Dialect::Postgres { '$' } else { '?' }
+    }
 }
 
 pub fn quote_ident(s: &str) -> String {
@@ -106,6 +116,11 @@ impl Gen {
     }
 
     pub fn expr(&self, e: &TExpr) -> String {
+        if self.d == Dialect::Postgres
+            && let Some(s) = self.pg_expr(e)
+        {
+            return s;
+        }
         match &e.kind {
             TKind::Int(v) => v.to_string(),
             TKind::Float(f) | TKind::Decimal(f) => f.clone(),
@@ -230,45 +245,49 @@ impl Gen {
             // numbered placeholders, so a parameter used twice is bound once
             TKind::Param { index, .. } => format!("?{}", index + 1),
             TKind::Guard { expr: x, how } => self.guard(x, &how.check, &how.msg),
-            TKind::Window(w) => {
-                let Window { func, args, partition, order, frame } = &**w;
-                let list = |xs: &[TExpr]| xs.iter().map(|x| self.expr(x)).collect::<Vec<_>>().join(", ");
-                let call = match func {
-                    WinFunc::RowNumber => "row_number()".to_string(),
-                    WinFunc::Rank => "rank()".to_string(),
-                    WinFunc::DenseRank => "dense_rank()".to_string(),
-                    WinFunc::PercentRank => "percent_rank()".to_string(),
-                    WinFunc::CumeDist => "cume_dist()".to_string(),
-                    WinFunc::Ntile(n) => format!("ntile({n})"),
-                    WinFunc::Lag(k) | WinFunc::Lead(k) => {
-                        let name = if matches!(func, WinFunc::Lag(_)) { "lag" } else { "lead" };
-                        match args.as_slice() {
-                            [x, d] => format!("{name}({}, {k}, {})", self.expr(x), self.expr(d)),
-                            _ => format!("{name}({}, {k})", list(args)),
-                        }
-                    }
-                    WinFunc::FirstValue => format!("first_value({})", list(args)),
-                    WinFunc::Agg(f) if args.is_empty() => format!("{}(*)", agg_name(*f)),
-                    WinFunc::Agg(f) => format!("{}({})", agg_name(*f), args.iter().map(|x| self.direct(x)).collect::<Vec<_>>().join(", ")),
-                };
-                let mut spec = Vec::new();
-                if !partition.is_empty() {
-                    spec.push(format!("PARTITION BY {}", partition.iter().map(|x| self.direct(x)).collect::<Vec<_>>().join(", ")));
-                }
-                if !order.is_empty() {
-                    spec.push(format!("ORDER BY {}", order.iter().map(|x| self.order_key(x)).collect::<Vec<_>>().join(", ")));
-                }
-                if let Some((before, after)) = frame {
-                    let bound = |n: &Option<u64>, side: &str| match n {
-                        None => format!("UNBOUNDED {side}"),
-                        Some(0) => "CURRENT ROW".to_string(),
-                        Some(n) => format!("{n} {side}"),
-                    };
-                    spec.push(format!("ROWS BETWEEN {} AND {}", bound(before, "PRECEDING"), bound(after, "FOLLOWING")));
-                }
-                format!("{call} OVER ({})", spec.join(" "))
-            }
+            TKind::Window(w) => self.window(w),
         }
+    }
+}
+
+impl Gen {
+    fn window(&self, w: &Window) -> String {
+        let Window { func, args, partition, order, frame } = w;
+        let list = |xs: &[TExpr]| xs.iter().map(|x| self.expr(x)).collect::<Vec<_>>().join(", ");
+        let call = match func {
+            WinFunc::RowNumber => "row_number()".to_string(),
+            WinFunc::Rank => "rank()".to_string(),
+            WinFunc::DenseRank => "dense_rank()".to_string(),
+            WinFunc::PercentRank => "percent_rank()".to_string(),
+            WinFunc::CumeDist => "cume_dist()".to_string(),
+            WinFunc::Ntile(n) => format!("ntile({n})"),
+            WinFunc::Lag(k) | WinFunc::Lead(k) => {
+                let name = if matches!(func, WinFunc::Lag(_)) { "lag" } else { "lead" };
+                match args.as_slice() {
+                    [x, d] => format!("{name}({}, {k}, {})", self.expr(x), self.expr(d)),
+                    _ => format!("{name}({}, {k})", list(args)),
+                }
+            }
+            WinFunc::FirstValue => format!("first_value({})", list(args)),
+            WinFunc::Agg(f) if args.is_empty() => format!("{}(*)", agg_name(*f)),
+            WinFunc::Agg(f) => format!("{}({})", agg_name(*f), args.iter().map(|x| self.direct(x)).collect::<Vec<_>>().join(", ")),
+        };
+        let mut spec = Vec::new();
+        if !partition.is_empty() {
+            spec.push(format!("PARTITION BY {}", partition.iter().map(|x| self.direct(x)).collect::<Vec<_>>().join(", ")));
+        }
+        if !order.is_empty() {
+            spec.push(format!("ORDER BY {}", order.iter().map(|x| self.order_key(x)).collect::<Vec<_>>().join(", ")));
+        }
+        if let Some((before, after)) = frame {
+            let bound = |n: &Option<u64>, side: &str| match n {
+                None => format!("UNBOUNDED {side}"),
+                Some(0) => "CURRENT ROW".to_string(),
+                Some(n) => format!("{n} {side}"),
+            };
+            spec.push(format!("ROWS BETWEEN {} AND {}", bound(before, "PRECEDING"), bound(after, "FOLLOWING")));
+        }
+        format!("{call} OVER ({})", spec.join(" "))
     }
 }
 
@@ -420,7 +439,9 @@ impl Gen {
     /// merged `let` column could produce (`1 as k`), so it is written as an expression.
     fn key(&self, e: &TExpr) -> String {
         match e.kind {
-            TKind::Int(v) => format!("CAST({v} AS INTEGER)"),
+            TKind::Int(v) if self.d == Dialect::Sqlite => format!("CAST({v} AS INTEGER)"),
+            // PostgreSQL refuses a bare constant as a key; every other literal is written with its type
+            TKind::Bool(_) if self.d == Dialect::Postgres => format!("CAST({} AS boolean)", self.expr(e)),
             _ => self.direct(e),
         }
     }
@@ -741,6 +762,10 @@ impl Gen {
 
     /// A test on the bare column that every row passing `e` also passes (see `cond`).
     pub fn prefilter(&self, e: &TExpr) -> Option<String> {
+        // the tests SQLite cannot search an index for are not PostgreSQL's
+        if self.d != Dialect::Sqlite {
+            return None;
+        }
         match &e.kind {
             TKind::Binary { op, lhs, rhs } if op.is_comparison() => self.index_prefilter(*op, lhs, rhs).or_else(|| self.index_prefilter(op.flipped(), rhs, lhs)),
             // a guarded column is NULL exactly when the column is
@@ -813,6 +838,8 @@ impl Gen {
     fn count(&self, e: &TExpr) -> String {
         match &e.kind {
             TKind::Int(n) => n.to_string(),
+            // (PostgreSQL fails on a negative count)
+            _ if self.d == Dialect::Postgres => format!("GREATEST({}, 0)", self.expr(e)),
             _ => format!("max({}, 0)", self.expr(e)),
         }
     }
@@ -826,7 +853,8 @@ impl Gen {
     fn columns(&self, cols: &[OutCol]) -> String {
         cols.iter()
             .map(|c| match &c.expr.kind {
-                TKind::Column { name, .. } if *name == c.name => self.expr(&c.expr),
+                // (PostgreSQL reads an enum column through a cast, which needs the name)
+                TKind::Column { name, .. } if *name == c.name && !(self.d == Dialect::Postgres && matches!(c.expr.ty.base, Base::Enum(_))) => self.expr(&c.expr),
                 _ => format!("{} AS {}", self.direct(&c.expr), quote_ident(&c.name)),
             })
             .collect::<Vec<_>>()
@@ -911,6 +939,9 @@ impl Gen {
                     let rows = rows.iter().map(|r| format!("({})", r.iter().map(|x| self.expr(x)).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(", ");
                     format!("{}({cols}) AS (VALUES {rows})", quote_ident(&c.name))
                 }
+                // PostgreSQL wants each column of a recursive query to have one type in every part
+                // (`varchar(40)` and `text` are two)
+                None if c.recursive && self.d == Dialect::Postgres => format!("{} AS ({})", quote_ident(&c.name), self.select_body(&pg::typed_columns(&c.select), false)),
                 None => format!("{} AS ({})", quote_ident(&c.name), self.select_body(&c.select, false)),
             })
             .collect();
@@ -1241,6 +1272,10 @@ impl Gen {
         let mut out = self.select_core(s, force_where && last, cols_override);
         let n = s.compound.len();
         for (i, (op, part)) in s.compound.iter().enumerate() {
+            // PostgreSQL applies INTERSECT before UNION and EXCEPT; YQL applies them in order
+            if self.d == Dialect::Postgres && i > 0 {
+                out = format!("({out})");
+            }
             let _ = write!(out, " {} {}", op.sql(), self.select_core(part, force_where && i + 1 == n, cols_override));
         }
         self.select_tail(s, &mut out);
@@ -1273,7 +1308,7 @@ impl Gen {
         if !s.wheres.is_empty() {
             let _ = write!(out, " WHERE {}", self.conjunction(&s.wheres));
         }
-        else if force_where {
+        else if force_where && self.d == Dialect::Sqlite {
             out.push_str(" WHERE 1");
         }
         if !s.group_by.is_empty() {
@@ -1300,6 +1335,9 @@ impl Gen {
             }
             (Some(l), None) => {
                 let _ = write!(out, " LIMIT {}", self.count(l));
+            }
+            (None, Some(o)) if self.d == Dialect::Postgres => {
+                let _ = write!(out, " OFFSET {}", self.count(o));
             }
             (None, Some(o)) => {
                 let _ = write!(out, " LIMIT -1 OFFSET {}", self.count(o));

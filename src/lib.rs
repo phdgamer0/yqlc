@@ -336,7 +336,12 @@ impl Importer<'_> {
                 match &mut it.kind {
                     // a path relative to this file (items of files it imports were rewritten there)
                     ast::ItemKind::Db { conn, dialect, .. } => {
-                        if !it.imported && types::Dialect::parse(&dialect.name) == Some(types::Dialect::Sqlite) && conn != ":memory:" && !Path::new(conn.as_str()).is_absolute() {
+                        let file = match types::Dialect::parse(&dialect.name) {
+                            Some(types::Dialect::Sqlite) => conn != ":memory:",
+                            Some(types::Dialect::Postgres) => pg::is_snapshot_path(conn),
+                            None => false,
+                        };
+                        if !it.imported && file && !Path::new(conn.as_str()).is_absolute() {
                             *conn = mdir.join(&*conn).display().to_string();
                         }
                     }
@@ -421,7 +426,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
         })
         .collect();
     let lets = std::mem::take(&mut checked.lets);
-    let repeated = repeated_statements(&checked.stmts);
+    let repeated = repeated_statements(&checked.stmts, &checked.dbs);
     checked.diags.extend(repeated);
     let pending = std::mem::take(&mut checked.size_lints);
     let sized = size_lints(pending, &checked, checked.impact.or(opts.impact), loader);
@@ -513,7 +518,7 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
             let mut n = 0;
             let mine: Vec<&ir::Stmt> = stmts.iter().filter(|s| &s.db == name).collect();
             for (k, s) in mine.iter().enumerate() {
-                let text = transpiler::Gen { d: types::Dialect::Sqlite }.statement(s);
+                let text = generator(&checked.dbs, &s.db).statement(s);
                 let starts_tx = s.tx.is_some() && (k == 0 || mine[k - 1].tx != s.tx);
                 let ends_tx = s.tx.is_some() && mine.get(k + 1).is_none_or(|next| next.tx != s.tx);
                 if starts_tx {
@@ -547,12 +552,12 @@ pub fn compile(src: &str, file_name: &str, loader: &dyn SchemaLoader, opts: &Opt
                             // an enum's values are in the manifest: the line stays split by `, ` and spaces
                             let ps: Vec<String> = e.params.iter().enumerate().map(|(i, p)| {
                                 let ty = if p.ty.base.members().is_some() { format!("enum{}", if p.ty.nullable { "?" } else { "" }) } else { p.ty.to_string() };
-                                format!("?{} {} {ty}", i + 1, p.name)
+                                format!("{}{} {} {ty}", generator(&checked.dbs, &s.db).mark(), i + 1, p.name)
                             }).collect();
                             sql.push_str(&format!("-- params: {}\n", ps.join(", ")));
                         }
                         sql.push_str(&format!("{text}\n"));
-                        queries.push(manifest_query(e, kind, &text, s.kind.result_cols()));
+                        queries.push(manifest_query(e, kind, &text, s.kind.result_cols(), generator(&checked.dbs, &s.db).mark()));
                     }
                 }
                 if ends_tx {
@@ -621,14 +626,14 @@ fn ty_json(ty: &types::Ty) -> String {
     format!("\"type\":{},\"nullable\":{},\"max_len\":{max_len}{values}", json_str(&base), ty.nullable)
 }
 
-fn manifest_query(e: &ir::Export, kind: &str, sql: &str, result: &[ir::OutCol]) -> String {
+fn manifest_query(e: &ir::Export, kind: &str, sql: &str, result: &[ir::OutCol], mark: char) -> String {
     let params: Vec<String> = e
         .params
         .iter()
         .enumerate()
         .map(|(i, p)| {
             let range = p.range.map(|(lo, hi)| format!(",\"min\":{lo},\"max\":{hi}")).unwrap_or_default();
-            format!("{{\"name\":{},\"placeholder\":\"?{}\",{}{range}}}", json_str(&p.name), i + 1, ty_json(&p.ty))
+            format!("{{\"name\":{},\"placeholder\":\"{mark}{}\",{}{range}}}", json_str(&p.name), i + 1, ty_json(&p.ty))
         })
         .collect();
     let cols: Vec<String> = result.iter().map(|c| format!("{{\"name\":{},{}}}", json_str(&c.name), ty_json(&c.expr.ty))).collect();
@@ -834,13 +839,19 @@ pub fn manifest_path(sql_path: &Path) -> PathBuf {
     sql_path.with_extension("json")
 }
 
+/// The SQL generator of the database `db` (a name of `dbs`: name, dialect, connection).
+fn generator(dbs: &[(String, String, String)], db: &str) -> transpiler::Gen {
+    let d = dbs.iter().find(|(n, _, _)| n == db).and_then(|(_, d, _)| types::Dialect::parse(d)).unwrap_or(types::Dialect::Sqlite);
+    transpiler::Gen { d }
+}
+
 /// Runs each database's schema changes on an empty copy of its schema (docs/SPEC.md §10), and
 /// reports the ones SQLite rejects.
 fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &dyn SchemaLoader) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for (name, dialect, conn) in dbs {
         let ddl: Vec<&ir::Stmt> = stmts.iter().filter(|s| s.db == *name && matches!(s.kind, ir::StmtKind::Ddl(_))).collect();
-        if ddl.is_empty() {
+        if ddl.is_empty() || types::Dialect::parse(dialect) != Some(types::Dialect::Sqlite) {
             continue;
         }
         let sql: Vec<String> = ddl.iter().map(|s| transpiler::Gen { d: types::Dialect::Sqlite }.stmt(&s.kind)).collect();
@@ -868,13 +879,14 @@ fn validate_ddl(stmts: &[ir::Stmt], dbs: &[(String, String, String)], loader: &d
 /// `redundant_query`: a statement of the script that is the same as an earlier one, with nothing
 /// written to the tables it reads in between, so it reads the same rows (a query), finds nothing
 /// left to delete (a delete), or sets what is already set (an update of constants).
-fn repeated_statements(stmts: &[ir::Stmt]) -> Vec<Diagnostic> {
+fn repeated_statements(stmts: &[ir::Stmt], dbs: &[(String, String, String)]) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let script: Vec<&ir::Stmt> = stmts.iter().filter(|s| s.export.is_none()).collect();
-    let texts: Vec<String> = script.iter().map(|s| transpiler::Gen { d: types::Dialect::Sqlite }.statement(s)).collect();
+    let texts: Vec<String> = script.iter().map(|s| generator(dbs, &s.db).statement(s)).collect();
     let repeatable = |s: &ir::Stmt, text: &str| {
         // the clock and raw SQL may give another result each time
         !text.contains("'now'")
+            && !text.contains("now()")
             && !text.contains("random")
             && match &s.kind {
                 ir::StmtKind::Select(_) | ir::StmtKind::Delete(_) => true,
@@ -1028,7 +1040,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             if kind.exprs_mut().into_iter().any(|e| e.has_param()) {
                 continue;
             }
-            let sql = transpiler::Gen { d: types::Dialect::Sqlite }.statement(s);
+            let sql = generator(dbs, &s.db).statement(s);
             let count = format!("SELECT COUNT(*) FROM ({})", sql.trim_end().trim_end_matches(';'));
             if let Ok(n) = loader.count(dialect, conn, &count) {
                 let mut d = Diagnostic::named(Severity::Info, "rows", format!("this query returns {n} row{}", if n == 1 { "" } else { "s" })).primary(s.span.clone(), format!("returns {n} row{}", if n == 1 { "" } else { "s" }));
@@ -1037,7 +1049,7 @@ fn impact(stmts: &[ir::Stmt], dbs: &[(String, String, String)], thresholds: &[ch
             }
             continue;
         }
-        let Some((count_sql, total_sql)) = transpiler::Gen { d: types::Dialect::Sqlite }.impact_count(s) else { continue };
+        let Some((count_sql, total_sql)) = generator(dbs, &s.db).impact_count(s) else { continue };
         let mut kind = s.kind.clone();
         if kind.exprs_mut().into_iter().any(|e| e.has_param()) {
             // depends on run-time parameters, so there is nothing to count at compile time

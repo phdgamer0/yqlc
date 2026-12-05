@@ -1,0 +1,204 @@
+-- Dates, times, intervals, formats and conversions from text. Every query has a total order.
+#M = sqlite("../../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+let days = M.values([
+    {
+        id: 1,
+        d:  date"2024-01-31",
+        t:  datetime"2024-01-31 23:59:59",
+        c:  time"23:59:59",
+        n:  1,
+        s:  "2024-02-29",
+    },
+    {
+        id: 2,
+        d:  date"2024-02-29",
+        t:  datetime"2024-02-29 12:30:00",
+        c:  time"00:00:00",
+        n:  12,
+        s:  "2024-13-01",
+    },
+    {
+        id: 3,
+        d:  date"2023-12-31",
+        t:  datetime"2023-12-31 00:00:01",
+        c:  time"12:05:09",
+        n:  -1,
+        s:  "2023-12-31 10:11:12",
+    },
+    {
+        id: 4,
+        d:  date"2021-01-03",
+        t:  datetime"2021-01-03 06:07:08",
+        c:  time"06:07:08",
+        n:  0,
+        s:  "2024-01-05T06:07",
+    },
+    {
+        id: 5,
+        d:  date"1999-07-04",
+        t:  datetime"1999-07-04 18:00:00",
+        c:  time"18:00:00",
+        n:  400,
+        s:  "tomorrow",
+    },
+    {
+        id: 6,
+        d:  date"2025-01-01",
+        t:  datetime"2025-01-01 00:00:00",
+        c:  time"01:02:03",
+        n:  -30,
+        s:  " 2024-01-01",
+    },
+]);
+
+days
+    .all_rows()
+    .select(
+        .id,
+        .d.year() as y,
+        .d.month() as m,
+        .d.day() as dd,
+        .d.weekday() as w,
+        .t.year() as ty,
+        .t.hour() as h,
+        .t.minute() as mi,
+        .t.second() as s,
+        .c.hour() as ch,
+        .c.second() as cs,
+    )
+    .order_by(.id)!;
+days
+    .all_rows()
+    .select(
+        .id,
+        .d + days(.n) as a,
+        .d - days(.n) as b,
+        .d + months(.n) as c,
+        .d - months(.n) as e,
+        .d + years(.n) as f,
+        .d + days(45) as g,
+        .d - months(1) as h,
+        .d + years(-4) as i,
+    )
+    .order_by(.id)!;
+days
+    .all_rows()
+    .select(
+        .id,
+        .t + days(.n) as a,
+        .t + hours(.n) as b,
+        .t - minutes(.n) as c,
+        .t + seconds(.n) as e,
+        .t + months(.n) as f,
+        .t - years(.n) as g,
+        .t + hours(36) as h,
+        .t + months(1) as i,
+    )
+    .order_by(.id)!;
+days
+    .all_rows()
+    .select(
+        .id,
+        .d.diff_days(date"2024-01-01") as a,
+        .t.diff_days(datetime"2024-01-01 12:00:00") as b,
+        .t.diff_seconds(datetime"2024-01-01 12:00:00") as c,
+        .c.diff_seconds(time"12:00:00") as e,
+        .t.date() as f,
+        Date(.t) as g,
+        DateTime(.d) as h,
+        Time(.t) as i,
+    )
+    .order_by(.id)!;
+days
+    .all_rows()
+    .select(
+        .id,
+        .d.format("%Y-%m-%d") as a,
+        .d.format("%d/%m/%Y w%W d%w j%j") as b,
+        .t.format("%H:%M:%S %% it's \"%Y\"") as c,
+        .t.format("%Y%m%dT%H%M%S") as e,
+        .c.format("%H.%M") as f,
+        .t.format("") as g,
+        .t.format("%f") as h,
+    )
+    .order_by(.id)!;
+days
+    .all_rows()
+    .select(.id, Date(.s) as a, DateTime(.s) as b, Time(.s) as c, Date(.s).is_null() as bad)
+    .order_by(.id)!;
+days
+    .all_rows()
+    .select(
+        .id,
+        .d < date"2024-02-01" as lt,
+        .t >= datetime"2024-01-31 23:59:59" as ge,
+        .c == time"00:00:00" as midnight,
+        .d.between(date"2021-01-01", date"2024-01-31") as bw,
+        greatest(.d, date"2024-01-01") as g,
+        least(.t, datetime"2024-01-01 00:00:00") as l,
+    )
+    .order_by(.id)!;
+days.all_rows().select(.id, String(.d) as ds, String(.c) as cs, String(.t) as ts).order_by(.id)!;
+days
+    .all_rows()
+    .group_by(.d.year())
+    .select(.d.year() as y, count() as n, min(.d) as first, max(.t) as last)
+    .order_by(.d.year())!;
+
+M.Invoice
+    .where(.InvoiceId < 40)
+    .select(
+        .InvoiceId,
+        .InvoiceDate.year() as y,
+        .InvoiceDate.month() as m,
+        .InvoiceDate.weekday() as w,
+        .InvoiceDate + days(30) as due,
+        .InvoiceDate.format("%Y week %W") as wk,
+        .InvoiceDate.diff_days(datetime"2009-01-01 00:00:00") as age,
+    )
+    .order_by(.InvoiceId)!;
+M.Invoice
+    .all_rows()
+    .group_by(.InvoiceDate.year(), .InvoiceDate.month())
+    .select(.InvoiceDate.year() as y, .InvoiceDate.month() as m, count() as n, sum(.Total) as total)
+    .order_by(.InvoiceDate.year(), .InvoiceDate.month())!;
+M.Employee
+    .all_rows()
+    .select(
+        .EmployeeId,
+        .BirthDate,
+        (.HireDate ?? datetime"2000-01-01 00:00:00").diff_days(
+            .BirthDate ?? datetime"1970-01-01 00:00:00"
+        ) as days_old,
+        .HireDate.is_some() as hired,
+    )
+    .order_by(.EmployeeId)!;
+M.Invoice
+    .where(.InvoiceDate >= datetime"2010-01-01 00:00:00"
+    && .InvoiceDate < datetime"2010-01-01 00:00:00" + months(3))
+    .select(.InvoiceId, .InvoiceDate)
+    .order_by(.InvoiceId)!;
+
+fn since(d: DateTime, n: i64) = M.Invoice
+    .where(.InvoiceDate > d - years(n))
+    .select(.InvoiceId, .InvoiceDate.diff_seconds(d) as s, d + months(n) as later)
+    .order_by(.InvoiceId)!;
+fn on(d: Date, t: Time) = M.Genre
+    .where(.GenreId == 1)
+    .select(
+        d as d,
+        t as t,
+        d + days(1) as next,
+        d.format("%j") as doy,
+        t.hour() as h,
+        DateTime(d) as start,
+    )!;
+fn nothing_today() = M.Genre
+    .where(.GenreId == 1)
+    .select(
+        today() == Date(now()) as same,
+        now() > datetime"2024-01-01 00:00:00" as later,
+        today().year() >= 2024i32 as y,
+    )!;
