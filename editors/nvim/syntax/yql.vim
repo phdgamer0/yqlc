@@ -27,7 +27,7 @@ syn keyword yqlKeyword      use create table as
 syn keyword yqlWordOperator and or not
 syn keyword yqlBoolean      true false
 syn keyword yqlNull         null
-syn keyword yqlType         i32 i64 f64 bool String Decimal Date Time DateTime Bytes Uuid Json Query
+syn keyword yqlType         i32 i64 f64 bool String Decimal Date Time DateTime DateTimeTz Bytes Uuid Json Query
 syn keyword yqlDialect      sqlite postgres mysql tsql
 syn keyword yqlBuiltin      count sum avg min max abs ceil floor round greatest least now today
 syn keyword yqlBuiltin      days hours minutes seconds months years row_number raw

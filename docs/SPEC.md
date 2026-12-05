@@ -181,6 +181,7 @@ gmail(Music.Customer).select(.Email)!;
 | `String<N>` | text, at most N characters (`NVARCHAR(200)` → `String<200>`) |
 | `String` | unbounded text (`TEXT`) |
 | `Date`, `Time`, `DateTime` | temporal |
+| `DateTimeTz` | a moment in time (`timestamptz`); PostgreSQL only (§33) |
 | `Bytes` | binary |
 | `Uuid`, `Json` | |
 | `T?` | nullable `T` |
@@ -233,7 +234,8 @@ long_named(Music.Track.all_rows().join(Music.Album).select(.Track.Name, .Album.T
 | `BLOB`, `BYTEA`, `VARBINARY` | `Bytes` |
 | `BOOLEAN`, `BIT` | `bool` |
 | `UUID`, `UNIQUEIDENTIFIER` | `Uuid` |
-| `JSON`, `JSONB` | `Json` |
+| `JSON`, `JSONB` | `Json` (on PostgreSQL only `jsonb`, §32) |
+| `TIMESTAMPTZ` (PostgreSQL) | `DateTimeTz` |
 | `NOT NULL` absent | `T?` |
 
 An unmappable type is a compile error that names the column.
@@ -805,7 +807,7 @@ Rules:
 | E03xx | types & safety markers | E0301 mismatched types, E0302 nullable misuse, E0303 string too long, E0304 missing `.all_rows()`, E0305 missing `.all_cols()`, E0306 redundant marker, E0307 non-grouped column after `group_by`, E0308 wrong argument count, E0309 `.all_rows()` not on the table, E0310 clause order, E0311 clause applied twice, E0312 wrong kind of value (e.g. firing a non-query), E0313 literal out of range / invalid constant, E0314 column outside a query, E0315 output column naming, E0316 operation not defined for type, E0317 division by literal zero, E0318 empty `.in([])`, E0319 redundant conversion, E0320 filter/ordering key does not depend on the row, E0321 condition is always true, E0322 aliases nested too deeply, E0323 ambiguous column, E0324 output column shadows a table column, E0325 aggregate not allowed here, E0326 calling an exported fn, E0327 wrong return type, E0328 query parameter on an exported fn, E0329 lambda parameter count, E0330 expansion too large, E0331 DISTINCT with an unselected ordering key, E0332 write shape, E0333 missing required column, E0334 records set different columns, E0335 conflict target not unique, E0336 writing a view, E0337 writing a generated column, E0338 malformed threshold, E0339 unreachable match arm, E0340 non-exhaustive match, E0341 `let` named like a table, E0342 malformed `let rec`, E0343 nested set operation, E0344 subquery with several columns, E0345 aggregate of only outer columns, E0346 name already taken, E0347 invalid column/table definition, E0348 cannot drop (dependencies), E0349 schema change in the wrong place, E0350 a `let` or view used after a schema change it depends on, E0351 window function outside `select`/`order_by`, E0352 missing or misplaced `.over(...)`, E0353 invalid window specification, E0354 interval misuse, E0355 a query used as a value may return several rows, E0356 a `let`, `Query<X>` argument or joined query that depends on an enclosing row, E0357 invalid `raw<T>` SQL (not a literal, or not one expression), E0358 invalid trigger, E0359 a text that is not (or may not be) a value of an enum, E0360 constant values that a CHECK constraint rejects, E0361 two inserted rows with the same key |
 | E04xx | injection rules | reserved (E0401 `raw` needs a literal, E0402 slot count mismatch, E0403 dynamic identifier); the implementation reports `raw` errors as E0357 and E0308 |
 | E05xx | DB / introspection | E0501 cannot connect, E0502 unmappable column type, E0503 ambiguous FK join, E0504 SQLite rejects a schema change |
-| E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size |
+| E06xx | dialect support | E0601 `.returning` unsupported on MySQL, E0602 array param needs a fixed size, E0603 `DateTimeTz` on a dialect without it |
 | E09xx | internal | E0999 a statement produced neither SQL nor an error (a compiler bug) |
 | E07xx | attributes / lints | E0701 `#allow` without a reason, E0702 unknown lint name, E0703 item attribute with nothing after it, or a file-wide attribute inside a trigger body or `tx` block |
 
@@ -1473,7 +1475,7 @@ None currently. Nullable FK joins, the type mapping, and row-type naming were re
 - Milestone 8 (done): every lint of §13.3, the index prefilters of §22, `#guards`.
 - Milestone 9 (done): `let rec` inside fns, named arguments in fn calls, methods of values on a
   query used as a value, ordering by output columns (§27). The SQLite dialect is complete.
-- E0110 "not supported yet" now only reports the other dialects (`postgres`, `mysql`, `tsql`).
+- E0110 "not supported yet" reports the dialects that are not built (`mysql`, `tsql`), and what PostgreSQL does not compile yet (writes, schema changes, `raw<T>`; §33).
 
 ## 26. Semantics decided during implementation (milestone 7)
 
@@ -1957,8 +1959,8 @@ Keyword case applies to SQLite's keywords only, never to quoted names, strings o
 
 ## 32. PostgreSQL: reading the schema
 
-The PostgreSQL target is being built in steps. This section is what exists; `postgres(...)` in a
-compiled file is still E0110 until the SQL generator has its PostgreSQL forms.
+The PostgreSQL target is being built in steps. This section is how the schema is read; §33 is
+what compiles.
 
 - **Version**: PostgreSQL 16 or newer. An older server, or a snapshot of one, is refused.
 - **Snapshot**: `yqlc schema pull URL -o hr.schema.json` connects once, reads the catalog of the
@@ -1973,10 +1975,11 @@ compiled file is still E0110 until the SQL generator has its PostgreSQL forms.
 - **Types**: `smallint` and `integer` are `i32`, `bigint` is `i64`, `real` and `double precision`
   are `f64`, `numeric` is `Decimal`, `boolean` is `bool`, `varchar(n)` is `String<n>`, `varchar` and
   `text` are `String`, `date`, `time` and `timestamp` (without time zone) are `Date`, `Time` and
-  `DateTime`, `bytea` is `Bytes`, `uuid` is `Uuid`, `json` and `jsonb` are `Json`, and a column of an
-  enum type is that enum. Other types cannot be used yet (E0502 on use): `timestamptz` (it gets its
-  own YQL type), `char(n)` (it pads with spaces and compares ignoring them), `timetz`, arrays,
-  domains, composite and range types.
+  `DateTime`, `timestamptz` is `DateTimeTz`, `bytea` is `Bytes`, `uuid` is `Uuid`, `jsonb` is `Json`,
+  and a column of an enum type is that enum. Other types cannot be used (E0502 on use): `json` (it
+  keeps the text as written and has no equality, so it cannot be grouped or made distinct; use
+  `jsonb`), `char(n)` (it pads with spaces and compares ignoring them), `timetz`, arrays, domains,
+  composite and range types.
 - **What the server enforces**: every column's type, length and format, so no column is read
   through a run-time check.
 - **Keys**: primary keys, unique constraints and unique indexes are unique keys, except what does
@@ -1997,3 +2000,112 @@ compiled file is still E0110 until the SQL generator has its PostgreSQL forms.
   several events counts once per event.
 - CHECK constraints are not read as facts yet (§29): a constant write that one rejects is caught by
   the server, not by the compiler.
+
+## 33. PostgreSQL: queries
+
+`#Db = postgres("…");` compiles queries: everything that reads (§8, §9, §21, §27, `let`, `let rec`,
+`Db.values`, exported fns). Writes, schema changes, triggers and `raw<T>(...)` are E0110 for a
+PostgreSQL database until their forms exist. The output is one `.sql` file as for SQLite, with
+`$1` placeholders (in the SQL, the `-- params:` line and the manifest).
+
+A query means the same on both dialects: `tests/pg_diff.rs` compiles programs for both, runs them
+on the same data and compares the rows. What follows is how, and where the two still differ.
+
+**Types.** PostgreSQL types every expression, so each form has exactly the PostgreSQL type of its
+YQL type: `i32` `integer`, `i64` `bigint`, `f64` `double precision`, `Decimal` `numeric`, `bool`
+`boolean`, `String` and `String<N>` `text`, `Date` `date`, `Time` `time`, `DateTime` `timestamp`,
+`DateTimeTz` `timestamptz`, `Bytes` `bytea`, `Uuid` `uuid`, `Json` `jsonb`.
+- Literals are written with their type (`5::bigint`, `1.5::double precision`, `'x'::text`,
+  `DATE '2024-02-29'`): a bare `5` would be `integer`, a bare `1.5` `numeric`, and a bare string has
+  no type until its context gives it one.
+- A string with a backslash is an escape string (`E'a\\b'`), which reads the same whatever
+  `standard_conforming_strings` is.
+- `sum` and `avg` are cast to their YQL type (the sum of `bigint`s is `numeric` in PostgreSQL). A
+  sum that does not fit fails the statement.
+- An enum column is read as its text (`CAST("mood" AS text)`): an enum is text in YQL, so it sorts,
+  compares and concatenates as text, not in the order the type lists its labels. `==`, `!=` and
+  `.in([...])` against literals compare with the column itself, so an index on it stays usable.
+- The columns of a `let rec` are cast to their type in every part (PostgreSQL refuses `varchar(40)`
+  in the base and `text` in the step).
+- An `i32` column needs `i32` operands: `.track_id == 5i32`, as everywhere in YQL (§7 "Strictness").
+  PostgreSQL schemas are mostly `integer`, so this shows more than on SQLite, where every integer
+  column is `i64`. `smallint` is `i32` too; arithmetic between two `smallint` columns that leaves
+  `smallint` fails the statement (convert one with `i64(...)`).
+
+**`DateTimeTz`.** A moment in time. It compares, sorts, groups, and can be `min`/`max`ed, tested for
+NULL, selected and bound as a parameter. `DateTime(t)` is its date and time in UTC, and
+`DateTimeTz(d)` is the moment a `DateTime` names in UTC, whatever the session's time zone is. Date
+methods and intervals work on `DateTime`: convert first. A statement on SQLite that uses the type
+is E0603.
+
+**Run-time checks.** The server enforces column types and the type of a bound parameter (each `$n`
+is cast to its type at every use, which also fixes the type the application binds). What is left
+is checked as on SQLite (§22), and fails the statement with a message that contains `yqlc: …`:
+- a parameter of type `T` (not `T?`) bound to NULL;
+- a `String<N>` parameter that is longer than N, an enum parameter that is not one of the values;
+- a like pattern from a parameter with a `\` that escapes nothing;
+- a date shifted outside the years 0001-9999.
+PostgreSQL has no expression that raises an error, so a check is
+`CASE WHEN <valid> THEN v WHEN CAST('yqlc: …' || left(timeofday(), 0) AS boolean) THEN v END`:
+the text is not a boolean. The planner never computes it ahead of time (`timeofday()` is volatile).
+- A value that reads no row (a parameter) is checked in a subquery of its own,
+  `(SELECT CASE … END FROM (SELECT CAST($1 AS bigint) AS v) AS q)`, so the filter around it
+  compares with one computed value and can search an index, under a generic plan too. PostgreSQL
+  may run such a subquery before it is needed (it always does under a parallel plan). The whole
+  check is inside it, so early or late it fails for an invalid value only; an invalid parameter may
+  therefore fail a statement that would not have read it.
+- A value of the current row (a shifted date column) is checked in place.
+- Inside a grouped query nothing is bound in a subquery (PostgreSQL would not see the group key
+  through it): a formula that needs its operand several times repeats it.
+An installed function that raises (`yqlc_raise`) is planned as an option.
+Integer overflow, a cast that does not fit and a too-large interval are errors of PostgreSQL itself
+(`bigint out of range`), with its message.
+
+**Same result as SQLite, by another form.**
+- `/`, `//` and `%` give NULL for a zero divisor (`x / NULLIF(d, 0)`); PostgreSQL alone would fail.
+  `//` rounds down, also for negative numbers.
+- `i64(x)` of a fraction cuts it off (`trunc`); PostgreSQL's cast would round.
+- `round(x, n)` of an `f64` rounds halves away from zero (through `numeric`); PostgreSQL's own
+  rounds them to even and takes no digits.
+- `+ months(n)` and `+ years(n)` keep the day of the month and let it overflow
+  (`date"2024-01-31" + months(1)` is `2024-03-02`); PostgreSQL's own interval would stop at the
+  month's last day.
+- `now()` and `today()` are UTC, `now()` to the second.
+- `.trim()` removes ASCII white space; `.substr` and `.repeat` take a negative count as 0;
+  `.find` counts from 0; `.like`, `.find` and the three substring tests compare bytes
+  (`COLLATE "C"`), also on a column whose collation ignores case.
+- `String(x)` of a `Date`, `Time` or `DateTime` is the ISO text whatever `DateStyle` is, and of a
+  `DateTimeTz` its UTC time followed by `+00`.
+- `i64(text)`, `f64(text)`, `Decimal(text)` accept JSON number syntax only, `Uuid(text)` the
+  hyphenated form only, as on SQLite; PostgreSQL's own input functions accept more.
+- Set operations apply in the order written (PostgreSQL alone would apply `INTERSECT` first).
+- NULLs sort last in both directions; a `.limit(n)` or `.offset(n)` from a negative parameter is 0.
+- `d.format("…")` gives the same text for every specifier (`%W`, `%w` and `%j` included).
+
+**Where the dialects differ.**
+- **Text order and case.** Text sorts and compares by the collation of the column or database
+  (often a language's rules); SQLite sorts by bytes unless a column says otherwise. `.lower()` and
+  `.upper()` map the letters the database's locale knows; SQLite maps ASCII only.
+- **`now()`** is the time the transaction started (the same in every statement of one transaction);
+  on SQLite it is the time of the statement.
+- **Text to dates.** `Date(text)`, `DateTime(text)` and `Time(text)` read `YYYY-MM-DD`,
+  `YYYY-MM-DD HH:MM[:SS[.fff]]` (also with `T`), and for `Time` also `HH:MM[:SS[.fff]]`; the date
+  must exist. SQLite also reads a few more forms (`2024-02-30` as March 1, a time alone as a time
+  on 2000-01-01, `now`).
+- **`Decimal`** is exact: `round(2.675d, 2)` is `2.68` (SQLite computes in floating point, lint
+  `inexact_decimal`), a division keeps as many digits as PostgreSQL chooses, and `String(d)` keeps
+  the scale (`2.50`).
+- **`f64`**: `String(1.0)` is `1`, not `1.0`, and has as many digits as the session's
+  `extra_float_digits` gives (all of them by default). NaN and infinity are values (SQLite turns
+  NaN into NULL, which YQL reports as an error there). `f64("1e-400")` is NULL (SQLite: `0.0`), and
+  `Decimal("1e400")` is that number (SQLite: NULL).
+- **Fractions of a second** stay in a shifted `DateTime` (`t + days(1)`); SQLite drops them.
+  `Time("23:59:60")` is the next second (SQLite: NULL).
+- **A collation that ignores case** (a nondeterministic one) decides `==`, ordering and grouping
+  on its column, as `NOCASE` does on SQLite. `.replace` on such a column is refused by PostgreSQL.
+- **Dates** range over PostgreSQL's years; there is no year 0000, and `date"0000-01-01"` fails when
+  the statement runs.
+- **`Json`** is `jsonb`: a document is stored parsed (key order and white space are not kept).
+- **Unordered results.** Without `.order_by`, rows come in whatever order each database chooses.
+- The lints about index use (§13.3) describe SQLite's planner.
+

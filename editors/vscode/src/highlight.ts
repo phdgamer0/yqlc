@@ -7,7 +7,7 @@ const KEYWORDS = new Set([
   "type", "view", "temp", "trigger", "enum",
 ]);
 const LITERALS = new Set(["true", "false", "null"]);
-const TYPES = new Set(["i32", "i64", "f64", "bool", "String", "Decimal", "Date", "Time", "DateTime", "Bytes", "Uuid", "Json", "Query"]);
+const TYPES = new Set(["i32", "i64", "f64", "bool", "String", "Decimal", "Date", "Time", "DateTime", "DateTimeTz", "Bytes", "Uuid", "Json", "Query"]);
 const MARKERS = new Set(["all_rows", "all_cols"]);
 const PREFIXES = new Set(["date", "time", "datetime", "uuid", "b"]);
 

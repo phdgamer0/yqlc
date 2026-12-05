@@ -5,7 +5,7 @@ pub(crate) const INTERVALS: &[&str] = &["days", "hours", "minutes", "seconds", "
 pub(crate) const WINDOW_FUNCTIONS: &[&str] = &["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value"];
 /// The functions this module checks (aggregates and casts live in `scalar.rs`).
 pub(super) const MILESTONE6_FUNCTIONS: &[&str] = &[
-    "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil", "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank",
+    "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil", "floor", "round", "greatest", "least", "Date", "DateTime", "DateTimeTz", "Time", "row_number", "rank",
     "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
 ];
 const OVER_ARGS: &[&str] = &["partition_by", "order_by", "preceding", "following"];
@@ -360,6 +360,20 @@ impl<'p> Checker<'p, '_> {
                 let t = self.scalar(&args[0].expr, row)?;
                 if t.ty.is_error() {
                     return None;
+                }
+                // a moment and its date and time in UTC
+                if n == "DateTimeTz" || (n == "DateTime" && t.ty.base == Base::DateTimeTz) {
+                    let to = if n == "DateTimeTz" { Base::DateTimeTz } else { Base::DateTime };
+                    if t.ty.base == to {
+                        self.redundant_call(&format!("`{n}(...)`"), &args[0].expr, &t, sp);
+                        return None;
+                    }
+                    if to == Base::DateTimeTz && t.ty.base != Base::DateTime {
+                        self.emit(Diagnostic::error("E0316", format!("cannot convert `{}` to `DateTimeTz`", t.ty)).primary(sp, "unsupported conversion").note("only a `DateTime` converts: it is read as UTC"));
+                        return None;
+                    }
+                    let ty = Ty { base: to.clone(), nullable: t.ty.nullable };
+                    return Some(texpr(TKind::Cast { expr: Box::new(t), to }, ty, sp));
                 }
                 let (to, func, from_ok) = match n {
                     "Date" => (Base::Date, Func::DateOf, t.ty.base == Base::DateTime),

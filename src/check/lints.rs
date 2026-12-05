@@ -73,7 +73,7 @@ fn searched_column<'e>(x: &'e TExpr, op: Option<BinOp>, other: Option<&TExpr>) -
         return Some(c);
     }
     if let (Some(op), Some(other), TKind::Binary { op: BinOp::Coalesce, lhs, .. }) = (op, other, &x.kind)
-        && (crate::transpiler::Gen { d: crate::types::Dialect::Sqlite }).index_prefilter(op, x, other).is_some()
+        && (crate::transpiler::Gen::new(crate::types::Dialect::Sqlite)).index_prefilter(op, x, other).is_some()
     {
         return col(lhs);
     }

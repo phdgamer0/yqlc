@@ -12,6 +12,8 @@ pub enum Base {
     Date,
     Time,
     DateTime,
+    /// A moment in time (`timestamptz`); PostgreSQL only.
+    DateTimeTz,
     Bytes,
     Uuid,
     Json,
@@ -60,7 +62,7 @@ impl Base {
         matches!(self, Base::I32 | Base::I64)
     }
     pub fn is_orderable(&self) -> bool {
-        matches!(self, Base::I32 | Base::I64 | Base::F64 | Base::Decimal | Base::Str(_) | Base::Enum(_) | Base::Date | Base::Time | Base::DateTime)
+        matches!(self, Base::I32 | Base::I64 | Base::F64 | Base::Decimal | Base::Str(_) | Base::Enum(_) | Base::Date | Base::Time | Base::DateTime | Base::DateTimeTz)
     }
     /// Text: a string or an enum (whose values are strings).
     pub fn is_str(&self) -> bool {
@@ -113,6 +115,7 @@ impl fmt::Display for Base {
             Base::Date => write!(f, "Date"),
             Base::Time => write!(f, "Time"),
             Base::DateTime => write!(f, "DateTime"),
+            Base::DateTimeTz => write!(f, "DateTimeTz"),
             Base::Bytes => write!(f, "Bytes"),
             Base::Uuid => write!(f, "Uuid"),
             Base::Json => write!(f, "Json"),
@@ -140,6 +143,7 @@ impl Ty {
             "Date" => Base::Date,
             "Time" => Base::Time,
             "DateTime" => Base::DateTime,
+            "DateTimeTz" => Base::DateTimeTz,
             "Bytes" => Base::Bytes,
             "Uuid" => Base::Uuid,
             "Json" => Base::Json,
@@ -209,7 +213,7 @@ pub fn sqlite_decl(base: &Base, rowid: bool, pk: bool) -> Option<String> {
         Base::Bytes => "BLOB".to_string(),
         Base::Uuid => "UUID".to_string(),
         Base::Json => "JSON TEXT".to_string(),
-        Base::I32 | Base::Unmappable(_) | Base::Error => return None,
+        Base::I32 | Base::DateTimeTz | Base::Unmappable(_) | Base::Error => return None,
     })
 }
 
@@ -225,7 +229,7 @@ pub fn sqlite_strict_decl(base: &Base, rowid: bool, pk: bool) -> Option<&'static
         Base::Decimal => "ANY",
         Base::Str(_) | Base::Enum(_) | Base::Date | Base::Time | Base::DateTime | Base::Uuid | Base::Json => "TEXT",
         Base::Bytes => "BLOB",
-        Base::I32 | Base::Unmappable(_) | Base::Error => return None,
+        Base::I32 | Base::DateTimeTz | Base::Unmappable(_) | Base::Error => return None,
     })
 }
 

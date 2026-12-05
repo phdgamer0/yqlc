@@ -67,7 +67,7 @@ yqlc -c program.yql --strict    # the strictest checking (also `#strict;` in the
 - triggers (`let trigger … = Db.T.after_insert().run(…)!;`) and views made writable by `instead of` triggers
 - tools: a formatter for YQL and SQL, `yqlc fix`, strict builds, and a language server
 
-PostgreSQL, MySQL and T-SQL are designed in the spec but not built yet. The book's [Appendix E](docs/BOOK.md#appendix-e-what-is-not-implemented-yet) lists what is still missing.
+PostgreSQL (16 or newer) compiles queries: `yqlc schema pull` writes the schema snapshot, and `postgres("shop.schema.json")` reads it. Writes and schema changes on PostgreSQL, and the MySQL and T-SQL dialects, are designed in the spec but not built yet. The book's [Appendix E](docs/BOOK.md#appendix-e-what-is-not-implemented-yet) lists what is still missing.
 
 ## Development
 

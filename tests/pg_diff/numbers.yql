@@ -1,0 +1,184 @@
+-- Arithmetic, division, rounding and conversions. Every query has a total order.
+#M = sqlite("../../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+#allow(inexact_decimal, "the test compares with a tolerance");
+#allow(float_equality, "exact values");
+
+let nums = M.values([
+    { id: 1, a: 7, b: 2, x: 2.5, y: 0.5, d: 10.25d, e: 4.0d },
+    { id: 2, a: -7, b: 2, x: -2.5, y: 2.0, d: -10.25d, e: 0.5d },
+    { id: 3, a: 7, b: -2, x: 3.5, y: -0.25, d: 0.005d, e: -3.0d },
+    { id: 4, a: -7, b: -2, x: -0.5, y: 4.0, d: 2.625d, e: 1.0d },
+    { id: 5, a: 0, b: 0, x: 0.0, y: 0.0, d: 0.0d, e: 0.0d },
+    {
+        id: 6,
+        a:  9007199254740993,
+        b:  3,
+        x:  123456789012.5,
+        y:  0.000001,
+        d:  123456789.123456789d,
+        e:  7.0d,
+    },
+]);
+
+nums
+    .all_rows()
+    .select(.id, .a + .b as s, .a - .b as m, .a * .b as p, -.a as neg, abs(.a) as ab)
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(
+        .id,
+        .a / .b as q,
+        .a // .b as fl,
+        .a % .b as r,
+        .a // 3 as f3,
+        .a % 3 as r3,
+        .a / 2 as h,
+    )
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(.id, .x + .y as s, .x * .y as p, .x / .y as q, .x / 4.0 as h, -.x as neg, abs(.x) as ab)
+    .order_by(.id)!;
+nums.all_rows().select(.id, .d + .e as s, .d * .e as p, .d - .e as m, -.d as neg).order_by(.id)!;
+nums.where(.e != 0.0d).select(.id, .d / .e as q).order_by(.id)!;
+nums
+    .all_rows()
+    .select(
+        .id,
+        ceil(.x) as c,
+        floor(.x) as f,
+        round(.x) as r,
+        round(.x, 1) as r1,
+        ceil(.d) as dc,
+        floor(.d) as df,
+        round(.d, 2) as dr,
+    )
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(
+        .id,
+        greatest(.a, .b, 1) as g,
+        least(.a, .b, 1) as l,
+        greatest(.x, .y) as gx,
+        least(.d, .e) as ld,
+    )
+    .order_by(.id)!;
+nums
+    .where(.id < 6)
+    .select(
+        .id,
+        i64(.x) as xi,
+        i64(.d) as di,
+        i32(.b) as bi,
+        f64(.a) as af,
+        f64(.d) as df,
+        Decimal(.b) as bd,
+        Decimal(.x) as xd,
+    )
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(.id, bool(.a) as t, i64(.a > 0) as one, String(.a) as text, String(.b) as bt)
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(
+        .id,
+        .a == .b as eq,
+        .a != .b as ne,
+        .a < .b as lt,
+        .a >= .b as ge,
+        .a.between(-7, 0) as bw,
+        .a.in([7, 0]) as inn,
+        .a.is(.b) as same,
+    )
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(
+        .id,
+        if .a > 0 { "pos" } else if .a < 0 { "neg" } else { "zero" } as sign,
+        match .b { 2 => "two", -2 => "minus two", _ => "other" } as word,
+    )
+    .order_by(.id)!;
+nums
+    .all_rows()
+    .select(
+        .id,
+        (.a / .b) ?? -1 as q,
+        (.a % .b).is_null() as undefined,
+        if .b != 0 { .a // .b } else { 0 } as safe,
+    )
+    .order_by(.id)!;
+
+-- aggregates of every numeric type
+M.Track
+    .all_rows()
+    .group_by(.GenreId)
+    .select(
+        .GenreId,
+        count() as n,
+        sum(.Milliseconds) as ms,
+        avg(.Milliseconds) as am,
+        min(.UnitPrice) as lo,
+        max(.UnitPrice) as hi,
+        sum(.UnitPrice) as total,
+        avg(.UnitPrice) as mean,
+    )
+    .order_by(.GenreId)!;
+M.Track
+    .all_rows()
+    .group_by(.AlbumId)
+    .select(
+        .AlbumId,
+        count_distinct(.GenreId) as g,
+        sum_distinct(.UnitPrice) as p,
+        avg_distinct(.Milliseconds) as a,
+        count(.Composer) as c,
+    )
+    .order_by(.AlbumId)!;
+M.Invoice
+    .all_rows()
+    .select(
+        sum(.Total) as total,
+        avg(.Total) as mean,
+        count() as n,
+        sum(f64(.Total)) as f,
+        avg(f64(.Total)) as fa,
+    )!;
+M.Invoice
+    .where(.InvoiceId < 0)
+    .select(sum(.Total) as total, avg(.Total) as mean, count() as n, max(.InvoiceId) as hi)!;
+M.InvoiceLine
+    .all_rows()
+    .group_by(.InvoiceId)
+    .where(sum(.UnitPrice * Decimal(.Quantity)) > 10.0d)
+    .select(.InvoiceId, sum(.UnitPrice * Decimal(.Quantity)) as total)
+    .order_by(.InvoiceId)!;
+M.Track
+    .where(.TrackId < 30)
+    .select(
+        .TrackId,
+        .Milliseconds // 60000 as minutes,
+        .Milliseconds % 60000 // 1000 as seconds,
+        f64(.Bytes ?? 0) / 1048576.0 as mb,
+        round(f64(.Milliseconds) / 1000.0, 1) as secs,
+    )
+    .order_by(.TrackId)!;
+
+fn page(size: i64, skip: i64) = M.Track
+    .all_rows()
+    .order_by(.TrackId)
+    .limit(size)
+    .offset(skip)
+    .select(.TrackId)!;
+fn skip_only(skip: i64) = M.Genre.all_rows().order_by(.GenreId).offset(skip).select(.GenreId)!;
+fn ratio(n: i64, d: i64, x: f64, y: Decimal) = M.Genre
+    .where(.GenreId == 1)
+    .select(n / d as q, n // d as f, n % d as r, x / 2.0 as h, y * 2.0d as dd, i32(n) as small)!;
+fn flag(b: bool, o: i64?) = M.Genre
+    .where(.GenreId == 1)
+    .select(b as b, !b as nb, o ?? 5 as o, o.is_null() as none)!;

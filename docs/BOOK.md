@@ -1375,8 +1375,9 @@ At compile time yqlc reads every table's (and view's) columns, types, nullabilit
 primary key, unique constraints, foreign keys and indexes. That information is what makes every
 check in this book possible. Tables are then reached as `Music.Track`, `Music.Album`, and so on.
 
-Only `sqlite(…)` is implemented so far. `postgres(…)`, `mysql(…)` and `tsql(…)` are part of the
-design and report E0110; any other dialect name is E0207 (Appendix E).
+This book uses `sqlite(…)`. `postgres(…)` compiles queries too (Appendix E says how, and what is
+still missing there). `mysql(…)` and `tsql(…)` are part of the design and report E0110; any other
+dialect name is E0207.
 
 A database that is declared but never used raises the `unused_db` lint.
 
@@ -6200,8 +6201,32 @@ The SQLite dialect is complete: everything in this book works. What the language
 (`docs/SPEC.md`) adds beyond it is designed but not built, and gives error **E0110** (or a usage
 error on the command line) rather than a confusing message:
 
-- the `postgres`, `mysql` and `tsql` dialects (and `-t` for them);
+- the `mysql` and `tsql` dialects (and `-t` for them);
+- on PostgreSQL: writes, schema changes, triggers and `raw<T>(...)`;
 - the dialect-aware passes of `-O2`.
+
+**PostgreSQL** (16 or newer) compiles everything that reads. The schema comes from a snapshot file
+that you write once and commit, so a compile needs no server:
+
+```text
+yqlc schema pull postgres://me@localhost/shop -o shop.schema.json
+```
+
+```text
+#Shop = postgres("shop.schema.json");
+
+fn order_by_id(id: i32) = Shop.orders.where(.order_id == id).all_cols().first()!;
+```
+
+The output uses `$1` placeholders. A query gives the same rows as on SQLite; `docs/SPEC.md` §33
+lists the few places where the two differ (text order follows the database's collation, `Decimal`
+is exact, `now()` is the transaction's time). Three things to know when you start:
+
+- PostgreSQL's `integer` and `smallint` columns are `i32`, so literals compared with them are
+  written `5i32`. `bigint` is `i64`.
+- `timestamptz` columns are `DateTimeTz`, a moment in time. `DateTime(t)` gives its date and time
+  in UTC, and `DateTimeTz(d)` goes back.
+- Columns of an enum type are enums (§6.6), compared and sorted as text.
 
 A non-literal length in `.truncate(n)` is not a missing feature: the length is part of the
 result's type, so it must be an integer literal (E0313).
