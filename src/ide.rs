@@ -316,7 +316,7 @@ const SCALAR_METHODS: &[(&str, &str, &str, &str)] = &[
     ("diff_seconds", "diff_seconds(other) -> i64", "Whole seconds from `other` to this time or datetime, truncated toward zero.", "diff_seconds(${1})"),
     ("substr", "substr(start, len) -> String<len>", "The `len` characters from position `start`, counting from 0.", "substr(${1:0}, ${2})"),
     ("repeat", "repeat(k) -> String<N*k>", "The text `k` times.", "repeat(${1})"),
-    ("over", "over(partition_by: keys, order_by: keys, preceding: n, following: n)", "Computes a window function or aggregate over related rows. `preceding:` / `following:` limit an aggregate to rows around the current one (`unbounded`: all). Only in `.select(...)` and `.order_by(...)`.", "over(order_by: ${1})"),
+    ("over", "over(partition_by: keys, order_by: keys, preceding: n, following: n)", "Computes a window function or aggregate over related rows. `preceding:` / `following:` limit an aggregate or `first_value` to rows around the current one (`unbounded`: all). Only in `.select(...)` and `.order_by(...)`.", "over(order_by: ${1})"),
     ("desc", "desc()", "In `order_by`: descending order.", "desc()"),
     ("asc", "asc()", "In `order_by`: ascending order (the default).", "asc()"),
 ];

@@ -20,6 +20,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 - The language server no longer crashes on a huge `Content-Length`.
 - `yqlc fmt` no longer refuses `- -x`, and refuses SQL nested deeper than 256 parentheses instead of using gigabytes of memory.
 - Decimal constant folding can read back the lowest 128-bit value.
+- A date-format CHECK written with other letter case (`%M` for `%m`) no longer makes a column trusted.
 - A bare `null` as an output column explains that an insert leaves the column out instead.
 
 ## [0.1.2] - 2026-11-26

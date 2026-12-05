@@ -543,3 +543,20 @@ fn a_bare_null_output_column_says_to_leave_the_column_out() {
     let d = c.diags.iter().find(|d| d.code_str() == "E0302").expect("E0302");
     assert!(d.helps.iter().any(|h| h.msg.contains("leave the column out")));
 }
+
+#[test]
+fn a_format_check_with_other_letter_case_is_not_trusted() {
+    // `%M` is minutes and `%D` nothing: this CHECK does not enforce the DateTime format
+    let schema = |fmt: &str| format!("CREATE TABLE t (id INTEGER PRIMARY KEY, d DATETIME NOT NULL CHECK (d GLOB '[0-9][0-9][0-9][0-9]-*') CHECK (d IS datetime(d) OR (d IS strftime('{fmt}', d) AND d NOT GLOB '*.000')));");
+    let guarded = |fmt: &str| {
+        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reg_fc_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        Connection::open(&p).unwrap().execute_batch(&schema(fmt)).unwrap();
+        let src = format!("#Db = sqlite(\"{}\");\nfn a() = Db.t.all_rows().select(.d)!;\n", p.display());
+        let c = compile(&src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
+        let _ = std::fs::remove_file(p);
+        stmts_of(&c).pop().unwrap().contains("json_extract")
+    };
+    assert!(!guarded("%Y-%m-%d %H:%M:%f"));
+    assert!(guarded("%Y-%M-%D %H:%M:%f"));
+}

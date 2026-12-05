@@ -2502,7 +2502,8 @@ fractional days follow from it: `f64(a.diff_seconds(b)) / 3600.0`.
 `d.format("…")` turns a date or time into text. The format is a string literal in which `%Y` is
 the year, `%m` the month, `%d` the day, `%H` `%M` `%S` the time, `%f` seconds with milliseconds,
 `%j` the day of the year, `%w` the weekday, `%W` the week of the year and `%%` a percent sign (a
-`Time` takes only `%H %M %S %f %%`). Any other specifier is E0313: SQLite would return NULL for it.
+`Time` takes only `%H %M %S %f %%`). Any other specifier is E0313: SQLite returns NULL for one it does not know, and these are the
+ones every supported version formats.
 
 ```yql
 Music.Invoice.where(.InvoiceId <= 3).select(.InvoiceDate.format("%Y-%m") as month, .InvoiceDate.weekday() as weekday)!;
@@ -3298,7 +3299,9 @@ Music.Track.where((.AlbumId ?? 0) == 1).order_by(.TrackId).select(
 SUM("Track"."Milliseconds") OVER (ORDER BY "Track"."TrackId" ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
 ```
 
-They need `order_by:`, and the ranking functions, `lag` and `lead` do not take them (E0353).
+They need `order_by:`, and the ranking functions, `lag` and `lead` do not take them (E0353). A
+frame counts rows one by one, so order by a unique key: among tied rows, which ones fall inside the
+frame is arbitrary.
 
 `lag` and `lead` read the neighbouring rows. Here the previous track's name, and the length of the
 next track with 0 after the last one:

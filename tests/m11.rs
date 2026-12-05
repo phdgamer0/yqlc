@@ -348,3 +348,10 @@ fn window_frames() {
     assert_eq!(codes("M.Invoice.where(.CustomerId == 1).select(count().over(preceding: 1) as a)!;"), ["E0353"]);
     assert_eq!(codes("M.Invoice.where(.CustomerId == 1).select(count().over(order_by: .InvoiceId, preceding: -1) as a)!;"), ["E0353"]);
 }
+
+#[test]
+fn frame_offsets_and_the_name_unbounded() {
+    assert_eq!(codes("M.Invoice.where(.CustomerId == 1).select(count().over(order_by: .InvoiceId, preceding: 9223372036854775808) as a)!;"), ["E0353"]);
+    assert!(codes("M.Invoice.where(.CustomerId == 1).select(count().over(order_by: .InvoiceId, preceding: 9223372036854775807) as a)!;").is_empty());
+    assert!(codes("alias unbounded = 1;\nM.Invoice.where(.CustomerId == unbounded).select(count().over(order_by: .InvoiceId, preceding: unbounded) as a)!;").contains(&"E0353".to_string()));
+}

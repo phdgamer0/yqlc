@@ -556,9 +556,12 @@ impl<'p> Checker<'p, '_> {
                 continue;
             }
             if matches!(an.name.as_str(), "preceding" | "following") {
+                // a name of the file's own called `unbounded` would be read as the keyword
+                let own = self.locals.contains_key("unbounded") || self.aliases.contains_key("unbounded") || self.fns.contains_key("unbounded");
                 let n = match &a.expr.kind {
-                    ExprKind::Name(id) if id.name == "unbounded" => Some(None),
-                    ExprKind::Number(s) => s.parse::<u64>().ok().map(Some),
+                    ExprKind::Name(id) if id.name == "unbounded" && !own => Some(None),
+                    // SQLite takes offsets up to the largest i64
+                    ExprKind::Number(s) => s.parse::<i64>().ok().map(|n| Some(n as u64)),
                     _ => None,
                 };
                 let Some(n) = n else {

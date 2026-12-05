@@ -1288,7 +1288,8 @@ These rules were not spelled out above and were fixed while implementing the SQL
   does not enforce the format); comments, string literals and quoted names are ignored.
 - `d.weekday()` (`Date` / `DateTime`) is the day of the week as `i32`: 0 is Sunday, 6 Saturday.
   `d.format("…")` gives the value as `String` (`strftime`). The format is a string literal (E0313
-  otherwise) whose specifiers are checked, because SQLite returns NULL for an unknown one:
+  otherwise) whose specifiers are checked: SQLite returns NULL for an unknown one, and these are the ones every
+  supported SQLite version formats:
   `%Y %m %d %H %M %S %f %j %w %W %%` for `Date` and `DateTime`, `%H %M %S %f %%` for `Time`.
 - `a.diff_days(b)` needs two `Date`s or two `DateTime`s and returns the whole days from `b` to `a`,
   truncated toward zero, as `i64` (computed on Unix seconds, or milliseconds for `DateTime`, so it is exact).
