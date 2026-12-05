@@ -36,6 +36,7 @@ fn run() -> ExitCode {
         Command::Fix(f) => return fix(&f),
         Command::Fmt(f) => return fmt(&f),
         Command::Connect(c) => return connect(&c),
+        Command::SchemaPull { url, out_path } => return schema_pull(&url, out_path.as_deref()),
         Command::Lsp => return lsp(),
         Command::Compile(a) => a,
     };
@@ -300,6 +301,40 @@ fn fix(args: &cli::FixArgs) -> ExitCode {
         eprintln!("  {c}");
     }
     if compiled.success(false) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// `yqlc schema pull env:DATABASE_URL -o hr.schema.json`: writes the catalog of a PostgreSQL
+/// server as a snapshot file, which `#Hr = postgres("hr.schema.json");` then reads.
+fn schema_pull(url: &str, out: Option<&std::path::Path>) -> ExitCode {
+    let url = match url.strip_prefix("env:") {
+        Some(var) => match std::env::var(var) {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("error: the environment variable `{var}` is not set");
+                return ExitCode::from(2);
+            }
+        },
+        None => url.to_string(),
+    };
+    // the snapshot must build a schema, or compiling against it would fail later
+    let snap = match yqlc::pg::pull(&url).and_then(|s| yqlc::pg::schema_from_snapshot(&s).map(|_| s)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let text = serde_json::to_string_pretty(&snap).expect("a JSON value") + "\n";
+    match out {
+        None => print!("{text}"),
+        Some(p) => {
+            if let Err(e) = std::fs::write(p, text) {
+                eprintln!("error: cannot write `{}`: {e}", p.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// `yqlc connect sqlite app.db -o app.yql`

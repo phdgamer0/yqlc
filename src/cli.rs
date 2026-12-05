@@ -56,6 +56,8 @@ pub enum Command {
     Fix(FixArgs),
     Fmt(FmtArgs),
     Connect(ConnectArgs),
+    /// `yqlc schema pull URL|env:VAR [-o FILE.json]`
+    SchemaPull { url: String, out_path: Option<PathBuf> },
     Lsp,
     Explain(String),
     Help,
@@ -70,6 +72,7 @@ Usage: yqlc -c FILE [FLAGS]
        yqlc fix FILE [--dry-run] [--pedantic] [--strict]
        yqlc fmt [--check] PATH...
        yqlc connect sqlite DB_FILE [-o FILE.yql] [--name NAME] [--force]
+       yqlc schema pull URL|env:VAR [-o FILE.json]
        yqlc explain CODE|LINT
        yqlc lsp
     -c    --compile  FILE      The .yql file to compile
@@ -145,6 +148,9 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
         }
         if first && arg == "connect" {
             return parse_connect(it);
+        }
+        if first && arg == "schema" {
+            return parse_schema(it);
         }
         if first && arg == "lsp" {
             // editor clients add their transport flags (vscode-languageclient: `--stdio`,
@@ -233,6 +239,16 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, S
         impact,
         explain_opt,
     }))
+}
+
+fn parse_schema(it: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    const USAGE: &str = "usage: yqlc schema pull URL|env:VAR [-o FILE.json]";
+    let args: Vec<String> = it.map(|a| a.into_string().map_err(|_| "arguments must be valid UTF-8".to_string())).collect::<Result<_, _>>()?;
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["pull", url] if !url.starts_with('-') => Ok(Command::SchemaPull { url: url.to_string(), out_path: None }),
+        ["pull", url, "-o" | "--output", out] | ["pull", "-o" | "--output", out, url] if !url.starts_with('-') => Ok(Command::SchemaPull { url: url.to_string(), out_path: Some(PathBuf::from(out)) }),
+        _ => Err(USAGE.to_string()),
+    }
 }
 
 fn parse_connect(mut it: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -381,6 +397,9 @@ mod tests {
         );
         assert!(p(&["connect", "x.db"]).is_err());
         assert!(p(&["connect", "sqlite", "x.db", "--name", "1x"]).is_err());
+        assert_eq!(p(&["schema", "pull", "env:DATABASE_URL", "-o", "hr.json"]), Ok(Command::SchemaPull { url: "env:DATABASE_URL".into(), out_path: Some(PathBuf::from("hr.json")) }));
+        assert!(p(&["schema", "pull"]).is_err());
+        assert!(p(&["schema", "push", "x"]).is_err());
         assert_eq!(p(&["lsp"]), Ok(Command::Lsp));
         assert_eq!(p(&["lsp", "--stdio", "--clientProcessId=42"]), Ok(Command::Lsp));
         assert!(p(&["lsp", "x"]).is_err());

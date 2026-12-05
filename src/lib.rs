@@ -14,6 +14,7 @@ pub mod ir;
 pub mod lsp;
 pub mod optimizer;
 pub mod parser;
+pub mod pg;
 pub mod schema;
 pub mod tokenizer;
 pub mod transpiler;
@@ -162,6 +163,7 @@ impl SchemaLoader for FsLoader {
     fn load(&self, dialect: &str, conn: &str) -> Result<schema::Schema, String> {
         match dialect {
             "sqlite" => schema::introspect_sqlite(&self.base_dir.join(conn)),
+            "postgres" => pg::load(&self.base_dir, conn),
             other => Err(format!("the `{other}` dialect is not supported yet")),
         }
     }

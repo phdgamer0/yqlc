@@ -53,6 +53,7 @@ Two lint passes live in `src/lib.rs` instead: repeated statements (`redundant_qu
 |---|---|
 | `src/types.rs` | YQL types and how they map to database types |
 | `src/schema.rs` | read-only SQLite introspection, and `validate_ddl_sqlite`, which runs a file's schema changes on an in-memory copy of the schema |
+| `src/pg.rs` | PostgreSQL schemas (SPEC §32): the catalog queries behind `yqlc schema pull` (cargo feature `postgres`), the JSON snapshot, and the schema model built from it; `tests/pg.rs` checks it against `tests/fixtures/` and, when `YQLC_PG_URL` is set, a live server |
 | `src/facts.rs` | reads a table's CHECK constraints into rules, and derives column ranges and enum types from them; parts it does not understand prove nothing |
 | `src/decimal.rs` | exact `Decimal` arithmetic for constants |
 | `src/diag.rs` | diagnostics, the rustc-style renderer, did-you-mean suggestions and the lint registry |

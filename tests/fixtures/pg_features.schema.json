@@ -1,0 +1,458 @@
+{
+  "yqlc_schema": 1,
+  "dialect": "postgres",
+  "server_version": 160016,
+  "tables": [
+    {
+      "name": "author",
+      "kind": "r",
+      "view_def": null,
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "typtype": "b",
+          "typid": 20,
+          "not_null": true,
+          "default": null,
+          "identity": "d",
+          "generated": ""
+        },
+        {
+          "name": "serial_no",
+          "type": "integer",
+          "typtype": "b",
+          "typid": 23,
+          "not_null": true,
+          "default": null,
+          "identity": "a",
+          "generated": ""
+        },
+        {
+          "name": "name",
+          "type": "character varying(80)",
+          "typtype": "b",
+          "typid": 1043,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "email",
+          "type": "text",
+          "typtype": "b",
+          "typid": 25,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "born",
+          "type": "date",
+          "typtype": "b",
+          "typid": 1082,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "mood",
+          "type": "mood",
+          "typtype": "e",
+          "typid": 16519,
+          "not_null": true,
+          "default": "'ok'::mood",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "rating",
+          "type": "numeric(4,2)",
+          "typtype": "b",
+          "typid": 1700,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "active",
+          "type": "boolean",
+          "typtype": "b",
+          "typid": 16,
+          "not_null": true,
+          "default": "true",
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "token",
+          "type": "uuid",
+          "typtype": "b",
+          "typid": 2950,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "extra",
+          "type": "jsonb",
+          "typtype": "b",
+          "typid": 3802,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "photo",
+          "type": "bytea",
+          "typtype": "b",
+          "typid": 17,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "seen_at",
+          "type": "timestamp without time zone",
+          "typtype": "b",
+          "typid": 1114,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "seen_tz",
+          "type": "timestamp with time zone",
+          "typtype": "b",
+          "typid": 1184,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "wakes",
+          "type": "time without time zone",
+          "typtype": "b",
+          "typid": 1083,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "score",
+          "type": "double precision",
+          "typtype": "b",
+          "typid": 701,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "initials",
+          "type": "character(3)",
+          "typtype": "b",
+          "typid": 1042,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "tags",
+          "type": "text[]",
+          "typtype": "b",
+          "typid": 1009,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "name_len",
+          "type": "integer",
+          "typtype": "b",
+          "typid": 23,
+          "not_null": false,
+          "default": "length((name)::text)",
+          "identity": "",
+          "generated": "s"
+        }
+      ]
+    },
+    {
+      "name": "author_books",
+      "kind": "v",
+      "view_def": " SELECT a.id,\n    a.name,\n    count(b.no) AS books\n   FROM (author a\n     LEFT JOIN book b ON ((b.author_id = a.id)))\n  GROUP BY a.id, a.name;",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "typtype": "b",
+          "typid": 20,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "name",
+          "type": "character varying(80)",
+          "typtype": "b",
+          "typid": 1043,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "books",
+          "type": "bigint",
+          "typtype": "b",
+          "typid": 20,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ]
+    },
+    {
+      "name": "book",
+      "kind": "r",
+      "view_def": null,
+      "columns": [
+        {
+          "name": "author_id",
+          "type": "bigint",
+          "typtype": "b",
+          "typid": 20,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "no",
+          "type": "smallint",
+          "typtype": "b",
+          "typid": 21,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "title",
+          "type": "character varying(200)",
+          "typtype": "b",
+          "typid": 1043,
+          "not_null": true,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        },
+        {
+          "name": "editor_id",
+          "type": "bigint",
+          "typtype": "b",
+          "typid": 20,
+          "not_null": false,
+          "default": null,
+          "identity": "",
+          "generated": ""
+        }
+      ]
+    }
+  ],
+  "constraints": [
+    {
+      "table": "author",
+      "name": "author_email_key",
+      "kind": "u",
+      "cols": [
+        "email"
+      ],
+      "ref_table": null,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "UNIQUE (email)"
+    },
+    {
+      "table": "author",
+      "name": "author_pkey",
+      "kind": "p",
+      "cols": [
+        "id"
+      ],
+      "ref_table": null,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "author",
+      "name": "author_rating_check",
+      "kind": "c",
+      "cols": [
+        "rating"
+      ],
+      "ref_table": null,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "CHECK ((rating >= (0)::numeric))"
+    },
+    {
+      "table": "book",
+      "name": "book_author_id_fkey",
+      "kind": "f",
+      "cols": [
+        "author_id"
+      ],
+      "ref_table": "author",
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "c",
+      "def": "FOREIGN KEY (author_id) REFERENCES author(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "book",
+      "name": "book_editor_id_fkey",
+      "kind": "f",
+      "cols": [
+        "editor_id"
+      ],
+      "ref_table": "author",
+      "ref_cols": [
+        "id"
+      ],
+      "on_delete": "a",
+      "def": "FOREIGN KEY (editor_id) REFERENCES author(id)"
+    },
+    {
+      "table": "book",
+      "name": "book_pkey",
+      "kind": "p",
+      "cols": [
+        "author_id",
+        "no"
+      ],
+      "ref_table": null,
+      "ref_cols": [],
+      "on_delete": " ",
+      "def": "PRIMARY KEY (author_id, no)"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "author",
+      "name": "author_email_key",
+      "unique": true,
+      "partial": false,
+      "cols": [
+        "email"
+      ]
+    },
+    {
+      "table": "author",
+      "name": "author_name_born",
+      "unique": true,
+      "partial": false,
+      "cols": [
+        "name",
+        "born"
+      ]
+    },
+    {
+      "table": "author",
+      "name": "author_pkey",
+      "unique": true,
+      "partial": false,
+      "cols": [
+        "id"
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_editor_once",
+      "unique": true,
+      "partial": true,
+      "cols": [
+        "editor_id"
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_lower_title",
+      "unique": true,
+      "partial": false,
+      "cols": [
+        null
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_pkey",
+      "unique": true,
+      "partial": false,
+      "cols": [
+        "author_id",
+        "no"
+      ]
+    },
+    {
+      "table": "book",
+      "name": "book_title",
+      "unique": false,
+      "partial": false,
+      "cols": [
+        "title"
+      ]
+    }
+  ],
+  "triggers": [
+    {
+      "table": "author",
+      "name": "author_gone",
+      "type": 9,
+      "cols": []
+    },
+    {
+      "table": "author_books",
+      "name": "view_write",
+      "type": 69,
+      "cols": []
+    },
+    {
+      "table": "book",
+      "name": "book_touch",
+      "type": 23,
+      "cols": [
+        "title",
+        "no"
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "id": 16519,
+      "name": "mood",
+      "labels": [
+        "sad",
+        "ok",
+        "happy"
+      ]
+    }
+  ]
+}
