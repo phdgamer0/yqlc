@@ -36,9 +36,11 @@ pub fn map_pg_type(decl: &str, kind: &str) -> Base {
         "date" => Base::Date,
         "time without time zone" => Base::Time,
         "timestamp without time zone" => Base::DateTime,
+        "timestamp with time zone" => Base::DateTimeTz,
         "bytea" => Base::Bytes,
         "uuid" => Base::Uuid,
-        "json" | "jsonb" => Base::Json,
+        // (`json` keeps the text as written and has no equality; `Json` values compare)
+        "jsonb" => Base::Json,
         _ => Base::Unmappable(decl.to_string()),
     }
 }
@@ -338,10 +340,15 @@ pub fn load(base_dir: &std::path::Path, conn: &str) -> Result<Schema, String> {
         let url = std::env::var(var).map_err(|_| format!("the environment variable `{var}` is not set"))?;
         return schema_from_snapshot(&pull(&url)?);
     }
-    if conn.starts_with("postgres://") || conn.starts_with("postgresql://") {
+    if !is_snapshot_path(conn) {
         return schema_from_snapshot(&pull(conn)?);
     }
     load_snapshot(&base_dir.join(conn))
+}
+
+/// Whether the string of a `postgres("…")` directive names a snapshot file, not a server.
+pub fn is_snapshot_path(conn: &str) -> bool {
+    !(conn.starts_with("env:") || conn.starts_with("postgres://") || conn.starts_with("postgresql://"))
 }
 
 #[cfg(test)]
@@ -358,7 +365,8 @@ mod tests {
         assert_eq!(map_pg_type("time(3) without time zone", "b"), Base::Time);
         assert_eq!(map_pg_type("timestamp without time zone", "b"), Base::DateTime);
         assert_eq!(map_pg_type("jsonb", "b"), Base::Json);
-        for other in ["timestamp with time zone", "character(5)", "integer[]", "time with time zone", "money"] {
+        assert_eq!(map_pg_type("timestamp(3) with time zone", "b"), Base::DateTimeTz);
+        for other in ["json", "character(5)", "integer[]", "time with time zone", "money"] {
             assert_eq!(map_pg_type(other, "b"), Base::Unmappable(other.to_string()));
         }
         // a domain or a composite type, whatever its name says

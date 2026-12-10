@@ -1,0 +1,94 @@
+-- Text to numbers, UUIDs, JSON and bytes; literals of every type.
+#M = sqlite("../../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+let texts = M.values([
+    { id: 1, s: "42" },
+    { id: 2, s: " -17\t" },
+    { id: 3, s: "3.50" },
+    { id: 4, s: "1e3" },
+    { id: 5, s: "+5" },
+    { id: 6, s: "007" },
+    { id: 7, s: "0x1F" },
+    { id: 8, s: "9223372036854775807" },
+    { id: 9, s: "9223372036854775808" },
+    { id: 10, s: "-0" },
+    { id: 11, s: "" },
+    { id: 12, s: "12abc" },
+    { id: 13, s: "Infinity" },
+    { id: 14, s: "NaN" },
+    { id: 15, s: ".5" },
+    { id: 16, s: "5." },
+    { id: 17, s: "-2.5E-2" },
+    { id: 18, s: "0F8FAD5B-D9CB-469F-A165-70867728950E" },
+    { id: 19, s: "0f8fad5bd9cb469fa16570867728950e" },
+    { id: 20, s: "1 2" },
+]);
+
+texts
+    .all_rows()
+    .select(.id, i64(.s) as i, f64(.s) as f, Decimal(.s) as d, i64(.s).is_null() as bad)
+    .order_by(.id)!;
+texts.all_rows().select(.id, Uuid(.s) as u, Uuid(.s).is_some() as ok).order_by(.id)!;
+texts
+    .all_rows()
+    .select(.id, Json(.s).is_some() as json, Bytes(.s) == Bytes("42") as same)
+    .order_by(.id)!;
+texts
+    .where(.id < 4)
+    .select(.id, (i64(.s) ?? 0) + 1 as n, (f64(.s) ?? 0.0) / 2.0 as h, .s ++ "!" as t)
+    .order_by(.id)!;
+
+M.Genre
+    .where(.GenreId == 1)
+    .select(
+        18 as i,
+        18i32 as small,
+        -9223372036854775807 as lo,
+        1.5 as f,
+        -0.25 as nf,
+        0.99d as d,
+        -100.001d as nd,
+        true as t,
+        false as fl,
+        "it's" as s,
+        "a\\b" as back,
+        "tab\there" as tab,
+        "" as empty,
+        date"2024-02-29" as dt,
+        time"13:05:00" as tm,
+        datetime"2024-02-29 13:05:00" as ts,
+        uuid"0f8fad5b-d9cb-469f-a165-70867728950e" as u,
+        b"\0\n yql \\" as bytes,
+    )!;
+M.Genre
+    .where(.GenreId == 1)
+    .select(
+        uuid"0f8fad5b-d9cb-469f-a165-70867728950e" == uuid"0f8fad5b-d9cb-469f-a165-70867728950e" as same,
+        b"ab" == b"ab" as bytes,
+        String(uuid"0f8fad5b-d9cb-469f-a165-70867728950e") as text,
+        String(1.5) as f,
+        String(-3) as i,
+        String(2.5d) as d,
+    )!;
+M.Track
+    .where(.TrackId < 6)
+    .select(
+        .TrackId,
+        String(.TrackId) ++ ": " ++ .Name as label,
+        String(.UnitPrice) as price,
+        String(.Milliseconds).len() as digits,
+        i64(String(.TrackId) ++ "0") as tens,
+    )
+    .order_by(.TrackId)!;
+
+fn ids(u: Uuid, b: Bytes, t: String) = M.Genre
+    .where(.GenreId == 1)
+    .select(
+        u as u,
+        b as b,
+        u == uuid"0f8fad5b-d9cb-469f-a165-70867728950e" as same,
+        i64(t) as n,
+        f64(t) as f,
+        Uuid(t) as parsed,
+    )!;

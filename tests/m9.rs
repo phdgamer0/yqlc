@@ -199,7 +199,7 @@ fn only_the_other_dialects_are_not_supported() {
     assert!(c.diags.iter().any(|d| d.helps.iter().any(|h| h.msg.contains("did you mean `#pedantic`"))), "{:?}", c.diags);
     has("M.Track.where(.TrackId == 1).select(raw(\"1\") as one)!;", "E0357");
     // the designed dialects are what remains
-    let src = "#P = postgres(\"host=x\");\n";
+    let src = "#P = mysql(\"host=x\");\n";
     let c = compile(src, "t.yql", &FsLoader { base_dir: PathBuf::from("/") }, &Options::default());
     assert_eq!(c.diags.iter().map(|d| d.code_str()).collect::<Vec<_>>(), ["E0110"]);
 }

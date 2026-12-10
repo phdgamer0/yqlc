@@ -1,0 +1,261 @@
+-- Query shapes: joins, sets, subqueries, windows, `let`, NULL order. Every query has a total order.
+#M = sqlite("../../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+-- NULLs sort last in both directions
+M.Customer
+    .all_rows()
+    .select(.CustomerId, .Company, .State)
+    .order_by(.Company, .State.desc(), .CustomerId)!;
+M.Customer
+    .all_rows()
+    .select(.CustomerId, .Fax)
+    .order_by(.Fax.desc(), .CustomerId.desc())
+    .limit(20)
+    .offset(5)!;
+M.Employee.all_rows().select(.EmployeeId, .ReportsTo).order_by(.ReportsTo, .EmployeeId)!;
+
+-- joins of every kind
+M.Track
+    .where(.TrackId < 50)
+    .join(M.Album)
+    .join(M.Artist)
+    .select((t, al, ar) => (t.TrackId, t.Name, al.Title, ar.Name as artist))
+    .order_by(.TrackId)!;
+M.Artist
+    .where(.ArtistId > 250)
+    .left_join(M.Album)
+    .select((ar, al) => (ar.ArtistId, ar.Name, al.AlbumId, al.Title ?? "(none)" as title))
+    .order_by(.ArtistId, .AlbumId)!;
+M.Album
+    .right_join(M.Artist, (al, ar) => al.ArtistId == ar.ArtistId && al.AlbumId < 10)
+    .where((al, ar) => ar.ArtistId < 12)
+    .select((al, ar) => (ar.ArtistId, al.AlbumId))
+    .order_by(.ArtistId, .AlbumId)!;
+M.Genre
+    .all_rows()
+    .full_join(M.MediaType, (g, m) => g.GenreId == m.MediaTypeId + 1 && g.GenreId < 4)
+    .select((g, m) => (g.GenreId, m.MediaTypeId, g.Name ?? m.Name ?? "" as name))
+    .order_by(.GenreId, .MediaTypeId)!;
+#allow(cross_join, "two small tables")
+M.Genre
+    .where(.GenreId < 3)
+    .cross_join(M.MediaType)
+    .select((g, m) => (g.GenreId, m.MediaTypeId))
+    .order_by(.GenreId, .MediaTypeId)!;
+M.Employee
+    .all_rows()
+    .left_join(M.Employee, (e, b) => e.ReportsTo == b.EmployeeId)
+    .select((e, b) => (e.EmployeeId, e.LastName, b.LastName as boss))
+    .order_by(.EmployeeId)!;
+
+-- sets, applied in order
+M.Genre
+    .where(.GenreId < 6)
+    .select(.Name)
+    .union(M.MediaType.all_rows().select(.Name))
+    .intersect(M.Genre.where(.GenreId > 2).select(.Name))
+    .order_by(.Name)!;
+M.Genre
+    .where(.GenreId < 6)
+    .select(.GenreId)
+    .union_all(M.Genre.where(.GenreId < 3).select(.GenreId))
+    .except(M.Genre.where(.GenreId == 2).select(.GenreId))
+    .union_all(M.Genre.where(.GenreId == 1).select(.GenreId))
+    .order_by(.GenreId)!;
+M.Customer.all_rows().select(.Country).distinct().order_by(.Country).limit(7)!;
+M.Customer
+    .all_rows()
+    .select(.City as place)
+    .union(M.Employee.all_rows().select(.City as place))
+    .order_by(.place.desc())
+    .limit(9)
+    .offset(2)!;
+
+-- subqueries
+M.Artist
+    .where(ar => M.Album.where(.ArtistId == ar.ArtistId && .Title.contains("Live")).exists())
+    .select(.ArtistId, .Name)
+    .order_by(.ArtistId)!;
+M.Artist
+    .where(ar => !M.Album.where(.ArtistId == ar.ArtistId).exists())
+    .select(.ArtistId)
+    .order_by(.ArtistId)
+    .limit(15)!;
+M.Track
+    .where((.AlbumId ?? 0).in(M.Album.where(.ArtistId == 1).select(.AlbumId)))
+    .select(.TrackId)
+    .order_by(.TrackId)!;
+M.Track
+    .where((.GenreId ?? 0).in(M.Genre.where((.Name ?? "") == "Jazz").select(.GenreId)))
+    .select(.TrackId)
+    .order_by(.TrackId)
+    .limit(12)!;
+M.Album
+    .where(.AlbumId < 12)
+    .select(al => (
+        al.AlbumId,
+        M.Track.where((.AlbumId ?? 0) == al.AlbumId).select(count() as n) as tracks,
+        M.Track.where((.AlbumId ?? 0) == al.AlbumId).select(max(.Milliseconds) as m) as longest
+    ))
+    .order_by(.AlbumId)!;
+M.Track
+    .where(f64(.Milliseconds) > (M.Track.all_rows().select(avg(.Milliseconds) as a) ?? 0.0) * 4.0)
+    .select(.TrackId, .Milliseconds)
+    .order_by(.TrackId)!;
+
+-- windows
+M.Track
+    .where((.AlbumId ?? 0) < 6)
+    .select(
+        .TrackId,
+        .AlbumId,
+        row_number().over(partition_by: .AlbumId, order_by: .TrackId) as n,
+        rank().over(order_by: .AlbumId) as r,
+        dense_rank().over(order_by: .AlbumId) as dr,
+        ntile(4).over(order_by: .TrackId) as q,
+    )
+    .order_by(.TrackId)!;
+M.Track
+    .where((.AlbumId ?? 0) < 6)
+    .select(
+        .TrackId,
+        sum(.Milliseconds).over(partition_by: .AlbumId, order_by: .TrackId) as running,
+        avg(.Milliseconds).over(partition_by: .AlbumId) as mean,
+        count().over(partition_by: .AlbumId) as n,
+        max(.UnitPrice).over(order_by: .TrackId) as top,
+    )
+    .order_by(.TrackId)!;
+M.Track
+    .where((.AlbumId ?? 0) < 6)
+    .select(
+        .TrackId,
+        lag(.Name).over(order_by: .TrackId) as before,
+        lead(.Milliseconds, 2, 0).over(order_by: .TrackId) as after,
+        first_value(.Name).over(partition_by: .AlbumId, order_by: .TrackId) as first,
+    )
+    .order_by(.TrackId)!;
+M.Track
+    .where((.AlbumId ?? 0) < 6)
+    .select(
+        .TrackId,
+        sum(.Milliseconds).over(order_by: .TrackId, preceding: 2, following: 0) as last3,
+        avg(.Milliseconds).over(order_by: .TrackId, preceding: unbounded, following: 1) as grow,
+        percent_rank().over(order_by: .TrackId) as pr,
+        cume_dist().over(order_by: .TrackId) as cd,
+    )
+    .order_by(.TrackId)!;
+
+-- `let`, `let rec`, constant tables
+let per_album = M.Track
+    .all_rows()
+    .group_by(.AlbumId)
+    .select(.AlbumId, count() as tracks, sum(.Milliseconds) as ms);
+per_album
+    .where(.tracks > 20)
+    .join(M.Album, (p, a) => p.AlbumId == a.AlbumId)
+    .select((p, a) => (a.Title, p.tracks, p.ms // 60000 as minutes))
+    .order_by(.Title)!;
+let rec org = M.Employee
+    .where(.ReportsTo.is_null())
+    .select(.EmployeeId, .LastName, 0 as depth)
+    .union_all(M.Employee
+        .all_rows()
+        .join(org, (e, o) => (e.ReportsTo ?? 0) == o.EmployeeId)
+        .select((e, o) => (e.EmployeeId, e.LastName, o.depth + 1 as depth)));
+org.all_rows().select(.EmployeeId, .LastName, .depth).order_by(.EmployeeId)!;
+let rec seq = M
+    .values([{ n: 1, f: 1.5, t: "a" }])
+    .union_all(seq.where(.n < 6).select(.n + 1 as n, .f * 2.0 as f, .t.upper().lower() as t));
+seq.all_rows().select(.n, .f, .t).order_by(.n)!;
+let bands = M.values([
+    { lo: 0, hi: 200000, label: "short" },
+    { lo: 200000, hi: 400000, label: "medium" },
+    { lo: 400000, hi: 100000000, label: "long" },
+]);
+M.Track
+    .where(.TrackId < 40)
+    .join(bands, (t, b) => t.Milliseconds >= b.lo && t.Milliseconds < b.hi)
+    .select((t, b) => (t.TrackId, b.label))
+    .order_by(.TrackId)!;
+M
+    .values([{ k: "x", v: null }, { k: "y", v: 2 }, { k: "z", v: 3 }])
+    .select(.k, .v ?? 0 as v, .v.is_null() as none, .v.is(2) as two)
+    .order_by(.k)!;
+
+-- grouping and filtering groups
+M.Customer
+    .all_rows()
+    .group_by(.Country)
+    .where(count() > 3)
+    .select(.Country, count() as n, count(.Company) as with_company, min(.LastName) as first)
+    .order_by(.Country)!;
+M.Invoice
+    .all_rows()
+    .group_by(.CustomerId)
+    .select(.CustomerId, sum(.Total) as spent, max(.InvoiceDate) as last, count() as n)
+    .order_by(.spent.desc(), .CustomerId)
+    .limit(10)!;
+M.Track
+    .all_rows()
+    .group_by(.Composer.is_null(), .MediaTypeId)
+    .select(.Composer.is_null() as anonymous, .MediaTypeId, count() as n)
+    .order_by(.MediaTypeId, i64(.Composer.is_null()))!;
+M.Album
+    .all_rows()
+    .group_by(.AlbumId)
+    .select(.AlbumId, .Title, .ArtistId)
+    .order_by(.AlbumId)
+    .limit(5)!;
+
+fn top(n: i64, country: String?) = M.Customer
+    .where((.Country ?? "") == (country ?? "USA")
+    || country.is_some())
+    .order_by(.CustomerId)
+    .limit(n)
+    .select(.CustomerId, .Country)!;
+fn pick(kind: i64) = M.Track
+    .where(.TrackId < 20)
+    .order_by(match kind { 1 => .Name, _ => "" }, .TrackId)
+    .select(.TrackId, .Name)!;
+
+-- shapes PostgreSQL is strict about: constant keys, nested limits, NULLs in a subquery's column
+M.Track
+    .where(.TrackId < 9)
+    .group_by(.Composer.is_some(), .MediaTypeId == 1)
+    .select(.Composer.is_some() as known, .MediaTypeId == 1 as mpeg, count() as n)
+    .order_by(i64(.Composer.is_some()), i64(.MediaTypeId == 1))!;
+M.Artist
+    .where(ar => M.Album
+        .where(.ArtistId == ar.ArtistId)
+        .order_by(.AlbumId)
+        .select(.AlbumId)
+        .distinct()
+        .limit(1)
+        .exists())
+    .select(.ArtistId)
+    .order_by(.ArtistId)
+    .limit(8)!;
+M.Genre
+    .where(.GenreId.in(M.Track.where(.TrackId < 300).select(.GenreId)))
+    .select(.GenreId)
+    .order_by(.GenreId)!;
+M.Genre
+    .where(!.GenreId.in(M.Track.where(.TrackId < 300).select(.GenreId)))
+    .select(.GenreId)
+    .order_by(.GenreId)!;
+M.Customer.all_rows().select(.Country, .City).distinct().order_by(.Country, .City).limit(12)!;
+M.Invoice
+    .all_rows()
+    .group_by(.BillingCountry)
+    .select(.BillingCountry, sum(.Total) as total, count() as n)
+    .order_by(.total.desc(), .BillingCountry)
+    .limit(6)
+    .offset(1)!;
+
+-- grouped by an expression that the select uses again in a formula
+M.Genre
+    .all_rows()
+    .group_by(.GenreId - 5)
+    .select((.GenreId - 5) // 2 as half, (.GenreId - 5) % 3 as third, count() as n)
+    .order_by(.GenreId - 5)!;

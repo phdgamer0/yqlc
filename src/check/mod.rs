@@ -64,11 +64,11 @@ pub(crate) const SCALAR_METHODS: &[&str] = &[
 const AGGREGATES: &[&str] = &["count", "sum", "avg", "min", "max", "count_distinct", "sum_distinct", "avg_distinct"];
 pub(crate) const FUNCTIONS: &[&str] = &[
     "i32", "i64", "f64", "Decimal", "String", "abs", "count", "sum", "avg", "min", "max", "count_distinct", "sum_distinct", "avg_distinct", "now", "today", "days", "hours", "minutes", "seconds", "months", "years", "ceil",
-    "floor", "round", "greatest", "least", "Date", "DateTime", "Time", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+    "floor", "round", "greatest", "least", "Date", "DateTime", "DateTimeTz", "Time", "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
     "bool", "Bytes", "Uuid", "Json",
 ];
 const FUTURE_FUNCTIONS: &[&str] = &["raw"];
-const SCALAR_TYPES: &[&str] = &["i32", "i64", "f64", "Decimal", "bool", "String", "Date", "Time", "DateTime", "Bytes", "Uuid", "Json"];
+const SCALAR_TYPES: &[&str] = &["i32", "i64", "f64", "Decimal", "bool", "String", "Date", "Time", "DateTime", "DateTimeTz", "Bytes", "Uuid", "Json"];
 
 struct DbEntry {
     dialect: String,
@@ -752,6 +752,7 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         // statements in source order (a stable sort keeps a transaction's statements together)
         stmts.sort_by_key(|s| s.item);
+        self.dialect_limits(&stmts);
         if !syntax_errors && !self.any_expansion_cut {
             self.lint_let_columns(&stmts, &prog.items);
         }
@@ -984,22 +985,21 @@ impl<'p, 'l> Checker<'p, 'l> {
         }
         let mut tables = None;
         let kind = Dialect::parse(&dialect.name);
-        if kind == Some(Dialect::Sqlite) {
+        if kind.is_some() {
+            let help = match kind {
+                Some(Dialect::Postgres) => "give a schema snapshot (a path relative to the .yql file, written by `yqlc schema pull`), a `postgres://` URL, or `env:VAR`",
+                _ => "relative paths are resolved from the directory of the .yql file",
+            };
             match self.loader.load(&dialect.name, conn) {
                 Ok(schema) => tables = Some(schema.tables.into_iter().map(|t| (t.name.clone(), Rc::new(t))).collect()),
-                Err(e) => self.emit(
-                    Diagnostic::error("E0501", format!("cannot read the schema of `{}`", name.name))
-                        .primary(conn_span.clone(), e)
-                        .note("yqlc reads the schema at compile time to type-check queries")
-                        .help("relative paths are resolved from the directory of the .yql file"),
-                ),
+                Err(e) => self.emit(Diagnostic::error("E0501", format!("cannot read the schema of `{}`", name.name)).primary(conn_span.clone(), e).note("yqlc reads the schema at compile time to type-check queries").help(help)),
             }
         }
         else if DIALECTS.contains(&dialect.name.as_str()) {
             self.emit(
                 Diagnostic::error("E0110", format!("the `{}` dialect is not supported yet", dialect.name))
-                    .primary(dialect.span.clone(), "only `sqlite` is implemented in this version")
-                    .note("postgres, mysql and tsql are planned (docs/SPEC.md §2)"),
+                    .primary(dialect.span.clone(), "only `sqlite` and `postgres` are implemented in this version")
+                    .note("mysql and tsql are planned (docs/SPEC.md §2)"),
             );
         }
         else {
@@ -1099,6 +1099,7 @@ impl<'p, 'l> Checker<'p, 'l> {
                 "Date" => Base::Date,
                 "Time" => Base::Time,
                 "DateTime" => Base::DateTime,
+                "DateTimeTz" => Base::DateTimeTz,
                 "Bytes" => Base::Bytes,
                 "Uuid" => Base::Uuid,
                 _ => Base::Json,
@@ -2771,8 +2772,37 @@ impl<'p, 'l> Checker<'p, 'l> {
     }
 
     fn is_sqlite_db(&self, _t: &Table) -> bool {
-        // SQLite is the only dialect implemented
+        // (a PostgreSQL column is always `type_checked`: the server enforces its type)
         true
+    }
+
+    /// What a dialect cannot do (yet), found in the checked statements.
+    fn dialect_limits(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            let Some(dialect) = self.dialect(&s.db) else { continue };
+            let mut kind = s.kind.clone();
+            let mut exprs: Vec<&TExpr> = kind.exprs_mut().into_iter().map(|e| &*e).collect();
+            for c in &s.ctes {
+                exprs.extend(c.select.exprs());
+                exprs.extend(c.values.iter().flatten().flatten());
+            }
+            let any = |f: &dyn Fn(&TExpr) -> bool| exprs.iter().any(|e| e.any(f));
+            let d = match dialect {
+                Dialect::Postgres if !matches!(s.kind, StmtKind::Select(_)) => {
+                    Diagnostic::error("E0110", "writes and schema changes are not supported on `postgres` yet").primary(s.span.clone(), "only queries compile for PostgreSQL in this version")
+                }
+                Dialect::Postgres if any(&|e| matches!(e.kind, TKind::Raw { .. })) => {
+                    Diagnostic::error("E0110", "`raw<T>(...)` is not supported on `postgres` yet").primary(s.span.clone(), "this statement uses raw SQL")
+                }
+                Dialect::Sqlite if any(&|e| e.ty.base == Base::DateTimeTz) || s.export.as_ref().is_some_and(|e| e.params.iter().any(|p| p.ty.base == Base::DateTimeTz)) => Diagnostic::error("E0603", "`DateTimeTz` needs PostgreSQL")
+                    .primary(s.span.clone(), "this statement runs on SQLite")
+                    .note("SQLite has no type for a moment in time; a `DateTime` there is a date and a time without a zone"),
+                _ => continue,
+            };
+            let mut d = d;
+            d.item = Some(s.item);
+            self.emit(d);
+        }
     }
 
     fn source_column(&mut self, src: &Source, name: &Ident, sp: &Span) -> Option<TExpr> {

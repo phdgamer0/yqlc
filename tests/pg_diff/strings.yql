@@ -1,0 +1,104 @@
+-- Text functions on values that show the corner cases. Every query has a total order.
+#M = sqlite("../../test_db/Chinook_Sqlite.sqlite");
+#allow(unenforced_types, "Chinook is a sample database whose values have their declared types");
+
+let words = M.values([
+    { id: 1, s: "  Hello World \t", p: "World", n: 3 },
+    { id: 2, s: "100% sure_thing", p: "%", n: 0 },
+    { id: 3, s: "back\\slash", p: "\\", n: -2 },
+    { id: 4, s: "", p: "", n: 40 },
+    { id: 5, s: "it's a 'quote'", p: "_", n: 1 },
+    { id: 6, s: "ÅÄÖ åäö", p: "å", n: 2 },
+]);
+
+words
+    .all_rows()
+    .select(.id, .s.lower() as lo, .s.upper() as up, .s.trim() as tr, .s.len() as n)
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(.id, .s.replace(.p, "<>") as r, .s.find(.p) as f, .s.find("zzz") as none)
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(
+        .id,
+        .s.substr(.n, 4) as a,
+        .s.substr(2, .n) as b,
+        .s.substr(0, 3) as c,
+        .p.repeat(.n) as rep,
+    )
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(.id, .s.contains(.p) as c, .s.starts_with(.p) as st, .s.ends_with(.p) as en)
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(
+        .id,
+        .s.contains("o W") as c,
+        .s.starts_with("100%") as st,
+        .s.ends_with("ng") as en,
+        .s.contains("") as e,
+    )
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(
+        .id,
+        .s.like("%sure\\_%") as a,
+        .s.like("100\\%%") as b,
+        .s.like("back\\\\%") as c,
+        .s.like("_t's%") as d,
+    )
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(.id, .s ++ "|" ++ .p as joined, .s.truncate(3) as cut, (.s ++ .p).len() as n)
+    .order_by(.id)!;
+words
+    .all_rows()
+    .select(.id, .s == .p as eq, .s < .p as lt, .s.is(.p) as same, .s.is_not(.p) as other)
+    .order_by(.id)!;
+words.where(.s.in(["", "back\\slash"])).select(.id).order_by(.id)!;
+words.where(.s.between("1", "b")).select(.id).order_by(.id)!;
+
+-- text order: bytes, on both
+M.Artist.where(.ArtistId < 60).select(.Name).order_by(.Name, .ArtistId)!;
+M.Artist.where(.ArtistId < 60).select(.Name).order_by(.Name.desc(), .ArtistId)!;
+M.Track.where(.TrackId < 400).select(.TrackId, .Composer).order_by(.Composer, .TrackId)!;
+M.Track.where(.TrackId < 400).select(.TrackId, .Composer).order_by(.Composer.desc(), .TrackId)!;
+M.Track
+    .where(.Name.starts_with("A")
+    && .Name.contains("the"))
+    .select(.TrackId, .Name.upper() as n)
+    .order_by(.TrackId)!;
+M.Track
+    .where(.Name.like("%Rock%")
+    && !.Name.ends_with("l"))
+    .group_by(.GenreId)
+    .select(.GenreId, min(.Name) as lo, max(.Name) as hi)
+    .order_by(.GenreId)!;
+M.Customer
+    .all_rows()
+    .select(greatest(.FirstName, .LastName) as g, least(.FirstName, .LastName) as l, .CustomerId)
+    .order_by(.CustomerId)!;
+
+-- parameters (bound with fixed values by the test)
+fn starts(p: String<20>) = M.Genre
+    .where((.Name ?? "").lower().starts_with(p))
+    .select(.GenreId, .Name)
+    .order_by(.GenreId)!;
+fn has(p: String) = M.Genre
+    .where((.Name ?? "").contains(p)
+    || (.Name ?? "").ends_with(p))
+    .select(.GenreId)
+    .order_by(.GenreId)!;
+fn like(p: String) = M.Genre
+    .where((.Name ?? "").like(p ++ "%"))
+    .select(.GenreId)
+    .order_by(.GenreId)!;
+fn maybe(p: String?) = M.Genre
+    .where((.Name ?? "") == (p ?? "Rock"))
+    .select(.GenreId, p.is_null() as none)!;

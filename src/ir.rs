@@ -262,6 +262,8 @@ impl Check {
             Base::Uuid => Check::Uuid,
             Base::Json => Check::Json,
             Base::Enum(m) => Check::Enum(m.clone()),
+            // (PostgreSQL only, where the server checks the type: what is left is that it is a value)
+            Base::DateTimeTz => Check::NotNull,
             Base::Unmappable(_) | Base::Error => return None,
         })
     }
@@ -903,6 +905,11 @@ impl TExpr {
             }
             _ => {}
         }
+    }
+
+    /// Whether `f` holds for this expression or for one inside it (subqueries too).
+    pub fn any(&self, f: &dyn Fn(&TExpr) -> bool) -> bool {
+        f(self) || self.children().iter().any(|c| c.any(f)) || self.subquery().is_some_and(|s| s.exprs().iter().any(|c| c.any(f)))
     }
 
     pub fn has_param(&self) -> bool {

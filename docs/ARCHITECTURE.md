@@ -27,7 +27,7 @@ A `.yql` file goes through five stages:
 2. **Parser** (`src/parser.rs`): tokens to the syntax tree defined in `src/ast.rs`.
 3. **Checker** (`src/check/`): names, types and safety rules. It produces the typed IR defined in `src/ir.rs`.
 4. **Optimizer** (`src/optimizer.rs`): rewrites that never change results (SPEC §15).
-5. **Transpiler** (`src/transpiler.rs`): IR to SQLite SQL. The generator is `transpiler::Gen`, which holds a `Dialect` (`types::Dialect`); only SQLite text is generated so far.
+5. **Transpiler** (`src/transpiler.rs`): IR to SQL. The generator is `transpiler::Gen`, which holds a `Dialect` (`types::Dialect`). The forms in `transpiler.rs` are SQLite's; `src/transpiler/pg.rs` has the ones PostgreSQL needs instead (SPEC §33): `Gen::expr` asks it first.
 
 `src/lib.rs` drives the pipeline (`compile()`) and writes the output headers and the JSON manifest. It also expands `use` before checking; `src/namespace.rs` renames the definitions of a file imported as `use "x" as ns;` to `ns.name` and turns `ns.name` chains into those names. `src/main.rs` is the command-line program.
 
@@ -53,7 +53,7 @@ Two lint passes live in `src/lib.rs` instead: repeated statements (`redundant_qu
 |---|---|
 | `src/types.rs` | YQL types and how they map to database types |
 | `src/schema.rs` | read-only SQLite introspection, and `validate_ddl_sqlite`, which runs a file's schema changes on an in-memory copy of the schema |
-| `src/pg.rs` | PostgreSQL schemas (SPEC §32): the catalog queries behind `yqlc schema pull` (cargo feature `postgres`), the JSON snapshot, and the schema model built from it; `tests/pg.rs` checks it against `tests/fixtures/` and, when `YQLC_PG_URL` is set, a live server |
+| `src/pg.rs` | PostgreSQL schemas (SPEC §32): the catalog queries behind `yqlc schema pull` (cargo feature `postgres`), the JSON snapshot, and the schema model built from it; `tests/pg.rs` checks it against `tests/fixtures/` and, when `YQLC_PG_URL` is set, a live server. `tests/pg_queries.rs` compiles queries for PostgreSQL and runs them on that server; `tests/pg_diff.rs` runs the examples and `tests/pg_diff/*.yql` on SQLite and PostgreSQL and compares the rows |
 | `src/facts.rs` | reads a table's CHECK constraints into rules, and derives column ranges and enum types from them; parts it does not understand prove nothing |
 | `src/decimal.rs` | exact `Decimal` arithmetic for constants |
 | `src/diag.rs` | diagnostics, the rustc-style renderer, did-you-mean suggestions and the lint registry |
@@ -92,7 +92,7 @@ The language server counts each statement's rows when a file is opened or saved,
 
 Review snapshot changes with `cargo insta review`, or run `INSTA_UPDATE=always cargo test` and read the diff.
 
-The code `E0110` ("not supported yet") is reserved for the dialects that are not built yet.
+The code `E0110` ("not supported yet") is for the dialects that are not built yet, and for what PostgreSQL does not compile yet (writes, schema changes, `raw<T>`).
 
 ## Editors
 
